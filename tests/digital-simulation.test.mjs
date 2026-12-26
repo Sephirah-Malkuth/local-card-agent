@@ -1184,7 +1184,7 @@ test('SIMULATION 3: UI state machine (onboarding async destroy guard & XSS, Home
 
   const settingsView = renderSettingsPanel(pane, {
     apiClient: {},
-    health: { ok: true },
+    health: { ok: true, userHandle: 'u', twWorkspace: { installed: true, stagingAvailable: true } },
     diagnostics: diag,
     buildDiagnosticBundle: () => ({ report: diag.buildReport(), markdown: reportMd }),
     onSettingsChanged: () => {},
@@ -1197,6 +1197,16 @@ test('SIMULATION 3: UI state machine (onboarding async destroy guard & XSS, Home
   scrollEl.scrollTop = 240;
   settingsView.refresh();
   assert.equal(scrollEl.scrollTop, 240, 'In-place refresh MUST NOT jump scrollTop back to 0');
+  // Navigate back to root -> TW subpage: verify Track 2 `stagingAvailable` apply button renders inside Settings
+  const backBtn = pane.querySelector('.lca-subpage-bar').querySelector('button');
+  await backBtn.click();
+  const twMenuBtn = pane.querySelectorAll('button').find((b) => b.textContent.includes('TW 官方工作区'));
+  assert.ok(twMenuBtn, 'TW official update entry must live in Settings');
+  await twMenuBtn.click();
+  assert.ok(
+    pane.querySelectorAll('button').some((b) => b.textContent.includes('直接应用暂存新版')),
+    'Settings TW subpage must show apply-staged button when health.twWorkspace.stagingAvailable is true',
+  );
   settingsView.destroy();
 
   // Removing custom profile must clean dangling subagent fixedProfileId & pool entries
@@ -1205,7 +1215,8 @@ test('SIMULATION 3: UI state machine (onboarding async destroy guard & XSS, Home
   assert.equal(afterRemove.subagent.fixedProfileId, 'st');
   assert.equal(afterRemove.subagent.pool.length, 0);
 
-  // 3. Home View: persists Track 2 `stagingAvailable` apply button across remount & preserves scrollTop
+  // 3. Home View: preserves scrollTop on project-list toggle, excludes TW update card, cleans listeners on destroy
+  const beforeHomeClicks = doc.getListenerCount('click');
   const homeView = createHomeView(pane, {
     apiClient: {
       listWorkspaces: async () => ({ workspaces: [{ id: '_sandbox' }] }),
@@ -1217,14 +1228,15 @@ test('SIMULATION 3: UI state machine (onboarding async destroy guard & XSS, Home
   await homeView.activate();
   const homeScroll = pane.querySelector('.lca-scroll');
   homeScroll.scrollTop = 180;
-  const twModuleBtn = pane.querySelectorAll('button').find((b) => b.textContent.includes('TW 工作区'));
-  await twModuleBtn.click();
-  assert.equal(homeScroll.scrollTop, 180, 'Home view toggle must preserve scrollTop');
   assert.ok(
-    pane.querySelectorAll('button').some((b) => b.textContent.includes('直接应用暂存新版')),
-    'Home view must show apply-staged button when health.twWorkspace.stagingAvailable is true',
+    !pane.querySelectorAll('button').some((b) => b.textContent.includes('TW 官方更新')),
+    'TW official update must NOT appear on Home view (moved to Settings)',
   );
+  const projectsToggleBtn = pane.querySelector('.lca-projects-toggle');
+  await projectsToggleBtn.click();
+  assert.equal(homeScroll.scrollTop, 180, 'Home view project toggle must preserve scrollTop');
   homeView.destroy();
+  assert.equal(doc.getListenerCount('click'), beforeHomeClicks, 'HomeView.destroy() must leave ZERO leaked document listeners');
 
   // 4. Chat View: XSS fallback safety, circular + BigInt MVU snapshot immunity, zero leaked document listeners on destroy
   const circularMvu = { hp: 100, big: 9007199254740993n, huge: 'Z'.repeat(20000) };

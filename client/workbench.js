@@ -1,6 +1,8 @@
 import {
+  CHANNEL_MODES,
   DEFAULT_WORKSPACE_ID,
   PLUGIN_DISPLAY_NAME,
+  THEME_MODES,
   WINDOW_MODES,
   WORKBENCH_VIEW_MODES,
 } from '../shared/constants.js';
@@ -13,6 +15,7 @@ import { createDiffAndCheckpointsView } from './diff-view.js';
 import { createCommandRegistry, createEntryManager } from './entries.js';
 import { createFrontendInspector } from './frontend-inspector.js';
 import { createHomeView } from './home-view.js';
+import { ICON_MARKUP, createIcon } from './icons.js';
 import { createIdeView } from './ide-view.js';
 import { createLlmDispatcher } from './llm-dispatcher.js';
 import { renderOnboardingView } from './onboarding.js';
@@ -35,7 +38,7 @@ const WINDOW_LABELS = {
 export function createWorkbench() {
   let isOpen = false;
   let hasMountedView = false;
-  let activeView = 'home'; // 'onboarding' | 'home' | 'library' | 'chat' | 'settings'
+  let activeView = 'home'; // 'onboarding' | 'home' | 'library' | 'chat' | 'ide' | 'diff' | 'settings'
   let health = null;
   let healthError = '';
   let activeViewInstance = null;
@@ -43,6 +46,7 @@ export function createWorkbench() {
   let onboardingInstance = null;
   let lastKnownSessionMeta = null;
   let sidebarSessions = [];
+  let envPopoverOpen = false;
   const disposers = [];
 
   const diagnostics = createDiagnosticsCollector();
@@ -96,58 +100,87 @@ export function createWorkbench() {
   shell.setAttribute('role', 'dialog');
   shell.setAttribute('aria-label', PLUGIN_DISPLAY_NAME);
 
-  // Header
+  // ── 52px Antigravity Minimalist Header ──
   const header = document.createElement('header');
   header.className = 'lca-header';
 
   const headerLeft = document.createElement('div');
   headerLeft.className = 'lca-header-left';
-  const brandDot = document.createElement('span');
-  brandDot.className = 'lca-brand-dot';
-  const titleEl = document.createElement('span');
-  titleEl.className = 'lca-title';
-  titleEl.textContent = PLUGIN_DISPLAY_NAME;
-  const channelBadge = document.createElement('span');
-  channelBadge.className = 'lca-pill is-accent';
-  headerLeft.append(brandDot, titleEl, channelBadge);
-
-  const headerActions = document.createElement('div');
-  headerActions.className = 'lca-header-actions';
 
   const sidebarToggleBtn = document.createElement('button');
   sidebarToggleBtn.type = 'button';
   sidebarToggleBtn.className = 'lca-icon-btn lca-wide-only';
-  sidebarToggleBtn.title = '折叠 / 展开左侧边栏（宽屏）';
-  sidebarToggleBtn.textContent = '侧栏';
+  sidebarToggleBtn.title = '折叠 / 展开左侧导航栏';
+  sidebarToggleBtn.setAttribute('aria-label', '折叠或展开左侧导航栏');
+  sidebarToggleBtn.innerHTML = ICON_MARKUP.sidebar;
 
-  const homeBtn = document.createElement('button');
-  homeBtn.type = 'button';
-  homeBtn.className = 'lca-icon-btn';
-  homeBtn.title = '返回工作台首页';
-  homeBtn.textContent = '首页';
+  const brandBtn = document.createElement('button');
+  brandBtn.type = 'button';
+  brandBtn.className = 'lca-brand-btn';
+  brandBtn.title = `${PLUGIN_DISPLAY_NAME} · 返回首页`;
+  brandBtn.setAttribute('aria-label', '返回首页');
+  brandBtn.innerHTML = ICON_MARKUP.brand;
 
-  const modeBtn = document.createElement('button');
-  modeBtn.type = 'button';
-  modeBtn.className = 'lca-icon-btn';
-  modeBtn.title = '切换窗口形态（全屏 / 抽屉 / 浮窗）';
+  const envPillBtn = document.createElement('button');
+  envPillBtn.type = 'button';
+  envPillBtn.className = 'lca-env-pill';
+  envPillBtn.title = '切换 API 通道方案 / 查看后端连接状态';
+  const envCloudIcon = createIcon('cloud');
+  const envPillText = document.createElement('span');
+  envPillText.className = 'lca-env-pill-text';
+  const envChevron = createIcon('chevronDown');
+  envPillBtn.append(envCloudIcon, envPillText, envChevron);
+
+  headerLeft.append(sidebarToggleBtn, brandBtn, envPillBtn);
+
+  const headerActions = document.createElement('div');
+  headerActions.className = 'lca-header-actions';
 
   const settingsBtn = document.createElement('button');
   settingsBtn.type = 'button';
   settingsBtn.className = 'lca-icon-btn';
-  settingsBtn.title = '设置面板';
-  settingsBtn.textContent = '设置';
+  settingsBtn.title = '设置与诊断';
+  settingsBtn.setAttribute('aria-label', '设置与诊断');
+  settingsBtn.innerHTML = ICON_MARKUP.settings;
+
+  const refreshBtn = document.createElement('button');
+  refreshBtn.type = 'button';
+  refreshBtn.className = 'lca-icon-btn';
+  refreshBtn.title = '刷新后端与工作区状态';
+  refreshBtn.setAttribute('aria-label', '刷新状态');
+  refreshBtn.innerHTML = ICON_MARKUP.refresh;
+
+  const modeBtn = document.createElement('button');
+  modeBtn.type = 'button';
+  modeBtn.className = 'lca-icon-btn';
+  modeBtn.setAttribute('aria-label', '切换窗口形态');
+  modeBtn.innerHTML = ICON_MARKUP.windowMode;
+
+  // Top-right Day/Night theme switch (Light -> Moon icon, Dark -> Sun icon; replaces avatar ring)
+  const themeBtn = document.createElement('button');
+  themeBtn.type = 'button';
+  themeBtn.className = 'lca-icon-btn';
+  themeBtn.setAttribute('aria-label', '切换日间/夜间模式');
 
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
   closeBtn.className = 'lca-icon-btn';
   closeBtn.title = '收起工作台';
   closeBtn.setAttribute('aria-label', '收起工作台');
-  closeBtn.textContent = '✕';
+  closeBtn.innerHTML = ICON_MARKUP.close;
 
-  headerActions.append(sidebarToggleBtn, homeBtn, modeBtn, settingsBtn, closeBtn);
-  header.append(headerLeft, headerActions);
+  headerActions.append(settingsBtn, refreshBtn, modeBtn, themeBtn, closeBtn);
 
-  // Body layout: optional wide-screen collapsible AGY sidebar + main view pane
+  const envPopover = document.createElement('div');
+  envPopover.className = 'lca-popover';
+  envPopover.style.top = '48px';
+  envPopover.style.left = '48px';
+  envPopover.style.minWidth = '232px';
+  envPopover.style.display = 'none';
+
+  header.append(headerLeft, headerActions, envPopover);
+
+  // Body layout: wide-screen collapsible Antigravity sidebar + main pane
   const body = document.createElement('div');
   body.className = 'lca-body';
 
@@ -176,6 +209,113 @@ export function createWorkbench() {
   const commandRegistry = createCommandRegistry();
   const entries = createEntryManager(commandRegistry, { getSettings });
 
+  function applyTheme() {
+    const theme = getSettings().theme === THEME_MODES.DARK ? THEME_MODES.DARK : THEME_MODES.LIGHT;
+    shell.setAttribute('data-theme', theme);
+    // Light mode shows Moon (to switch to Dark); Dark mode shows Sun (to switch to Light)
+    if (theme === THEME_MODES.DARK) {
+      themeBtn.innerHTML = ICON_MARKUP.sun;
+      themeBtn.title = '当前夜间模式 · 点击切换日间模式';
+    } else {
+      themeBtn.innerHTML = ICON_MARKUP.moon;
+      themeBtn.title = '当前日间模式 · 点击切换夜间模式';
+    }
+  }
+
+  function closeEnvPopover() {
+    envPopoverOpen = false;
+    envPopover.style.display = 'none';
+  }
+
+  function renderEnvPopover() {
+    envPopover.innerHTML = '';
+    if (!envPopoverOpen) {
+      envPopover.style.display = 'none';
+      return;
+    }
+    envPopover.style.display = 'block';
+
+    const settings = getSettings();
+    const head = document.createElement('div');
+    head.className = 'lca-popover-head';
+    const statusLabel = document.createElement('span');
+    statusLabel.textContent = health?.ok
+      ? `后端正常 · ${health.userHandle || 'user'}`
+      : (healthError ? '后端未连接' : '正在检测后端...');
+    const statusDot = document.createElement('span');
+    statusDot.className = `lca-halo-dot ${health?.ok ? 'is-ok' : (healthError ? 'is-err' : '')}`;
+    head.append(statusLabel, statusDot);
+    envPopover.appendChild(head);
+
+    const schemes = [
+      {
+        id: 'st',
+        name: '酒馆同款',
+        sub: '复用 SillyTavern Chat Completion',
+        active: settings.channel !== CHANNEL_MODES.CUSTOM,
+        onSelect: () => {
+          updateSettings({ channel: CHANNEL_MODES.ST });
+          closeEnvPopover();
+          refreshHeaderMeta();
+          activeViewInstance?.refresh?.();
+        },
+      },
+      ...(settings.customProfiles || []).map((prof) => ({
+        id: prof.id,
+        name: prof.name || '自定义方案',
+        sub: prof.model || prof.baseUrl || '未填模型',
+        active: settings.channel === CHANNEL_MODES.CUSTOM && settings.activeCustomProfileId === prof.id,
+        onSelect: () => {
+          updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: prof.id });
+          closeEnvPopover();
+          refreshHeaderMeta();
+          activeViewInstance?.refresh?.();
+        },
+      })),
+    ];
+
+    for (const sc of schemes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lca-popover-item';
+      const info = document.createElement('div');
+      info.style.minWidth = '0';
+      info.style.flex = '1';
+      const t = document.createElement('div');
+      t.style.fontWeight = sc.active ? '500' : '400';
+      t.textContent = sc.name;
+      const sub = document.createElement('div');
+      sub.className = 'lca-popover-item-sub';
+      sub.textContent = sc.sub;
+      info.append(t, sub);
+      btn.appendChild(info);
+      if (sc.active) {
+        const dot = document.createElement('span');
+        dot.className = 'lca-halo-dot';
+        btn.appendChild(dot);
+      }
+      btn.addEventListener('click', sc.onSelect);
+      envPopover.appendChild(btn);
+    }
+
+    const sep = document.createElement('div');
+    sep.className = 'lca-popover-sep';
+    envPopover.appendChild(sep);
+
+    const manageBtn = document.createElement('button');
+    manageBtn.type = 'button';
+    manageBtn.className = 'lca-popover-item';
+    const manageLeft = document.createElement('span');
+    manageLeft.className = 'lca-popover-item-left';
+    manageLeft.append(createIcon('sliders'), document.createTextNode('管理 API 方案与参数...'));
+    manageBtn.appendChild(manageLeft);
+    manageBtn.addEventListener('click', () => {
+      closeEnvPopover();
+      if (!agentRunner.isRunning()) showView('settings', { initialSubpage: 'api' });
+    });
+    envPopover.appendChild(manageBtn);
+  }
+
   function renderSidebar() {
     const settings = getSettings();
     const shouldHideSidebar = activeView === 'onboarding' || Boolean(settings.sidebarCollapsed);
@@ -186,15 +326,18 @@ export function createWorkbench() {
     if (shouldHideSidebar) return;
 
     sidebar.innerHTML = '';
+    const scroll = document.createElement('div');
+    scroll.className = 'lca-sidebar-scroll';
 
-    const navGroup = document.createElement('div');
-    navGroup.className = 'lca-sidebar-nav';
+    const nav = document.createElement('nav');
+    nav.className = 'lca-home-nav';
 
     const navItems = [
-      { id: 'home', label: '首页总览', onClick: () => { if (!agentRunner.isRunning()) showView('home'); } },
-      { id: 'library', label: '卡库与工作区', onClick: () => { if (!agentRunner.isRunning()) showView('library'); } },
+      { id: 'home', icon: 'home', label: '首页', onClick: () => { if (!agentRunner.isRunning()) showView('home'); } },
+      { id: 'library', icon: 'layers', label: '卡库与工作区', onClick: () => { if (!agentRunner.isRunning()) showView('library'); } },
       {
         id: 'chat',
+        icon: 'chat',
         label: '写卡对话',
         onClick: () => {
           if (agentRunner.isRunning()) return;
@@ -206,6 +349,7 @@ export function createWorkbench() {
       },
       {
         id: 'ide',
+        icon: 'code',
         label: 'IDE 工作台',
         onClick: () => {
           if (agentRunner.isRunning()) return;
@@ -215,71 +359,90 @@ export function createWorkbench() {
           showView('ide', { workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID, sessionId: sid, draftText: draft });
         },
       },
-      { id: 'diff', label: 'Diff 与检查点', onClick: () => { if (!agentRunner.isRunning()) showView('diff'); } },
-      { id: 'settings', label: '设置与诊断', onClick: () => { if (!agentRunner.isRunning()) showView('settings'); } },
+      { id: 'diff', icon: 'diff', label: 'Diff 与检查点', onClick: () => { if (!agentRunner.isRunning()) showView('diff'); } },
+      { id: 'settings', icon: 'settings', label: '设置与诊断', onClick: () => { if (!agentRunner.isRunning()) showView('settings'); } },
     ];
+
     for (const item of navItems) {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = `lca-sidebar-nav-btn ${activeView === item.id ? 'is-active' : ''}`;
-      btn.textContent = item.label;
+      btn.className = `lca-home-nav-item ${activeView === item.id ? 'is-active' : ''}`;
+      const left = document.createElement('span');
+      left.className = 'lca-home-nav-left';
+      const ico = document.createElement('span');
+      ico.className = 'lca-home-nav-icon';
+      ico.innerHTML = ICON_MARKUP[item.icon] || '';
+      const txt = document.createElement('span');
+      txt.textContent = item.label;
+      left.append(ico, txt);
+      btn.appendChild(left);
       btn.addEventListener('click', item.onClick);
-      navGroup.appendChild(btn);
+      nav.appendChild(btn);
     }
-    sidebar.appendChild(navGroup);
+    scroll.appendChild(nav);
 
-    // Collapsible recent sessions block in sidebar
-    const sessionsWrap = document.createElement('div');
-    sessionsWrap.className = 'lca-sidebar-sessions';
-
-    const sessHead = document.createElement('div');
-    sessHead.className = 'lca-sidebar-sessions-head';
-    const sessTitle = document.createElement('span');
-    sessTitle.textContent = `最近会话 (${sidebarSessions.length})`;
+    // Recent sessions in sidebar
+    const head = document.createElement('div');
+    head.className = 'lca-projects-head';
+    const title = document.createElement('span');
+    title.className = 'lca-projects-toggle';
+    title.style.cursor = 'default';
+    title.textContent = `最近会话 (${sidebarSessions.length})`;
     const newBtn = document.createElement('button');
     newBtn.type = 'button';
-    newBtn.className = 'lca-btn is-sm';
-    newBtn.textContent = '+';
+    newBtn.className = 'lca-mini-icon-btn';
     newBtn.title = '新建写卡会话';
     newBtn.disabled = !health?.ok;
+    newBtn.innerHTML = ICON_MARKUP.plus;
     newBtn.addEventListener('click', () => {
       if (agentRunner.isRunning()) return;
       const ws = getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
       openPreferredChatOrIde({ workspaceId: ws, createNew: true });
     });
-    sessHead.append(sessTitle, newBtn);
-    sessionsWrap.appendChild(sessHead);
+    head.append(title, newBtn);
+    scroll.appendChild(head);
 
-    const listEl = document.createElement('div');
-    listEl.className = 'lca-sidebar-session-list';
     if (sidebarSessions.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'lca-muted';
-      empty.style.padding = '6px 8px';
+      empty.style.padding = '8px 18px';
       empty.textContent = '暂无活跃会话';
-      listEl.appendChild(empty);
+      scroll.appendChild(empty);
     } else {
       const activeSessId = settings.activeSessionId;
       for (const s of sidebarSessions.slice(0, 20)) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `lca-sidebar-session-btn ${activeView === 'chat' && s.id === activeSessId ? 'is-active' : ''}`;
+        const row = document.createElement('div');
+        const isCurrent = (activeView === 'chat' || activeView === 'ide') && s.id === activeSessId;
+        row.className = `lca-session-row ${isCurrent ? 'is-current' : ''}`;
+        row.style.paddingLeft = '20px';
+
         const t = document.createElement('span');
-        t.className = 'lca-sidebar-session-title';
+        t.className = 'lca-session-row-title';
         t.textContent = s.title || '未命名会话';
-        const m = document.createElement('span');
-        m.className = 'lca-muted';
-        m.textContent = s.workspaceId;
-        btn.append(t, m);
-        btn.addEventListener('click', () => {
+
+        const right = document.createElement('div');
+        right.className = 'lca-session-row-right';
+        if (s.status === 'running' || s.canResume) {
+          const dot = document.createElement('span');
+          dot.className = 'lca-halo-dot';
+          right.appendChild(dot);
+        } else {
+          const wsTag = document.createElement('span');
+          wsTag.className = 'lca-session-time';
+          wsTag.textContent = s.workspaceId;
+          right.appendChild(wsTag);
+        }
+
+        row.append(t, right);
+        row.addEventListener('click', () => {
           if (agentRunner.isRunning()) return;
           openPreferredChatOrIde({ workspaceId: s.workspaceId, sessionId: s.id });
         });
-        listEl.appendChild(btn);
+        scroll.appendChild(row);
       }
     }
-    sessionsWrap.appendChild(listEl);
-    sidebar.appendChild(sessionsWrap);
+
+    sidebar.appendChild(scroll);
   }
 
   async function refreshSidebarSessions() {
@@ -300,15 +463,12 @@ export function createWorkbench() {
   function refreshHeaderMeta() {
     const settings = getSettings();
     const scheme = getActiveApiSchemeSummary();
-    channelBadge.textContent = scheme.label;
-    modeBtn.textContent = WINDOW_LABELS[settings.windowMode] || '全屏';
+    envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆同款';
+    modeBtn.title = `窗口形态：${WINDOW_LABELS[settings.windowMode] || '全屏'}（点击切换）`;
     settingsBtn.classList.toggle('is-active', activeView === 'settings');
-    homeBtn.style.display = activeView === 'home' || activeView === 'onboarding' ? 'none' : '';
 
-    brandDot.classList.remove('is-ok', 'is-err');
-    if (health?.ok) brandDot.classList.add('is-ok');
-    else if (healthError) brandDot.classList.add('is-err');
-
+    applyTheme();
+    renderEnvPopover();
     renderSidebar();
   }
 
@@ -343,6 +503,7 @@ export function createWorkbench() {
   }
 
   async function showView(viewName, viewOptions = {}) {
+    closeEnvPopover();
     activeView = viewName;
     hasMountedView = true;
     unmountActiveView();
@@ -377,14 +538,24 @@ export function createWorkbench() {
         onRecheckHealth: () => probeHealth(),
         onOpenChat: ({ workspaceId, sessionId }) => openPreferredChatOrIde({ workspaceId, sessionId }),
         onCreateNewChat: (workspaceId) => openPreferredChatOrIde({ workspaceId, createNew: true }),
-        onOpenLibrary: () => showView('library'),
-        onOpenSettings: () => showView('settings'),
-        onStartSmartUpdateSession: ({ workspaceId, title, initialPrompt }) => showView('chat', {
-          workspaceId,
-          createNew: true,
-          title,
-          initialPrompt,
-        }),
+        onQuickStartPrompt: ({ workspaceId, text, attachments = [], openAtMenu = false }) => {
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
+          showView('chat', {
+            workspaceId: workspaceId || getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID,
+            createNew: Boolean(text || attachments.length),
+            initialPrompt: text || '',
+            initialAttachments: attachments,
+            autoSend: Boolean(text),
+            openAtMenu,
+          });
+        },
+        onOpenLibrary: (panel = 'workspaces') => showView('library', { initialPanel: panel }),
+        onOpenIde: () => {
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
+          showView('ide', { workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID });
+        },
+        onOpenSettings: (initialSubpage = 'root') => showView('settings', { initialSubpage }),
+        onSettingsChanged: () => refreshHeaderMeta(),
         onSessionMutated: () => refreshSidebarSessions(),
       });
       activeViewInstance = homeView;
@@ -397,6 +568,7 @@ export function createWorkbench() {
       const libraryView = createCardLibraryView(mainPane, {
         apiClient,
         getHealth: () => health,
+        initialPanel: viewOptions.initialPanel || 'workspaces',
         onBackHome: () => showView('home'),
         onOpenWorkspaceChat: (workspaceId, opts = {}) => openPreferredChatOrIde({
           workspaceId,
@@ -459,6 +631,15 @@ export function createWorkbench() {
       activeViewInstance = renderSettingsPanel(mainPane, {
         apiClient,
         health,
+        getHealth: () => health,
+        onRecheckHealth: () => probeHealth(),
+        onStartSmartUpdateSession: ({ workspaceId, title, initialPrompt }) => showView('chat', {
+          workspaceId,
+          createNew: true,
+          title,
+          initialPrompt,
+        }),
+        initialSubpage: viewOptions.initialSubpage || 'root',
         diagnostics,
         buildDiagnosticBundle,
         onSettingsChanged: () => {
@@ -493,6 +674,7 @@ export function createWorkbench() {
           draftText: draft,
         });
       },
+      onSettingsChanged: () => refreshHeaderMeta(),
       onSessionArchived: () => {
         refreshSidebarSessions();
         showView('home');
@@ -512,6 +694,7 @@ export function createWorkbench() {
   async function open(preferredView = null) {
     isOpen = true;
     const settings = getSettings();
+    applyTheme();
     viewport.setMode(settings.windowMode);
     backdrop.classList.toggle('is-open', settings.windowMode === WINDOW_MODES.FULLSCREEN);
     shell.classList.add('is-open');
@@ -523,8 +706,6 @@ export function createWorkbench() {
     const targetView = preferredView
       || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'home');
 
-    // If re-opening the workbench while already mounted on the same healthy target view,
-    // silently refresh in place instead of unmounting and resetting scroll position.
     if (hasMountedView && activeView === targetView && targetView !== 'onboarding' && !preferredView) {
       refreshHeaderMeta();
       activeViewInstance?.refresh?.();
@@ -537,6 +718,7 @@ export function createWorkbench() {
 
   function close() {
     isOpen = false;
+    closeEnvPopover();
     backdrop.classList.remove('is-open');
     shell.classList.remove('is-open');
     entries.setWorkbenchOpenState(false);
@@ -560,9 +742,24 @@ export function createWorkbench() {
     updateSettings({ sidebarCollapsed: next });
     renderSidebar();
   };
-  const onHomeClick = () => {
+  const onBrandClick = () => {
     if (agentRunner.isRunning()) return;
-    showView('home');
+    if (activeView !== 'onboarding') showView('home');
+  };
+  const onEnvClick = (e) => {
+    e.stopPropagation();
+    envPopoverOpen = !envPopoverOpen;
+    renderEnvPopover();
+  };
+  const onRefreshClick = async () => {
+    refreshBtn.classList.add('lca-spinning');
+    try {
+      await probeHealth();
+      await activeViewInstance?.refresh?.();
+      await refreshSidebarSessions();
+    } finally {
+      refreshBtn.classList.remove('lca-spinning');
+    }
   };
   const onModeClick = () => {
     const current = getSettings().windowMode;
@@ -573,6 +770,15 @@ export function createWorkbench() {
     backdrop.classList.toggle('is-open', isOpen && next === WINDOW_MODES.FULLSCREEN);
     refreshHeaderMeta();
   };
+  const onThemeClick = () => {
+    const cur = getSettings().theme === THEME_MODES.DARK ? THEME_MODES.DARK : THEME_MODES.LIGHT;
+    const next = cur === THEME_MODES.DARK ? THEME_MODES.LIGHT : THEME_MODES.DARK;
+    updateSettings({ theme: next });
+    applyTheme();
+    if (activeView === 'settings') {
+      activeViewInstance?.refresh?.();
+    }
+  };
   const onSettingsClick = () => {
     if (agentRunner.isRunning()) return;
     if (activeView === 'settings') showView('home');
@@ -580,27 +786,41 @@ export function createWorkbench() {
   };
   const onCloseClick = () => close();
   const onBackdropClick = () => close();
+  const onDocClick = (e) => {
+    if (envPopoverOpen && !header.contains(e.target)) {
+      closeEnvPopover();
+    }
+  };
   const onKeyDown = (e) => {
     if (e.key === 'Escape' && isOpen) {
-      close();
+      if (envPopoverOpen) closeEnvPopover();
+      else close();
     }
   };
 
   sidebarToggleBtn.addEventListener('click', onSidebarToggle);
-  homeBtn.addEventListener('click', onHomeClick);
+  brandBtn.addEventListener('click', onBrandClick);
+  envPillBtn.addEventListener('click', onEnvClick);
+  refreshBtn.addEventListener('click', onRefreshClick);
   modeBtn.addEventListener('click', onModeClick);
+  themeBtn.addEventListener('click', onThemeClick);
   settingsBtn.addEventListener('click', onSettingsClick);
   closeBtn.addEventListener('click', onCloseClick);
   backdrop.addEventListener('click', onBackdropClick);
+  document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onKeyDown);
 
   disposers.push(() => {
     sidebarToggleBtn.removeEventListener('click', onSidebarToggle);
-    homeBtn.removeEventListener('click', onHomeClick);
+    brandBtn.removeEventListener('click', onBrandClick);
+    envPillBtn.removeEventListener('click', onEnvClick);
+    refreshBtn.removeEventListener('click', onRefreshClick);
     modeBtn.removeEventListener('click', onModeClick);
+    themeBtn.removeEventListener('click', onThemeClick);
     settingsBtn.removeEventListener('click', onSettingsClick);
     closeBtn.removeEventListener('click', onCloseClick);
     backdrop.removeEventListener('click', onBackdropClick);
+    document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onKeyDown);
   });
 

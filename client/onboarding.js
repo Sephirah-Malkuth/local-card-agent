@@ -223,7 +223,7 @@ export function renderOnboardingView(container, {
           await onRecheckHealth?.();
         } catch (err) {
           if (destroyed || err?.name === 'AbortError') return;
-          twPullMsg = `拉取失败：${err?.message || err}（也可先跳过，稍后在首页「TW 工作区」重试）`;
+          twPullMsg = `拉取失败：${err?.message || err}（也可先跳过，稍后在设置「TW 官方工作区与双轨更新」重试）`;
           twPullErr = true;
         } finally {
           activePullCtrl = null;

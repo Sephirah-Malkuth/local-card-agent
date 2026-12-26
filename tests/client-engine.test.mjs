@@ -9,14 +9,24 @@ import {
   duplicateCustomProfile,
   exportLocalConfigBundle,
   getActiveCustomProfile,
+  getActiveReasoningEffort,
   getProfileApiKey,
   getSettings,
   importLocalConfigBundle,
+  setActiveReasoningEffort,
   updateSettings,
   upsertCustomProfile,
 } from '../client/storage.js';
+import { readLocalFileAsAttachment } from '../client/attachment-upload.js';
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
-import { CHANNEL_MODES, PERMISSION_MODES, STORAGE_KEYS, TOOL_NAMES } from '../shared/constants.js';
+import {
+  CHANNEL_MODES,
+  PERMISSION_MODES,
+  REASONING_EFFORT_OPTIONS,
+  STORAGE_KEYS,
+  THEME_MODES,
+  TOOL_NAMES,
+} from '../shared/constants.js';
 
 function makeSseResponse(chunks, { onAbort } = {}) {
   const encoder = new TextEncoder();
@@ -472,5 +482,77 @@ test('ST compatible & Custom API dispatchers strictly omit empty inference param
   assert.equal(customCaptured[1].maxTokens, 2048);
   assert.equal(customCaptured[1].reasoningEffort, 'high');
   assert.equal(Object.prototype.hasOwnProperty.call(customCaptured[1], 'topP'), false);
+});
+
+test('UI redesign storage & helpers: light default theme, 5-tier AUTO..xhigh reasoning effort, and local text attachment reader', async (t) => {
+  const prevST = globalThis.SillyTavern;
+  const prevLS = globalThis.localStorage;
+  const lsMap = new Map();
+  const extSettingsObj = {};
+
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      extensionSettings: extSettingsObj,
+      saveSettingsDebounced: () => {},
+      chatCompletionSettings: {
+        chat_completion_source: 'openai',
+        openai_model: 'o3',
+      },
+    }),
+  };
+  t.after(() => {
+    if (prevST === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = prevST;
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+  });
+
+  // 1. Default theme is Antigravity light, toggles cleanly to dark and round-trips via config bundle
+  assert.equal(getSettings().theme, THEME_MODES.LIGHT);
+  updateSettings({ theme: THEME_MODES.DARK });
+  assert.equal(getSettings().theme, THEME_MODES.DARK);
+  const exported = exportLocalConfigBundle({ includeSecrets: false });
+  updateSettings({ theme: THEME_MODES.LIGHT });
+  importLocalConfigBundle(exported);
+  assert.equal(getSettings().theme, THEME_MODES.DARK);
+
+  // 2. 5-tier reasoning effort options: AUTO ('') + low/medium/high/xhigh
+  assert.deepEqual(
+    REASONING_EFFORT_OPTIONS.map((o) => o.value),
+    ['', 'low', 'medium', 'high', 'xhigh'],
+  );
+  assert.equal(getActiveReasoningEffort(), '');
+  const autoPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], getSettings().stParams);
+  assert.equal(Object.prototype.hasOwnProperty.call(autoPayload, 'reasoning_effort'), false);
+
+  setActiveReasoningEffort('xhigh');
+  assert.equal(getActiveReasoningEffort(), 'xhigh');
+  const xhighPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], getSettings().stParams);
+  assert.equal(xhighPayload.reasoning_effort, 'xhigh');
+
+  // 3. Local attachment upload helper accepts text/markdown/json and safely rejects binary images
+  const okText = await readLocalFileAsAttachment({
+    name: 'lore.md',
+    type: 'text/markdown',
+    async text() { return '# World Lore\nCyber City'; },
+  });
+  assert.equal(okText.ok, true);
+  assert.equal(okText.attachment.kind, 'uploaded_file');
+  assert.equal(okText.attachment.path, 'lore.md');
+  assert.ok(okText.attachment.tokens >= 1);
+
+  const rejectedImg = await readLocalFileAsAttachment({
+    name: 'cover.png',
+    type: 'image/png',
+    async text() { return '\u0000PNG'; },
+  });
+  assert.equal(rejectedImg.ok, false);
+  assert.equal(rejectedImg.unsupportedBinary, true);
 });
 

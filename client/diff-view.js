@@ -1,3 +1,4 @@
+import { createIcon } from './icons.js';
 import { refreshStCachesAfterApply } from './st-bridge.js';
 
 function el(tag, attrs = {}, children = []) {
@@ -388,10 +389,10 @@ export function createDiffAndCheckpointsView(container, {
     if (showHeader) {
       frag.appendChild(el('div', { className: 'lca-subpage-bar' }, [
         onBack
-          ? el('button', { type: 'button', className: 'lca-btn is-sm', textContent: '‹ 返回', onClick: onBack })
+          ? el('button', { type: 'button', className: 'lca-mini-icon-btn', title: '返回', 'aria-label': '返回', onClick: onBack }, [createIcon('chevronLeft')])
           : null,
         el('strong', { className: 'lca-subpage-title', textContent: `改动与检查点 · ${workspaceId}` }),
-        el('button', { type: 'button', className: 'lca-btn is-sm', textContent: '刷新', onClick: () => loadAll() }),
+        el('button', { type: 'button', className: 'lca-mini-icon-btn', title: '刷新', 'aria-label': '刷新', onClick: () => loadAll() }, [createIcon('refresh')]),
       ]));
 
       frag.appendChild(el('div', { className: 'lca-tabs-bar', style: { marginBottom: '10px' } }, [

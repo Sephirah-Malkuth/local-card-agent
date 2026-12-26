@@ -131,6 +131,11 @@ export const WORKBENCH_VIEW_MODES = Object.freeze({
   IDE: 'ide',
 });
 
+export const THEME_MODES = Object.freeze({
+  LIGHT: 'light',
+  DARK: 'dark',
+});
+
 export const SUBAGENT_MODES = Object.freeze({
   FOLLOW_MAIN: 'follow_main',
   FIXED_PROFILE: 'fixed_profile',
@@ -152,10 +157,11 @@ export const DEFAULT_LLM_PARAMS = Object.freeze({
 });
 
 export const REASONING_EFFORT_OPTIONS = Object.freeze([
-  { value: '', label: '留空（默认不发送）' },
-  { value: 'low', label: 'low（低）' },
-  { value: 'medium', label: 'medium（中）' },
-  { value: 'high', label: 'high（高）' },
+  { value: '', label: 'AUTO（默认不发送）', shortLabel: 'AUTO' },
+  { value: 'low', label: 'low（低）', shortLabel: 'low' },
+  { value: 'medium', label: 'medium（中）', shortLabel: 'medium' },
+  { value: 'high', label: 'high（高）', shortLabel: 'high' },
+  { value: 'xhigh', label: 'xhigh（极高）', shortLabel: 'xhigh' },
 ]);
 
 function parseOptionalFiniteNumber(raw, { positiveInt = false } = {}) {

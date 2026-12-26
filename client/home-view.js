@@ -1,7 +1,16 @@
-import { DEFAULT_WORKSPACE_ID } from '../shared/constants.js';
+import {
+  CHANNEL_MODES,
+  DEFAULT_WORKSPACE_ID,
+  PERMISSION_MODES,
+  REASONING_EFFORT_OPTIONS,
+} from '../shared/constants.js';
+import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
+import { ICON_MARKUP, createIcon } from './icons.js';
 import {
   getActiveApiSchemeSummary,
+  getActiveReasoningEffort,
   getSettings,
+  setActiveReasoningEffort,
   updateSettings,
 } from './storage.js';
 
@@ -23,35 +32,36 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
-function formatRelativeTime(ts) {
+function formatCompactTime(ts) {
   const num = Number(ts) || 0;
-  if (!num) return '未知时间';
+  if (!num) return '';
   const diff = Math.max(0, Date.now() - num);
   const mins = Math.floor(diff / 60_000);
   if (mins < 1) return '刚刚';
-  if (mins < 60) return `${mins} 分钟前`;
+  if (mins < 60) return `${mins}分钟`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours} 小时前`;
+  if (hours < 24) return `${hours}小时`;
   const days = Math.floor(hours / 24);
-  if (days < 7) return `${days} 天前`;
+  if (days < 30) return `${days}天`;
   const d = new Date(num);
-  return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-function getSessionStatusBadge(session) {
-  if (session.archived) return { label: '已归档', cls: '' };
-  if (session.status === 'running') return { label: '运行中', cls: 'is-accent' };
-  if (session.canResume) return { label: '可续接', cls: 'is-warn' };
-  if (session.status === 'completed') return { label: '已完成', cls: 'is-ok' };
-  if (session.status === 'error') return { label: '出错', cls: 'is-danger' };
-  return { label: '空闲', cls: '' };
+function getReasoningShortLabel(effort) {
+  const found = REASONING_EFFORT_OPTIONS.find((o) => o.value === (effort || ''));
+  return found?.shortLabel || (effort || 'AUTO');
 }
 
 /**
- * AGY Agent-Manager-inspired Default Home View:
- * 1. Top status & quick-resume / new-session hero card
- * 2. 2×2 compact module entry grid (Card Library / Chat / TW Workspace / Settings)
- * 3. Collapsible "会话管理列表" with create, open/resume, inline rename, archive/unarchive, and 2-tap delete
+ * Antigravity Minimalist Home View:
+ * - Borderless thin-line icon navigation list (Card Library / IDE / Settings; TW update lives in Settings)
+ * - Collapsible "项目列表 ∨" grouped workspace session tree with blue-core halo dots, compact timestamps, & `···` popover menu
+ * - Bottom double-layer soft floating input box with:
+ *   - `+` (Upload local text attachment / Open @ mentions)
+ *   - Single-line Model scheme trigger
+ *   - 5-tier Reasoning Effort selector (AUTO / low / medium / high / xhigh)
+ *   - Shield Permission Mode selector (workspace_auto / strict)
+ *   - Solid black circular white-arrow Send button (Enter = newline only; send via button click!)
  */
 export function createHomeView(container, {
   apiClient,
@@ -59,9 +69,11 @@ export function createHomeView(container, {
   onRecheckHealth,
   onOpenChat,
   onCreateNewChat,
+  onQuickStartPrompt,
   onOpenLibrary,
+  onOpenIde,
   onOpenSettings,
-  onStartSmartUpdateSession,
+  onSettingsChanged,
   onSessionMutated,
 }) {
   let sessions = [];
@@ -70,21 +82,49 @@ export function createHomeView(container, {
   let hasLoadedOnce = false;
   let loadError = '';
   let noticeText = '';
-  let showTwDetail = false;
-  let twBusy = false;
-  let twActionMsg = '';
-  let twActionErr = false;
-  let twSmartStaged = null;
-  let showSmartConfirmModal = false;
+  let noticeIsErr = false;
+  let openMenuSessionKey = '';
   let renamingSessionKey = '';
   let renameDraft = '';
   let confirmDeleteKey = '';
+  let expandedGroups = new Set();
+  let homeDraft = '';
+  let draftAttachments = [];
+  let openComposerPopover = ''; // '' | 'plus' | 'scheme' | 'thinking' | 'permission'
   let destroyed = false;
 
-  // Persistent scroll container so in-place re-renders NEVER reset scrollTop to 0
+  // Persistent DOM scaffold so re-renders never reset scroll position or destroy file input
   container.innerHTML = '';
-  const scrollEl = el('div', { className: 'lca-scroll' });
-  container.appendChild(scrollEl);
+  const rootEl = el('div', { className: 'lca-home-shell' });
+  const scrollEl = el('div', { className: 'lca-scroll is-flush', style: { paddingBottom: '88px' } });
+  const composerDock = el('div', { className: 'lca-composer-wrap' });
+  const hiddenFileInput = el('input', {
+    type: 'file',
+    accept: UPLOAD_ACCEPT_ATTR,
+    style: { display: 'none' },
+  });
+
+  hiddenFileInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    hiddenFileInput.value = '';
+    if (!file || destroyed) return;
+    const res = await readLocalFileAsAttachment(file);
+    if (destroyed) return;
+    if (!res.ok) {
+      noticeText = res.error;
+      noticeIsErr = true;
+      renderBody();
+      return;
+    }
+    draftAttachments.push(res.attachment);
+    noticeText = `已附加文本附件「${res.attachment.path}」（~${res.attachment.tokens} tok）。`;
+    noticeIsErr = false;
+    renderBody();
+    renderComposer();
+  });
+
+  rootEl.append(scrollEl, composerDock, hiddenFileInput);
+  container.appendChild(rootEl);
 
   function sessionKey(s) {
     return `${s.workspaceId || DEFAULT_WORKSPACE_ID}:${s.id}`;
@@ -97,14 +137,14 @@ export function createHomeView(container, {
       hasLoadedOnce = true;
       sessions = [];
       workspaces = [];
-      render();
+      renderAll();
       return;
     }
 
     if (!hasLoadedOnce && !silent) {
       loading = true;
       loadError = '';
-      render();
+      renderBody();
     } else {
       loadError = '';
     }
@@ -115,7 +155,7 @@ export function createHomeView(container, {
         apiClient.listWorkspaces(),
         apiClient.listAllSessions({
           includeArchived: Boolean(settings.showArchivedSessions),
-          limit: 60,
+          limit: 80,
         }),
       ]);
       if (destroyed) return;
@@ -128,617 +168,691 @@ export function createHomeView(container, {
     } finally {
       if (!destroyed) {
         loading = false;
-        render();
+        renderAll();
       }
     }
-  }
-
-  function render() {
-    if (destroyed) return;
-    const prevScrollTop = scrollEl.scrollTop;
-    const settings = getSettings();
-    const health = getHealth?.();
-    const connected = Boolean(health?.ok);
-    const scheme = getActiveApiSchemeSummary();
-    const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
-
-    const activeSessions = sessions.filter((s) => !s.archived);
-    const resumable = activeSessions.find((s) => s.canResume) || activeSessions[0] || null;
-    const twInstalled = Boolean(health?.twWorkspace?.installed);
-    const pyOk = Boolean(health?.python3?.available);
-
-    const scroll = document.createDocumentFragment();
-
-    // ── 1. Top Status & Quick Action Hero Card ──
-    const heroCard = el('div', { className: 'lca-card lca-home-hero' });
-    const heroStatusRow = el('div', { className: 'lca-row', style: { marginBottom: '10px' } }, [
-      el('span', {
-        className: `lca-pill ${connected ? 'is-ok' : 'is-danger'}`,
-        textContent: connected ? `后端正常 · ${health.userHandle || 'user'}` : '后端未连接',
-      }),
-      el('span', {
-        className: `lca-pill ${scheme.isCustom ? 'is-ok' : 'is-accent'}`,
-        textContent: scheme.isCustom ? `${scheme.label} (${scheme.model})` : `酒馆同款 (${scheme.model})`,
-      }),
-      el('span', {
-        className: 'lca-pill',
-        textContent: `工作区: ${activeWs}`,
-      }),
-    ]);
-    heroCard.appendChild(heroStatusRow);
-
-    if (!connected) {
-      heroCard.appendChild(el('div', {
-        className: 'lca-callout is-warn',
-        textContent: '尚未检测到本地 Server Plugin，请确认已在 SillyTavern 根目录启用后端插件并重启酒馆。',
-      }));
-      heroCard.appendChild(el('div', { className: 'lca-row' }, [
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm is-primary',
-          textContent: '重新检测后端',
-          onClick: async () => {
-            await onRecheckHealth?.();
-            await loadData();
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '打开设置与排错',
-          onClick: () => onOpenSettings?.(),
-        }),
-      ]));
-    } else {
-      const actionRow = el('div', { className: 'lca-home-cta-row' }, [
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-primary',
-          textContent: '+ 新建写卡会话',
-          onClick: () => onCreateNewChat?.(activeWs),
-        }),
-        resumable
-          ? el('button', {
-              type: 'button',
-              className: 'lca-btn',
-              textContent: resumable.canResume ? '继续中断任务' : '继续上次会话',
-              onClick: () => onOpenChat?.({
-                workspaceId: resumable.workspaceId,
-                sessionId: resumable.id,
-              }),
-            })
-          : null,
-      ]);
-      heroCard.appendChild(actionRow);
-
-      if (resumable) {
-        const resumeHint = el('button', {
-          type: 'button',
-          className: 'lca-home-resume-strip',
-          onClick: () => onOpenChat?.({
-            workspaceId: resumable.workspaceId,
-            sessionId: resumable.id,
-          }),
-        }, [
-          el('div', { className: 'lca-home-resume-meta' }, [
-            el('span', {
-              className: `lca-pill ${resumable.canResume ? 'is-warn' : 'is-accent'}`,
-              textContent: resumable.canResume ? '可续接' : '最近会话',
-            }),
-            el('span', { className: 'lca-home-resume-title', textContent: resumable.title || '写卡对话' }),
-          ]),
-          el('span', {
-            className: 'lca-muted',
-            textContent: `${resumable.workspaceId} · ${resumable.messageCount || 0} 条 · ${formatRelativeTime(resumable.updatedAt)} ›`,
-          }),
-        ]);
-        heroCard.appendChild(resumeHint);
-      }
-    }
-    scroll.appendChild(heroCard);
-
-    // ── 2. AGY 2×2 Module Entry Grid ──
-    const moduleGrid = el('div', { className: 'lca-module-grid' });
-
-    const makeModuleCard = ({ title, badgeText, badgeClass, subtitle, onClick }) => el('button', {
-      type: 'button',
-      className: 'lca-module-card',
-      onClick,
-    }, [
-      el('div', { className: 'lca-module-card-top' }, [
-        el('span', { className: 'lca-module-card-title', textContent: title }),
-        el('span', { className: `lca-pill ${badgeClass || ''}`, textContent: badgeText }),
-      ]),
-      el('div', { className: 'lca-module-card-sub', textContent: subtitle }),
-    ]);
-
-    moduleGrid.append(
-      makeModuleCard({
-        title: '卡库',
-        badgeText: `${workspaces.length || 1} 工作区`,
-        badgeClass: 'is-accent',
-        subtitle: '管理隔离卡源码与空白工作区',
-        onClick: () => onOpenLibrary?.(),
-      }),
-      makeModuleCard({
-        title: '写卡对话',
-        badgeText: activeSessions.length > 0 ? `${activeSessions.length} 活跃` : '新对话',
-        badgeClass: activeSessions.length > 0 ? 'is-ok' : '',
-        subtitle: resumable ? `续接：${resumable.title}` : '极简纯对话 Agent 写卡',
-        onClick: () => {
-          if (resumable) {
-            onOpenChat?.({ workspaceId: resumable.workspaceId, sessionId: resumable.id });
-          } else {
-            onCreateNewChat?.(activeWs);
-          }
-        },
-      }),
-      makeModuleCard({
-        title: 'TW 工作区',
-        badgeText: twInstalled ? (health?.twWorkspace?.frontDoorVersion ? `v${health.twWorkspace.frontDoorVersion}` : '已就绪') : '待拉取',
-        badgeClass: twInstalled ? 'is-ok' : 'is-warn',
-        subtitle: pyOk ? 'python3 可用 · 双轨更新' : '无 python3 · 纯 Node PNG 兜底',
-        onClick: () => {
-          showTwDetail = !showTwDetail;
-          render();
-        },
-      }),
-      makeModuleCard({
-        title: '设置与诊断',
-        badgeText: `破限 ${settings.selectedPresetPromptIds.length}`,
-        badgeClass: '',
-        subtitle: '多方案 API · 破限 · 排错报告',
-        onClick: () => onOpenSettings?.(),
-      }),
-    );
-    scroll.appendChild(moduleGrid);
-
-    if (showTwDetail) {
-      const tw = health?.twWorkspace || {};
-      const twCard = el('div', { className: 'lca-card' }, [
-        el('div', { className: 'lca-card-title' }, [
-          el('span', { textContent: '官方 TavernWeave 工作区（直连双轨更新）' }),
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm',
-            textContent: '收起',
-            onClick: () => {
-              showTwDetail = false;
-              render();
-            },
-          }),
-        ]),
-        el('div', { className: 'lca-row', style: { marginBottom: '8px' } }, [
-          el('span', {
-            className: `lca-pill ${tw.hasAgentsMd ? 'is-ok' : 'is-warn'}`,
-            textContent: `AGENTS.md: ${tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : (tw.hasAgentsMd ? '已存在' : '待拉取')}`,
-          }),
-          el('span', {
-            className: `lca-pill ${tw.skillCount > 0 ? 'is-ok' : 'is-warn'}`,
-            textContent: `技能数: ${tw.skillCount || 0}`,
-          }),
-          el('span', {
-            className: `lca-pill ${pyOk ? 'is-ok' : 'is-accent'}`,
-            textContent: pyOk ? `python3: ${health.python3.version}` : '纯 Node PNG 兜底已就绪',
-          }),
-        ]),
-        twActionMsg
-          ? el('div', {
-              className: `lca-callout ${twActionErr ? 'is-danger' : 'is-info'}`,
-              textContent: twActionMsg,
-            })
-          : null,
-        el('div', { className: 'lca-row', style: { marginBottom: '8px' } }, [
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm is-primary',
-            disabled: !connected || twBusy,
-            textContent: twBusy
-              ? '正在直连官方拉取...'
-              : (twInstalled ? '轨道 1 · 直接拉取更新（0 Token）' : '一键拉取官方 TW（0 Token）'),
-            onClick: async () => {
-              twBusy = true;
-              twActionMsg = '';
-              twActionErr = false;
-              render();
-              try {
-                const res = await apiClient.directUpdateTw();
-                twActionMsg = `直接拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，v${res.version}` : ''}），已通过自检且保留了你的自定义区块。`;
-                twActionErr = false;
-                await onRecheckHealth?.();
-              } catch (err) {
-                twActionMsg = `直接拉取失败：${err.message}`;
-                twActionErr = true;
-              } finally {
-                twBusy = false;
-                render();
-              }
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm',
-            disabled: !connected || twBusy,
-            textContent: '轨道 2 · Agent 智能更新（耗 Token）',
-            onClick: () => {
-              showSmartConfirmModal = true;
-              render();
-            },
-          }),
-          tw.backupAvailable
-            ? el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                disabled: !connected || twBusy,
-                textContent: '从备份回滚',
-                onClick: async () => {
-                  twBusy = true;
-                  try {
-                    const res = await apiClient.rollbackTw();
-                    twActionMsg = `已从 .tw-backup 回滚 TW 工作区（版本：${res.status?.frontDoorVersion || '已恢复'}）。`;
-                    twActionErr = false;
-                    await onRecheckHealth?.();
-                  } catch (err) {
-                    twActionMsg = `回滚失败：${err.message}`;
-                    twActionErr = true;
-                  } finally {
-                    twBusy = false;
-                    render();
-                  }
-                },
-              })
-            : null,
-        ]),
-        (twSmartStaged || tw.stagingAvailable)
-          ? el('div', { className: 'lca-callout is-warn' }, [
-              el('div', {
-                style: { fontWeight: '600', marginBottom: '4px' },
-                textContent: twSmartStaged
-                  ? `隔离暂存新版已就绪（${twSmartStaged.currentVersion || '未安装'} → ${twSmartStaged.incomingVersion || '最新'}：+${twSmartStaged.summary?.addedCount || 0} / ~${twSmartStaged.summary?.modifiedCount || 0} / -${twSmartStaged.summary?.removedCount || 0}）`
-                  : '检测到已拉取的隔离暂存新版（tw-staging/），可继续应用或重新拉取对比。',
-              }),
-              el('div', { className: 'lca-row', style: { marginTop: '6px' } }, [
-                twSmartStaged
-                  ? el('button', {
-                      type: 'button',
-                      className: 'lca-btn is-sm is-primary',
-                      textContent: '发起一次性迁移会话（耗 Token）',
-                      onClick: () => {
-                        onStartSmartUpdateSession?.({
-                          workspaceId: activeWs,
-                          title: `TW 智能更新 ${twSmartStaged.incomingVersion || ''}`.trim(),
-                          initialPrompt: twSmartStaged.suggestedPrompt,
-                        });
-                      },
-                    })
-                  : null,
-                el('button', {
-                  type: 'button',
-                  className: `lca-btn is-sm ${twSmartStaged ? '' : 'is-primary'}`,
-                  disabled: twBusy,
-                  textContent: '直接应用暂存新版（0 Token）',
-                  onClick: async () => {
-                    twBusy = true;
-                    render();
-                    try {
-                      const res = await apiClient.applySmartUpdateTw();
-                      if (destroyed) return;
-                      twSmartStaged = null;
-                      twActionMsg = `已将暂存新版应用到 TW 工作区（v${res.version || '最新'}）并通过自检。`;
-                      twActionErr = false;
-                      await onRecheckHealth?.();
-                    } catch (err) {
-                      if (destroyed) return;
-                      twActionMsg = `应用暂存失败：${err.message}`;
-                      twActionErr = true;
-                    } finally {
-                      twBusy = false;
-                      if (!destroyed) render();
-                    }
-                  },
-                }),
-              ]),
-            ])
-          : null,
-        el('div', {
-          className: 'lca-muted',
-          textContent:
-            '直连官方 LiarMTTT/TavernWeave（PolyForm Noncommercial License 1.0.0），零内嵌原文件，绝不触碰 cards/ 与 .sessions/。轨道 1 默认 0 Token 含备份与自检自动回滚；Termux 如需完整 Python tw_card.py 可选运行 pkg install python。',
-        }),
-      ]);
-      scroll.appendChild(twCard);
-    }
-
-    if (showSmartConfirmModal) {
-      const overlay = el('div', { className: 'lca-confirm-modal' }, [
-        el('div', { className: 'lca-confirm-dialog' }, [
-          el('div', { className: 'lca-card-title' }, [
-            el('span', { textContent: '确认启动 · TW Agent 智能更新' }),
-            el('span', { className: 'lca-pill is-warn', textContent: '会消耗 Token' }),
-          ]),
-          el('div', {
-            className: 'lca-callout is-warn',
-            textContent:
-              '醒目提醒：轨道 2「Agent 智能更新」会将官方新版 TW 拉取到隔离暂存目录，并允许你发起独立一次性 Agent 迁移会话，该过程会消耗你当前已配置 API 的 Token。日常常规更新推荐使用免费的「轨道 1 · 0 Token 直接拉取」。',
-          }),
-          el('div', { className: 'lca-row', style: { justifyContent: 'flex-end', marginTop: '10px' } }, [
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm',
-              textContent: '取消',
-              onClick: () => {
-                showSmartConfirmModal = false;
-                render();
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm is-primary',
-              disabled: twBusy,
-              textContent: '确认拉取至隔离暂存目录',
-              onClick: async () => {
-                showSmartConfirmModal = false;
-                twBusy = true;
-                twActionMsg = '';
-                twActionErr = false;
-                render();
-                try {
-                  twSmartStaged = await apiClient.stageSmartUpdateTw();
-                  twActionMsg = `已将官方新版 TW 拉取到隔离暂存目录（不影响现有工作区），请选择发起迁移会话或直接应用。`;
-                  twActionErr = false;
-                  await onRecheckHealth?.();
-                } catch (err) {
-                  twActionMsg = `拉取暂存失败：${err.message}`;
-                  twActionErr = true;
-                } finally {
-                  twBusy = false;
-                  render();
-                }
-              },
-            }),
-          ]),
-        ]),
-      ]);
-      scroll.appendChild(overlay);
-    }
-
-    // ── 3. Collapsible Session Management List (AGY Conversations) ──
-    const collapsed = Boolean(settings.homeSessionsCollapsed);
-    const showArchived = Boolean(settings.showArchivedSessions);
-
-    const sessionsCard = el('div', { className: 'lca-card lca-sessions-card' });
-    const headerRow = el('div', { className: 'lca-sessions-header' }, [
-      el('button', {
-        type: 'button',
-        className: 'lca-collapse-toggle',
-        'aria-expanded': String(!collapsed),
-        onClick: () => {
-          updateSettings({ homeSessionsCollapsed: !collapsed });
-          render();
-        },
-      }, [
-        el('span', { className: 'lca-collapse-arrow', textContent: collapsed ? '▸' : '▾' }),
-        el('span', { textContent: '会话管理' }),
-        el('span', { className: 'lca-pill', textContent: `${sessions.length}` }),
-      ]),
-      el('div', { className: 'lca-row', style: { gap: '6px' } }, [
-        el('button', {
-          type: 'button',
-          className: `lca-btn is-sm ${showArchived ? 'is-primary' : ''}`,
-          textContent: showArchived ? '隐藏归档' : '含已归档',
-          onClick: async () => {
-            updateSettings({ showArchivedSessions: !showArchived });
-            await loadData({ silent: true });
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '+ 新建',
-          disabled: !connected,
-          onClick: () => onCreateNewChat?.(activeWs),
-        }),
-      ]),
-    ]);
-    sessionsCard.appendChild(headerRow);
-
-    if (noticeText) {
-      sessionsCard.appendChild(el('div', { className: 'lca-callout is-info', textContent: noticeText }));
-    }
-
-    if (!collapsed) {
-      if (loading) {
-        sessionsCard.appendChild(el('div', { className: 'lca-muted', style: { padding: '10px 2px' }, textContent: '正在加载会话列表...' }));
-      } else if (loadError) {
-        sessionsCard.appendChild(el('div', { className: 'lca-callout is-danger', textContent: loadError }));
-      } else if (sessions.length === 0) {
-        sessionsCard.appendChild(el('div', { className: 'lca-empty-inline' }, [
-          el('div', { className: 'lca-muted', textContent: showArchived ? '暂无任何历史会话。' : '暂无活跃写卡会话，点击上方「+ 新建写卡会话」立即开始。' }),
-        ]));
-      } else {
-        const listEl = el('div', { className: 'lca-session-list' });
-        for (const sess of sessions) {
-          const sKey = sessionKey(sess);
-          const badge = getSessionStatusBadge(sess);
-          const isRenaming = renamingSessionKey === sKey;
-          const isConfirmingDel = confirmDeleteKey === sKey;
-
-          const item = el('div', {
-            className: `lca-session-item ${sess.archived ? 'is-archived' : ''}`,
-          });
-
-          if (isRenaming) {
-            const input = el('input', {
-              className: 'lca-input',
-              value: renameDraft,
-              maxlength: '80',
-              placeholder: '输入新的会话标题...',
-              onInput: (e) => { renameDraft = e.target.value; },
-              onKeydown: async (e) => {
-                if (e.key === 'Escape') {
-                  renamingSessionKey = '';
-                  render();
-                } else if (e.key === 'Enter') {
-                  e.preventDefault();
-                  await submitRename(sess);
-                }
-              },
-            });
-            item.appendChild(el('div', { className: 'lca-rename-row' }, [
-              input,
-              el('div', { className: 'lca-row', style: { marginTop: '6px', justifyContent: 'flex-end' } }, [
-                el('button', {
-                  type: 'button',
-                  className: 'lca-btn is-sm',
-                  textContent: '取消',
-                  onClick: () => {
-                    renamingSessionKey = '';
-                    render();
-                  },
-                }),
-                el('button', {
-                  type: 'button',
-                  className: 'lca-btn is-sm is-primary',
-                  textContent: '保存标题',
-                  onClick: () => submitRename(sess),
-                }),
-              ]),
-            ]));
-            setTimeout(() => {
-              if (destroyed) return;
-              try {
-                input.focus({ preventScroll: true });
-              } catch {
-                input.focus();
-              }
-            }, 0);
-          } else {
-            const mainBtn = el('button', {
-              type: 'button',
-              className: 'lca-session-main',
-              onClick: () => onOpenChat?.({
-                workspaceId: sess.workspaceId,
-                sessionId: sess.id,
-              }),
-            }, [
-              el('div', { className: 'lca-session-title-row' }, [
-                el('span', { className: 'lca-session-title', textContent: sess.title || '未命名会话' }),
-                el('span', { className: `lca-pill ${badge.cls}`, textContent: badge.label }),
-              ]),
-              el('div', { className: 'lca-session-meta' }, [
-                el('span', { className: 'lca-pill', textContent: sess.workspaceId }),
-                el('span', { className: 'lca-muted', textContent: `${sess.messageCount || 0} 条 · ${formatRelativeTime(sess.updatedAt)}` }),
-              ]),
-            ]);
-
-            const actions = el('div', { className: 'lca-session-actions' }, [
-              el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                textContent: sess.canResume ? '续接' : '打开',
-                onClick: () => onOpenChat?.({
-                  workspaceId: sess.workspaceId,
-                  sessionId: sess.id,
-                }),
-              }),
-              el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                textContent: '重命名',
-                onClick: () => {
-                  renamingSessionKey = sKey;
-                  renameDraft = sess.title || '';
-                  confirmDeleteKey = '';
-                  render();
-                },
-              }),
-              el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                textContent: sess.archived ? '恢复' : '归档',
-                onClick: async () => {
-                  try {
-                    await apiClient.updateSessionMeta(sess.workspaceId, sess.id, {
-                      archived: !sess.archived,
-                    });
-                    noticeText = sess.archived
-                      ? `已恢复会话「${sess.title}」。`
-                      : `已归档关闭会话「${sess.title}」（可在「含已归档」中找回）。`;
-                    onSessionMutated?.();
-                    await loadData({ silent: true });
-                  } catch (err) {
-                    noticeText = `操作失败：${err.message}`;
-                    render();
-                  }
-                },
-              }),
-              el('button', {
-                type: 'button',
-                className: `lca-btn is-sm ${isConfirmingDel ? 'is-danger' : ''}`,
-                textContent: isConfirmingDel ? '确认删除' : '删除',
-                onClick: async () => {
-                  if (!isConfirmingDel) {
-                    confirmDeleteKey = sKey;
-                    renamingSessionKey = '';
-                    render();
-                    return;
-                  }
-                  try {
-                    await apiClient.deleteSession(sess.workspaceId, sess.id);
-                    confirmDeleteKey = '';
-                    noticeText = `已删除会话「${sess.title}」。`;
-                    onSessionMutated?.();
-                    await loadData({ silent: true });
-                  } catch (err) {
-                    noticeText = `删除失败：${err.message}`;
-                    render();
-                  }
-                },
-              }),
-            ]);
-
-            item.append(mainBtn, actions);
-          }
-
-          listEl.appendChild(item);
-        }
-        sessionsCard.appendChild(listEl);
-      }
-    }
-
-    scroll.appendChild(sessionsCard);
-    scrollEl.replaceChildren(scroll);
-    scrollEl.scrollTop = prevScrollTop;
   }
 
   async function submitRename(sess) {
     const nextTitle = renameDraft.trim();
     if (!nextTitle) {
       noticeText = '会话标题不能为空。';
-      render();
+      noticeIsErr = true;
+      renderBody();
       return;
     }
     try {
       await apiClient.updateSessionMeta(sess.workspaceId, sess.id, { title: nextTitle });
       renamingSessionKey = '';
       noticeText = `已重命名为「${nextTitle}」。`;
+      noticeIsErr = false;
       onSessionMutated?.();
       await loadData({ silent: true });
     } catch (err) {
       noticeText = `重命名失败：${err.message}`;
-      render();
+      noticeIsErr = true;
+      renderBody();
     }
   }
 
+  function renderSessionMenu(sess) {
+    const sKey = sessionKey(sess);
+    const isConfirmingDel = confirmDeleteKey === sKey;
+    const pop = el('div', {
+      className: 'lca-popover',
+      style: { top: '38px', right: '10px' },
+      onClick: (e) => e.stopPropagation(),
+    });
+
+    const addItem = (iconName, label, onClick, isDanger = false) => {
+      pop.appendChild(el('button', {
+        type: 'button',
+        className: `lca-popover-item ${isDanger ? 'is-danger' : ''}`,
+        onClick,
+      }, [
+        el('span', { className: 'lca-popover-item-left' }, [createIcon(iconName), label]),
+      ]));
+    };
+
+    addItem('chat', sess.canResume ? '续接任务' : '打开会话', () => {
+      openMenuSessionKey = '';
+      onOpenChat?.({ workspaceId: sess.workspaceId, sessionId: sess.id });
+    });
+
+    addItem('edit', '重命名', () => {
+      openMenuSessionKey = '';
+      renamingSessionKey = sKey;
+      renameDraft = sess.title || '';
+      confirmDeleteKey = '';
+      renderBody();
+    });
+
+    addItem('archive', sess.archived ? '恢复活跃' : '归档收起', async () => {
+      openMenuSessionKey = '';
+      try {
+        await apiClient.updateSessionMeta(sess.workspaceId, sess.id, { archived: !sess.archived });
+        noticeText = sess.archived ? `已恢复「${sess.title}」。` : `已归档「${sess.title}」。`;
+        noticeIsErr = false;
+        onSessionMutated?.();
+        await loadData({ silent: true });
+      } catch (err) {
+        noticeText = `操作失败：${err.message}`;
+        noticeIsErr = true;
+        renderBody();
+      }
+    });
+
+    addItem('trash', isConfirmingDel ? '再次点击确认删除' : '删除会话', async () => {
+      if (!isConfirmingDel) {
+        confirmDeleteKey = sKey;
+        renderBody();
+        return;
+      }
+      try {
+        await apiClient.deleteSession(sess.workspaceId, sess.id);
+        openMenuSessionKey = '';
+        confirmDeleteKey = '';
+        noticeText = `已删除会话「${sess.title}」。`;
+        noticeIsErr = false;
+        onSessionMutated?.();
+        await loadData({ silent: true });
+      } catch (err) {
+        noticeText = `删除失败：${err.message}`;
+        noticeIsErr = true;
+        renderBody();
+      }
+    }, true);
+
+    return pop;
+  }
+
+  function renderBody() {
+    if (destroyed) return;
+    const prevTop = scrollEl.scrollTop;
+    const settings = getSettings();
+    const health = getHealth?.();
+    const connected = Boolean(health?.ok);
+    const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+
+    const frag = document.createDocumentFragment();
+
+    // ── 1. Borderless Thin-Line Icon Navigation List (TW Update moved to Settings) ──
+    const nav = el('nav', { className: 'lca-home-nav', 'aria-label': '工作台入口' });
+    const makeNavRow = (iconName, label, hint, onClick) => el('button', {
+      type: 'button',
+      className: 'lca-home-nav-item',
+      onClick,
+    }, [
+      el('span', { className: 'lca-home-nav-left' }, [
+        el('span', { className: 'lca-home-nav-icon' }, [createIcon(iconName)]),
+        el('span', { textContent: label }),
+      ]),
+      hint ? el('span', { className: 'lca-home-nav-hint', textContent: hint }) : null,
+    ]);
+
+    nav.append(
+      makeNavRow('layers', '卡库与工作区', workspaces.length > 0 ? `${workspaces.length} 个工作区` : '', () => onOpenLibrary?.('workspaces')),
+      makeNavRow('code', 'IDE 工作台', '源码 / Diff', () => onOpenIde?.()),
+      makeNavRow('settings', '设置与诊断', `破限 ${settings.selectedPresetPromptIds.length} · TW 更新`, () => onOpenSettings?.('root')),
+    );
+    frag.appendChild(nav);
+
+    if (!connected) {
+      frag.appendChild(el('div', { style: { padding: '0 16px' } }, [
+        el('div', { className: 'lca-callout is-warn' }, [
+          el('div', { style: { marginBottom: '8px' }, textContent: '尚未检测到本地 Server Plugin，请确认已在 SillyTavern 根目录启用后端插件并重启酒馆。' }),
+          el('div', { className: 'lca-row' }, [
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm is-primary',
+              textContent: '重新检测后端',
+              onClick: async () => {
+                await onRecheckHealth?.();
+                await loadData();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: '排错与引导',
+              onClick: () => onOpenSettings?.('storage'),
+            }),
+          ]),
+        ]),
+      ]));
+    }
+
+    if (noticeText) {
+      frag.appendChild(el('div', { style: { padding: '0 16px' } }, [
+        el('div', {
+          className: `lca-callout ${noticeIsErr ? 'is-danger' : 'is-info'}`,
+          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+        }, [
+          el('span', { textContent: noticeText }),
+          el('button', {
+            type: 'button',
+            className: 'lca-mini-icon-btn',
+            style: { width: '24px', height: '24px' },
+            onClick: () => { noticeText = ''; renderBody(); },
+          }, [createIcon('close')]),
+        ]),
+      ]));
+    }
+
+    // ── 2. "项目列表 ∨" + Filter Archived + New Blank Workspace ──
+    const collapsed = Boolean(settings.homeSessionsCollapsed);
+    const showArchived = Boolean(settings.showArchivedSessions);
+
+    const projChevron = createIcon('chevronDown');
+    if (collapsed) projChevron.style.transform = 'rotate(-90deg)';
+
+    frag.appendChild(el('div', { className: 'lca-projects-head' }, [
+      el('button', {
+        type: 'button',
+        className: 'lca-projects-toggle',
+        'aria-expanded': String(!collapsed),
+        onClick: () => {
+          updateSettings({ homeSessionsCollapsed: !collapsed });
+          renderBody();
+        },
+      }, [
+        el('span', { textContent: '项目列表' }),
+        projChevron,
+      ]),
+      el('div', { className: 'lca-projects-tools' }, [
+        el('button', {
+          type: 'button',
+          className: `lca-mini-icon-btn ${showArchived ? 'is-active' : ''}`,
+          title: showArchived ? '隐藏已归档会话' : '显示已归档会话',
+          onClick: async () => {
+            updateSettings({ showArchivedSessions: !showArchived });
+            await loadData({ silent: true });
+          },
+        }, [createIcon('filter')]),
+        el('button', {
+          type: 'button',
+          className: 'lca-mini-icon-btn',
+          title: '新建空白角色卡工作区',
+          onClick: () => onOpenLibrary?.('blank'),
+        }, [createIcon('folderPlus')]),
+      ]),
+    ]));
+
+    // ── 3. Grouped Workspace Session Tree (1:1 Screenshot Rhythm) ──
+    if (!collapsed) {
+      if (loading) {
+        frag.appendChild(el('div', { className: 'lca-muted', style: { padding: '10px 18px' }, textContent: '正在加载工作区与会话...' }));
+      } else if (loadError) {
+        frag.appendChild(el('div', { style: { padding: '0 16px' } }, [
+          el('div', { className: 'lca-callout is-danger', textContent: loadError }),
+        ]));
+      } else {
+        // Build ordered workspace groups (combining registered workspaces + any sessions' workspaceId)
+        const groupMap = new Map();
+        for (const ws of workspaces) {
+          groupMap.set(ws.id, {
+            id: ws.id,
+            name: ws.cardName || (ws.isSandbox ? '默认写卡区' : ws.id),
+            isPrimary: ws.id === activeWs || ws.origin === 'st_import',
+            sessions: [],
+          });
+        }
+        for (const s of sessions) {
+          const wsId = s.workspaceId || DEFAULT_WORKSPACE_ID;
+          if (!groupMap.has(wsId)) {
+            groupMap.set(wsId, { id: wsId, name: wsId, isPrimary: wsId === activeWs, sessions: [] });
+          }
+          groupMap.get(wsId).sessions.push(s);
+        }
+        if (groupMap.size === 0) {
+          groupMap.set(activeWs, { id: activeWs, name: '默认写卡区', isPrimary: true, sessions: [] });
+        }
+
+        const groups = [...groupMap.values()].sort((a, b) => {
+          if (a.id === activeWs && b.id !== activeWs) return -1;
+          if (b.id === activeWs && a.id !== activeWs) return 1;
+          return (b.sessions[0]?.updatedAt || 0) - (a.sessions[0]?.updatedAt || 0);
+        });
+
+        for (const grp of groups) {
+          const groupEl = el('div', { className: 'lca-ws-group' });
+          groupEl.appendChild(el('div', { className: 'lca-ws-head' }, [
+            el('button', {
+              type: 'button',
+              className: 'lca-ws-head-left',
+              title: `设为当前活动工作区：${grp.id}`,
+              onClick: () => {
+                updateSettings({ activeWorkspaceId: grp.id });
+                onSettingsChanged?.();
+                noticeText = `已切换当前活动工作区为「${grp.name}」。`;
+                noticeIsErr = false;
+                renderAll();
+              },
+            }, [
+              createIcon(grp.isPrimary ? 'cloud' : 'folder'),
+              el('span', { className: 'lca-ws-name', textContent: grp.name }),
+            ]),
+            el('button', {
+              type: 'button',
+              className: 'lca-mini-icon-btn',
+              disabled: !connected,
+              title: `在「${grp.name}」新建写卡会话`,
+              onClick: () => onCreateNewChat?.(grp.id),
+            }, [createIcon('plus')]),
+          ]));
+
+          const isExpanded = expandedGroups.has(grp.id);
+          const visibleList = isExpanded ? grp.sessions : grp.sessions.slice(0, 5);
+
+          if (visibleList.length === 0) {
+            groupEl.appendChild(el('div', {
+              className: 'lca-muted',
+              style: { padding: '4px 18px 8px 44px', fontSize: '12.5px' },
+              textContent: '暂无会话，点击右侧 + 或在底部输入框直接开始',
+            }));
+          } else {
+            for (const sess of visibleList) {
+              const sKey = sessionKey(sess);
+              if (renamingSessionKey === sKey) {
+                const renameInput = el('input', {
+                  className: 'lca-input',
+                  value: renameDraft,
+                  maxlength: '80',
+                  placeholder: '输入新会话标题...',
+                  onInput: (e) => { renameDraft = e.target.value; },
+                  onKeydown: (e) => {
+                    if (e.key === 'Escape') {
+                      renamingSessionKey = '';
+                      renderBody();
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      submitRename(sess);
+                    }
+                  },
+                });
+                groupEl.appendChild(el('div', { className: 'lca-rename-inline' }, [
+                  renameInput,
+                  el('button', { type: 'button', className: 'lca-btn is-sm is-primary', textContent: '保存', onClick: () => submitRename(sess) }),
+                  el('button', { type: 'button', className: 'lca-btn is-sm', textContent: '取消', onClick: () => { renamingSessionKey = ''; renderBody(); } }),
+                ]));
+                setTimeout(() => {
+                  if (!destroyed) {
+                    try { renameInput.focus({ preventScroll: true }); } catch { renameInput.focus(); }
+                  }
+                }, 0);
+                continue;
+              }
+
+              const showHaloDot = !sess.archived && (sess.status === 'running' || sess.canResume);
+              const row = el('div', {
+                className: `lca-session-row ${sess.archived ? 'is-archived' : ''}`,
+                onClick: () => onOpenChat?.({ workspaceId: sess.workspaceId, sessionId: sess.id }),
+              }, [
+                el('span', { className: 'lca-session-row-title', textContent: sess.title || '未命名会话' }),
+                el('div', { className: 'lca-session-row-right' }, [
+                  showHaloDot
+                    ? el('span', { className: 'lca-halo-dot', title: sess.status === 'running' ? '运行中' : '可续接' })
+                    : el('span', { className: 'lca-session-time', textContent: sess.archived ? '已归档' : formatCompactTime(sess.updatedAt) }),
+                  el('button', {
+                    type: 'button',
+                    className: 'lca-more-btn',
+                    title: '会话操作',
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      openMenuSessionKey = openMenuSessionKey === sKey ? '' : sKey;
+                      confirmDeleteKey = '';
+                      renderBody();
+                    },
+                  }, [createIcon('more')]),
+                ]),
+                openMenuSessionKey === sKey ? renderSessionMenu(sess) : null,
+              ]);
+              groupEl.appendChild(row);
+            }
+
+            if (grp.sessions.length > 5) {
+              groupEl.appendChild(el('button', {
+                type: 'button',
+                className: 'lca-collapse-link',
+                textContent: isExpanded ? '收起' : `展开全部 (${grp.sessions.length})`,
+                onClick: () => {
+                  if (isExpanded) expandedGroups.delete(grp.id);
+                  else expandedGroups.add(grp.id);
+                  renderBody();
+                },
+              }));
+            }
+          }
+
+          frag.appendChild(groupEl);
+        }
+      }
+    }
+
+    scrollEl.replaceChildren(frag);
+    scrollEl.scrollTop = prevTop;
+  }
+
+  function buildComposerPopover() {
+    if (!openComposerPopover) return null;
+    const settings = getSettings();
+    const pop = el('div', {
+      className: 'lca-at-popover',
+      onClick: (e) => e.stopPropagation(),
+    });
+
+    if (openComposerPopover === 'plus') {
+      pop.appendChild(el('div', { className: 'lca-popover-head' }, [
+        el('span', { textContent: '添加附件与上下文' }),
+      ]));
+      pop.appendChild(el('button', {
+        type: 'button',
+        className: 'lca-popover-item',
+        onClick: () => {
+          openComposerPopover = '';
+          renderComposer();
+          hiddenFileInput.click();
+        },
+      }, [
+        el('span', { className: 'lca-popover-item-left' }, [
+          createIcon('paperclip'),
+          el('div', { style: { minWidth: '0' } }, [
+            el('div', { textContent: '上传本地附件' }),
+            el('div', { className: 'lca-popover-item-sub', textContent: '支持 .txt / .md / .json / .html / .css / .js 文本源码' }),
+          ]),
+        ]),
+      ]));
+      pop.appendChild(el('button', {
+        type: 'button',
+        className: 'lca-popover-item',
+        onClick: () => {
+          openComposerPopover = '';
+          onQuickStartPrompt?.({
+            workspaceId: settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID,
+            text: homeDraft,
+            attachments: draftAttachments.slice(),
+            openAtMenu: true,
+          });
+        },
+      }, [
+        el('span', { className: 'lca-popover-item-left' }, [
+          createIcon('at'),
+          el('div', { style: { minWidth: '0' } }, [
+            el('div', { textContent: '进入对话使用 @ 快捷引用' }),
+            el('div', { className: 'lca-popover-item-sub', textContent: '选文件 / 最近试玩 / 前端报错 / 世界书 / MVU' }),
+          ]),
+        ]),
+      ]));
+      return pop;
+    }
+
+    if (openComposerPopover === 'scheme') {
+      pop.appendChild(el('div', { className: 'lca-popover-head' }, [el('span', { textContent: '快速切换模型方案' })]));
+      const list = [
+        { id: 'st', name: '酒馆同款', sub: '复用 SillyTavern Chat Completion', active: settings.channel !== CHANNEL_MODES.CUSTOM },
+        ...(settings.customProfiles || []).map((p) => ({
+          id: p.id,
+          name: p.name || '自定义方案',
+          sub: p.model || p.baseUrl || '',
+          active: settings.channel === CHANNEL_MODES.CUSTOM && settings.activeCustomProfileId === p.id,
+        })),
+      ];
+      for (const sc of list) {
+        pop.appendChild(el('button', {
+          type: 'button',
+          className: 'lca-popover-item',
+          onClick: () => {
+            if (sc.id === 'st') updateSettings({ channel: CHANNEL_MODES.ST });
+            else updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: sc.id });
+            openComposerPopover = '';
+            onSettingsChanged?.();
+            renderComposer();
+          },
+        }, [
+          el('div', { style: { minWidth: '0', flex: '1' } }, [
+            el('div', { style: { fontWeight: sc.active ? '500' : '400' }, textContent: sc.name }),
+            el('div', { className: 'lca-popover-item-sub', textContent: sc.sub }),
+          ]),
+          sc.active ? el('span', { className: 'lca-halo-dot' }) : null,
+        ]));
+      }
+      return pop;
+    }
+
+    if (openComposerPopover === 'thinking') {
+      const currentEffort = getActiveReasoningEffort();
+      pop.appendChild(el('div', { className: 'lca-popover-head' }, [
+        el('span', { textContent: '思考档位（AUTO 默认不传入思考参数）' }),
+      ]));
+      for (const opt of REASONING_EFFORT_OPTIONS) {
+        const active = (currentEffort || '') === opt.value;
+        pop.appendChild(el('button', {
+          type: 'button',
+          className: 'lca-popover-item',
+          onClick: () => {
+            setActiveReasoningEffort(opt.value);
+            openComposerPopover = '';
+            onSettingsChanged?.();
+            renderComposer();
+          },
+        }, [
+          el('div', { style: { minWidth: '0', flex: '1' } }, [
+            el('div', { style: { fontWeight: active ? '500' : '400' }, textContent: opt.label }),
+          ]),
+          active ? el('span', { className: 'lca-halo-dot' }) : null,
+        ]));
+      }
+      return pop;
+    }
+
+    if (openComposerPopover === 'permission') {
+      const curPerm = settings.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+      pop.appendChild(el('div', { className: 'lca-popover-head' }, [
+        el('span', { textContent: '工具读写权限档位' }),
+      ]));
+      const perms = [
+        {
+          value: PERMISSION_MODES.WORKSPACE_AUTO,
+          title: '工作区自动放行（推荐）',
+          desc: '卡源码内自动读写与校验，回写酒馆前仍需确认',
+        },
+        {
+          value: PERMISSION_MODES.STRICT,
+          title: '严格确认模式',
+          desc: '每次写文件、改文件或执行校验均弹窗手动批准',
+        },
+      ];
+      for (const pm of perms) {
+        const active = curPerm === pm.value;
+        pop.appendChild(el('button', {
+          type: 'button',
+          className: 'lca-popover-item',
+          onClick: () => {
+            updateSettings({ permissionMode: pm.value });
+            openComposerPopover = '';
+            onSettingsChanged?.();
+            renderComposer();
+          },
+        }, [
+          el('div', { style: { minWidth: '0', flex: '1' } }, [
+            el('div', { style: { fontWeight: active ? '500' : '400' }, textContent: pm.title }),
+            el('div', { className: 'lca-popover-item-sub', textContent: pm.desc }),
+          ]),
+          active ? el('span', { className: 'lca-halo-dot' }) : null,
+        ]));
+      }
+      return pop;
+    }
+
+    return null;
+  }
+
+  function handleHomeSend() {
+    const settings = getSettings();
+    const ws = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+    const text = homeDraft.trim();
+    const atts = draftAttachments.slice();
+    homeDraft = '';
+    draftAttachments = [];
+    openComposerPopover = '';
+    onQuickStartPrompt?.({ workspaceId: ws, text, attachments: atts });
+  }
+
+  function renderComposer() {
+    if (destroyed) return;
+    const settings = getSettings();
+    const health = getHealth?.();
+    const connected = Boolean(health?.ok);
+    const scheme = getActiveApiSchemeSummary();
+    const effort = getActiveReasoningEffort();
+    const effortLabel = getReasoningShortLabel(effort);
+    const isStrict = settings.permissionMode === PERMISSION_MODES.STRICT;
+
+    const innerLimit = el('div', { className: 'lca-composer-inner-limit' });
+    const popoverNode = buildComposerPopover();
+    if (popoverNode) innerLimit.appendChild(popoverNode);
+
+    if (draftAttachments.length > 0) {
+      const chipsRow = el('div', { className: 'lca-attach-chips' });
+      draftAttachments.forEach((att, idx) => {
+        chipsRow.appendChild(el('span', { className: 'lca-chip' }, [
+          el('span', { textContent: `${att.chipLabel || att.path} (~${att.tokens} tok)` }),
+          el('button', {
+            type: 'button',
+            'aria-label': '移除附件',
+            textContent: '×',
+            onClick: () => {
+              draftAttachments.splice(idx, 1);
+              renderComposer();
+            },
+          }),
+        ]));
+      });
+      innerLimit.appendChild(chipsRow);
+    }
+
+    const textarea = el('textarea', {
+      className: 'lca-composer-input',
+      rows: '1',
+      placeholder: '输入写卡需求，点击右侧箭头发送（回车仅换行）...',
+      value: homeDraft,
+      onInput: (e) => {
+        homeDraft = e.target.value;
+        e.target.style.height = 'auto';
+        e.target.style.height = `${Math.min(132, Math.max(26, e.target.scrollHeight))}px`;
+      },
+    });
+    // Strict UX contract: Enter inserts newline ONLY (never sends on Enter!)
+
+    const plusBtn = el('button', {
+      type: 'button',
+      className: `lca-mini-icon-btn ${openComposerPopover === 'plus' ? 'is-active' : ''}`,
+      title: '上传附件或使用 @ 引用',
+      onClick: (e) => {
+        e.stopPropagation();
+        openComposerPopover = openComposerPopover === 'plus' ? '' : 'plus';
+        renderComposer();
+      },
+    }, [createIcon('plus')]);
+
+    const schemeBtn = el('button', {
+      type: 'button',
+      className: `lca-compact-trigger ${openComposerPopover === 'scheme' ? 'is-open' : ''}`,
+      title: `当前方案：${scheme.name} (${scheme.model})`,
+      onClick: (e) => {
+        e.stopPropagation();
+        openComposerPopover = openComposerPopover === 'scheme' ? '' : 'scheme';
+        renderComposer();
+      },
+    }, [
+      createIcon('spark'),
+      el('span', { className: 'lca-compact-trigger-label', textContent: scheme.isCustom ? scheme.name : '酒馆同款' }),
+      createIcon('chevronDown'),
+    ]);
+
+    const thinkingBtn = el('button', {
+      type: 'button',
+      className: `lca-thinking-trigger ${effort ? 'is-explicit' : ''} ${openComposerPopover === 'thinking' ? 'is-open' : ''}`,
+      title: `思考档位：${effortLabel}（AUTO 默认不传入思考参数）`,
+      onClick: (e) => {
+        e.stopPropagation();
+        openComposerPopover = openComposerPopover === 'thinking' ? '' : 'thinking';
+        renderComposer();
+      },
+    }, [
+      el('span', { textContent: effortLabel }),
+      createIcon('chevronDown'),
+    ]);
+
+    const shieldBtn = el('button', {
+      type: 'button',
+      className: `lca-mini-icon-btn ${isStrict ? 'is-warn' : ''} ${openComposerPopover === 'permission' ? 'is-active' : ''}`,
+      title: isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）',
+      onClick: (e) => {
+        e.stopPropagation();
+        openComposerPopover = openComposerPopover === 'permission' ? '' : 'permission';
+        renderComposer();
+      },
+    }, [createIcon(isStrict ? 'shieldAlert' : 'shieldCheck')]);
+
+    const sendBtn = el('button', {
+      type: 'button',
+      className: 'lca-send-btn',
+      disabled: !connected,
+      title: '新建对话并发送',
+      'aria-label': '发送',
+      onClick: () => handleHomeSend(),
+    });
+    sendBtn.innerHTML = ICON_MARKUP.arrowUp;
+
+    const toolbar = el('div', { className: 'lca-composer-toolbar' }, [
+      el('div', { className: 'lca-composer-left' }, [plusBtn, schemeBtn, thinkingBtn]),
+      el('div', { className: 'lca-composer-right' }, [shieldBtn, sendBtn]),
+    ]);
+
+    const box = el('div', { className: 'lca-double-composer-outer' }, [
+      el('div', { className: 'lca-double-composer-inner' }, [textarea, toolbar]),
+    ]);
+
+    innerLimit.appendChild(box);
+    composerDock.replaceChildren(innerLimit);
+  }
+
+  function renderAll() {
+    renderBody();
+    renderComposer();
+  }
+
+  const onDocClickOutside = (e) => {
+    if (destroyed) return;
+    let changedBody = false;
+    let changedComposer = false;
+    if (openMenuSessionKey && !e.target.closest('.lca-session-row')) {
+      openMenuSessionKey = '';
+      confirmDeleteKey = '';
+      changedBody = true;
+    }
+    if (openComposerPopover && !composerDock.contains(e.target)) {
+      openComposerPopover = '';
+      changedComposer = true;
+    }
+    if (changedBody) renderBody();
+    if (changedComposer) renderComposer();
+  };
+  document.addEventListener('click', onDocClickOutside);
+
   return {
     activate() {
+      renderComposer();
       return loadData();
     },
     refresh() {
+      renderComposer();
       return loadData({ silent: true });
     },
     destroy() {
       destroyed = true;
+      document.removeEventListener('click', onDocClickOutside);
       container.innerHTML = '';
     },
   };

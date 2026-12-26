@@ -10,7 +10,7 @@ function buildBaseSystemPrompt({
 }) {
   const twNote = twInstalled
     ? '当前用户工作区已安装官方 TavernWeave（`scope: tw` 只读），编写正式角色卡时可查阅其中的 `.agents/skills/` 与 `AGENTS.md`。'
-    : '当前用户尚未拉取官方 TavernWeave 规则库（可在首页「TW 工作区」一键 0 Token 拉取）；你现在可以在当前卡工作区（`scope: card`，默认 `src/` 子目录）自由进行文件读写与结构校验。';
+    : '当前用户尚未拉取官方 TavernWeave 规则库（可在设置「TW 官方工作区」一键 0 Token 拉取）；你现在可以在当前卡工作区（`scope: card`，默认 `src/` 子目录）自由进行文件读写与结构校验。';
 
   const roleHeader = isSubagent
     ? '你是「本地Agent写卡器」派发的受控单层辅助子代理（嵌套深度 = 1，禁止再次派发子代理）。请专注高效地完成主代理委派的具体子任务，并输出清晰、可直接汇总的结果。'

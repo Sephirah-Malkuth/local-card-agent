@@ -1,19 +1,27 @@
 import {
   DEFAULT_LIMITS,
   DEFAULT_WORKSPACE_ID,
+  PERMISSION_MODES,
+  REASONING_EFFORT_OPTIONS,
   TOOL_NAMES,
 } from '../shared/constants.js';
 import {
   extractStreamingPreview,
   parseAssistantTurn,
 } from '../shared/tool-protocol.js';
+import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
 import { createChatChangeSummaryCard } from './diff-view.js';
+import { ICON_MARKUP, createIcon } from './icons.js';
 import {
   getLibsSafe,
   inspectStContextSnapshot,
   readMvuVariablesSnapshot,
 } from './st-bridge.js';
-import { updateSettings } from './storage.js';
+import {
+  getActiveReasoningEffort,
+  setActiveReasoningEffort,
+  updateSettings,
+} from './storage.js';
 
 let showdownConverter = null;
 
@@ -143,9 +151,18 @@ function makeStepPill({ name, target, status = 'ok', durationMs, args, outputTex
   const left = document.createElement('div');
   left.className = 'lca-step-summary-left';
 
-  const statusDot = document.createElement('span');
-  statusDot.className = `lca-pill ${status === 'running' ? 'is-accent' : status === 'error' ? 'is-danger' : 'is-ok'}`;
-  statusDot.textContent = status === 'running' ? '执行中' : status === 'error' ? '失败' : '完成';
+  let statusIndicator;
+  if (status === 'running') {
+    statusIndicator = document.createElement('span');
+    statusIndicator.className = 'lca-halo-dot';
+    statusIndicator.title = '执行中';
+  } else if (status === 'error') {
+    statusIndicator = createIcon('alert');
+    statusIndicator.style.color = 'var(--lca-danger)';
+  } else {
+    statusIndicator = createIcon('check');
+    statusIndicator.style.color = 'var(--lca-ok)';
+  }
 
   const nameSpan = document.createElement('span');
   nameSpan.className = 'lca-step-name';
@@ -155,7 +172,7 @@ function makeStepPill({ name, target, status = 'ok', durationMs, args, outputTex
   targetSpan.className = 'lca-step-target';
   targetSpan.textContent = target || '';
 
-  left.append(statusDot, nameSpan, targetSpan);
+  left.append(statusIndicator, nameSpan, targetSpan);
 
   const right = document.createElement('span');
   right.className = 'lca-muted';
@@ -200,6 +217,7 @@ export function createChatView(container, {
   onOpenSettings,
   onBackHome,
   onToggleIde = null,
+  onSettingsChanged = null,
   onSessionArchived,
   onSessionMutated,
   onWorkspaceDiffChanged = null,
@@ -208,7 +226,7 @@ export function createChatView(container, {
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let atPopoverOpen = false;
-  let atPopoverMode = 'root'; // 'root' | 'files'
+  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'thinking' | 'permission'
   let liveStreamMsgEl = null;
   let liveStreamBubbleEl = null;
   let liveStepsContainer = null;
@@ -230,9 +248,10 @@ export function createChatView(container, {
 
   const backHomeBtn = document.createElement('button');
   backHomeBtn.type = 'button';
-  backHomeBtn.className = 'lca-btn is-sm';
-  backHomeBtn.textContent = '‹ 首页';
+  backHomeBtn.className = 'lca-mini-icon-btn';
+  backHomeBtn.innerHTML = ICON_MARKUP.chevronLeft;
   backHomeBtn.title = '返回工作台首页';
+  backHomeBtn.setAttribute('aria-label', '返回工作台首页');
 
   const sessionTitleEl = document.createElement('span');
   sessionTitleEl.className = 'lca-chat-session-title';
@@ -253,7 +272,7 @@ export function createChatView(container, {
     ideToggleBtn = document.createElement('button');
     ideToggleBtn.type = 'button';
     ideToggleBtn.className = 'lca-btn is-sm';
-    ideToggleBtn.textContent = 'IDE';
+    ideToggleBtn.append(createIcon('code'), document.createTextNode('IDE'));
     ideToggleBtn.title = '切换至 IDE 视图（文件 / Diff / 检查点）';
     ideToggleBtn.addEventListener('click', () => {
       if (agentRunner.isRunning()) return;
@@ -264,9 +283,9 @@ export function createChatView(container, {
 
   const archiveBtn = document.createElement('button');
   archiveBtn.type = 'button';
-  archiveBtn.className = 'lca-btn is-sm';
-  archiveBtn.textContent = '归档关闭';
-  archiveBtn.title = '归档并关闭当前会话（可在首页「含已归档」中找回）';
+  archiveBtn.className = 'lca-mini-icon-btn';
+  archiveBtn.innerHTML = ICON_MARKUP.archive;
+  archiveBtn.title = '归档并关闭当前会话（可在首页筛选已归档找回）';
   toolbarRight.appendChild(archiveBtn);
 
   toolbar.append(toolbarLeft, toolbarRight);
@@ -287,9 +306,14 @@ export function createChatView(container, {
   const messagesEl = document.createElement('div');
   messagesEl.className = 'lca-messages';
 
-  // Ultra-clean input bar (ONLY input + @ + send/stop)
+  // Antigravity double-layer composer:
+  // Top: borderless textarea (Enter = newline only; send strictly via button click)
+  // Bottom: +/@ (upload attachment + @ mentions) + 5-tier Thinking selector + Shield permission toggle + Solid black circular white-arrow Send/Stop
   const composerWrap = document.createElement('div');
   composerWrap.className = 'lca-composer-wrap';
+
+  const composerLimit = document.createElement('div');
+  composerLimit.className = 'lca-composer-inner-limit';
 
   const atPopover = document.createElement('div');
   atPopover.className = 'lca-at-popover';
@@ -299,28 +323,73 @@ export function createChatView(container, {
   attachChipsEl.className = 'lca-attach-chips';
   attachChipsEl.style.display = 'none';
 
-  const composer = document.createElement('div');
-  composer.className = 'lca-composer';
+  const hiddenUploadInput = document.createElement('input');
+  hiddenUploadInput.type = 'file';
+  hiddenUploadInput.accept = UPLOAD_ACCEPT_ATTR;
+  hiddenUploadInput.style.display = 'none';
+  hiddenUploadInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    hiddenUploadInput.value = '';
+    if (!file || destroyed) return;
+    const res = await readLocalFileAsAttachment(file);
+    if (destroyed) return;
+    if (!res.ok) {
+      appendSystemNotice(res.error, true);
+      return;
+    }
+    attachments.push(res.attachment);
+    renderAttachments();
+    textarea.focus();
+  });
 
-  const atBtn = document.createElement('button');
-  atBtn.type = 'button';
-  atBtn.className = 'lca-at-btn';
-  atBtn.title = '使用 @ 快捷引用（文件 / 试玩 / 前端报错 / 世界书 / MVU）';
-  atBtn.setAttribute('aria-label', '激活 @ 快捷功能');
-  atBtn.textContent = '@';
+  const composerOuter = document.createElement('div');
+  composerOuter.className = 'lca-double-composer-outer';
+  const composer = document.createElement('div');
+  composer.className = 'lca-double-composer-inner';
 
   const textarea = document.createElement('textarea');
   textarea.className = 'lca-composer-input';
   textarea.rows = 1;
-  textarea.placeholder = '输入写卡指令，或输入 @ 引用文件 / 试玩 / 报错...';
+  textarea.placeholder = '输入写卡指令，点 + 上传附件或 @ 引用（回车仅换行）...';
+
+  const composerBar = document.createElement('div');
+  composerBar.className = 'lca-composer-toolbar';
+  const composerLeft = document.createElement('div');
+  composerLeft.className = 'lca-composer-left';
+  const composerRight = document.createElement('div');
+  composerRight.className = 'lca-composer-right';
+
+  const atBtn = document.createElement('button');
+  atBtn.type = 'button';
+  atBtn.className = 'lca-mini-icon-btn lca-at-btn';
+  atBtn.title = '上传附件或使用 @ 快捷引用（文件 / 试玩 / 前端报错 / 世界书 / MVU）';
+  atBtn.setAttribute('aria-label', '添加附件或 @ 引用');
+  atBtn.innerHTML = ICON_MARKUP.plus;
+
+  const thinkingBtn = document.createElement('button');
+  thinkingBtn.type = 'button';
+  thinkingBtn.className = 'lca-thinking-trigger';
+  const thinkingLabelSpan = document.createElement('span');
+  thinkingBtn.append(thinkingLabelSpan, createIcon('chevronDown'));
+
+  const permBtn = document.createElement('button');
+  permBtn.type = 'button';
+  permBtn.className = 'lca-mini-icon-btn';
 
   const sendBtn = document.createElement('button');
   sendBtn.type = 'button';
   sendBtn.className = 'lca-send-btn';
-  sendBtn.textContent = '发送';
+  sendBtn.setAttribute('aria-label', '发送');
+  sendBtn.title = '点击发送（键盘回车仅换行）';
+  sendBtn.innerHTML = ICON_MARKUP.arrowUp;
 
-  composer.append(atBtn, textarea, sendBtn);
-  composerWrap.append(atPopover, attachChipsEl, composer);
+  composerLeft.append(atBtn, thinkingBtn);
+  composerRight.append(permBtn, sendBtn);
+  composerBar.append(composerLeft, composerRight);
+  composer.append(textarea, composerBar);
+  composerOuter.appendChild(composer);
+  composerLimit.append(atPopover, attachChipsEl, composerOuter, hiddenUploadInput);
+  composerWrap.appendChild(composerLimit);
 
   container.append(toolbar, resumeBanner, messagesEl, composerWrap);
 
@@ -332,8 +401,23 @@ export function createChatView(container, {
     const ws = getWorkspaceId();
     workspacePill.textContent = ws;
     sessionTitleEl.textContent = activeSession?.title || '写卡对话';
-    archiveBtn.textContent = activeSession?.archived ? '恢复活跃' : '归档关闭';
+    archiveBtn.title = activeSession?.archived ? '恢复该会话为活跃状态' : '归档并关闭当前会话';
+    archiveBtn.classList.toggle('is-active', Boolean(activeSession?.archived));
     archiveBtn.disabled = !activeSession || agentRunner.isRunning();
+    syncComposerControls();
+  }
+
+  function syncComposerControls() {
+    const effort = getActiveReasoningEffort();
+    const opt = REASONING_EFFORT_OPTIONS.find((o) => o.value === (effort || ''));
+    thinkingLabelSpan.textContent = opt?.shortLabel || (effort || 'AUTO');
+    thinkingBtn.classList.toggle('is-explicit', Boolean(effort));
+    thinkingBtn.title = `思考档位：${opt?.label || effort || 'AUTO'}（AUTO 默认不传入思考参数）`;
+
+    const isStrict = getSettings()?.permissionMode === PERMISSION_MODES.STRICT;
+    permBtn.innerHTML = isStrict ? ICON_MARKUP.shieldAlert : ICON_MARKUP.shieldCheck;
+    permBtn.classList.toggle('is-warn', isStrict);
+    permBtn.title = isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）';
   }
 
   function isNearBottom() {
@@ -349,13 +433,15 @@ export function createChatView(container, {
 
   function autoResizeTextarea() {
     textarea.style.height = 'auto';
-    textarea.style.height = `${Math.min(140, Math.max(38, textarea.scrollHeight))}px`;
+    textarea.style.height = `${Math.min(132, Math.max(26, textarea.scrollHeight))}px`;
   }
 
   function updateSendButtonState() {
     const running = agentRunner.isRunning();
     sendBtn.classList.toggle('is-stop', running);
-    sendBtn.textContent = running ? '停止' : '发送';
+    sendBtn.innerHTML = running ? ICON_MARKUP.stopSquare : ICON_MARKUP.arrowUp;
+    sendBtn.title = running ? '点击停止并熔断任务' : '点击发送（键盘回车仅换行）';
+    sendBtn.setAttribute('aria-label', running ? '停止' : '发送');
     sendBtn.disabled = false;
     backHomeBtn.disabled = running;
     if (ideToggleBtn) ideToggleBtn.disabled = running;
@@ -614,6 +700,97 @@ export function createChatView(container, {
     textarea.focus();
   }
 
+  function openThinkingPopover() {
+    atPopoverOpen = true;
+    atPopoverMode = 'thinking';
+    atPopover.style.display = 'block';
+    atPopover.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'lca-popover-head';
+    head.textContent = '思考档位（AUTO 默认不传入思考参数）';
+    atPopover.appendChild(head);
+
+    const currentEffort = getActiveReasoningEffort();
+    for (const opt of REASONING_EFFORT_OPTIONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lca-popover-item';
+      const active = (currentEffort || '') === opt.value;
+      const lbl = document.createElement('span');
+      lbl.style.fontWeight = active ? '500' : '400';
+      lbl.textContent = opt.label;
+      btn.appendChild(lbl);
+      if (active) {
+        const dot = document.createElement('span');
+        dot.className = 'lca-halo-dot';
+        btn.appendChild(dot);
+      }
+      btn.addEventListener('click', () => {
+        setActiveReasoningEffort(opt.value);
+        closeAtPopover();
+        syncComposerControls();
+        onSettingsChanged?.();
+      });
+      atPopover.appendChild(btn);
+    }
+  }
+
+  function openPermissionPopover() {
+    atPopoverOpen = true;
+    atPopoverMode = 'permission';
+    atPopover.style.display = 'block';
+    atPopover.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'lca-popover-head';
+    head.textContent = '工具读写权限档位';
+    atPopover.appendChild(head);
+
+    const curPerm = getSettings()?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+    const perms = [
+      {
+        value: PERMISSION_MODES.WORKSPACE_AUTO,
+        title: '工作区自动放行（推荐）',
+        desc: '源码内自动读写与校验，回写酒馆前仍需确认',
+      },
+      {
+        value: PERMISSION_MODES.STRICT,
+        title: '严格确认模式',
+        desc: '每次写文件、改文件或执行校验均弹窗批准',
+      },
+    ];
+    for (const pm of perms) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lca-popover-item';
+      const active = curPerm === pm.value;
+      const box = document.createElement('div');
+      box.style.minWidth = '0';
+      box.style.flex = '1';
+      const t = document.createElement('div');
+      t.style.fontWeight = active ? '500' : '400';
+      t.textContent = pm.title;
+      const d = document.createElement('div');
+      d.className = 'lca-popover-item-sub';
+      d.textContent = pm.desc;
+      box.append(t, d);
+      btn.appendChild(box);
+      if (active) {
+        const dot = document.createElement('span');
+        dot.className = 'lca-halo-dot';
+        btn.appendChild(dot);
+      }
+      btn.addEventListener('click', () => {
+        updateSettings({ permissionMode: pm.value });
+        closeAtPopover();
+        syncComposerControls();
+        onSettingsChanged?.();
+      });
+      atPopover.appendChild(btn);
+    }
+  }
+
   function openAtRootMenu() {
     atPopoverOpen = true;
     atPopoverMode = 'root';
@@ -622,30 +799,45 @@ export function createChatView(container, {
 
     const items = [
       {
+        icon: 'paperclip',
+        label: '上传本地附件',
+        hint: '读取文本/JSON/HTML/MD 源码附件',
+        enabled: true,
+        onClick: () => {
+          closeAtPopover();
+          hiddenUploadInput.click();
+        },
+      },
+      {
+        icon: 'file',
         label: '@选文件',
         hint: '引用当前工作区源码文件（附 Token 估算）',
         enabled: true,
         onClick: () => openAtFilePicker(),
       },
       {
+        icon: 'chat',
         label: '@最近试玩',
         hint: '只读最近 1–5 楼酒馆试玩记录',
         enabled: true,
         onClick: () => openAtRecentFloorsMenu(),
       },
       {
+        icon: 'bug',
         label: '@前端报错',
         hint: '按需单次视口体检（平时零负载）',
         enabled: true,
         onClick: () => attachFrontendInspectionSnapshot(),
       },
       {
+        icon: 'book',
         label: '@当前世界书',
         hint: '只读绑定外部世界书 / 源码世界书摘要',
         enabled: true,
         onClick: () => attachCurrentWorldbookSummary(),
       },
       {
+        icon: 'database',
         label: '@MVU状态',
         hint: '只读当前试玩 MVU / stat_data 变量快照',
         enabled: true,
@@ -658,12 +850,18 @@ export function createChatView(container, {
       btn.type = 'button';
       btn.className = 'lca-at-item';
       btn.disabled = !item.enabled;
-      const left = document.createElement('strong');
+      const leftWrap = document.createElement('span');
+      leftWrap.className = 'lca-popover-item-left';
+      const ico = createIcon(item.icon);
+      ico.style.color = 'var(--lca-text-muted)';
+      const left = document.createElement('span');
+      left.style.fontWeight = '500';
       left.textContent = item.label;
+      leftWrap.append(ico, left);
       const right = document.createElement('span');
       right.className = 'lca-muted';
       right.textContent = item.hint;
-      btn.append(left, right);
+      btn.append(leftWrap, right);
       if (item.enabled && item.onClick) {
         btn.addEventListener('click', item.onClick);
       }
@@ -1135,9 +1333,22 @@ export function createChatView(container, {
   }
 
   // Event bindings
-  atBtn.addEventListener('click', () => {
-    if (atPopoverOpen) closeAtPopover();
+  atBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (atPopoverOpen && atPopoverMode === 'root') closeAtPopover();
     else openAtRootMenu();
+  });
+
+  thinkingBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (atPopoverOpen && atPopoverMode === 'thinking') closeAtPopover();
+    else openThinkingPopover();
+  });
+
+  permBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (atPopoverOpen && atPopoverMode === 'permission') closeAtPopover();
+    else openPermissionPopover();
   });
 
   textarea.addEventListener('input', () => {
@@ -1147,17 +1358,11 @@ export function createChatView(container, {
     }
   });
 
+  // Strict UX contract: default is click button to send; pressing Enter on keyboard ONLY inserts newline!
   textarea.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && atPopoverOpen) {
       e.preventDefault();
       closeAtPopover();
-      return;
-    }
-    // Desktop Enter to send (Shift+Enter newline); on touch devices let Enter insert newline naturally
-    const isCoarse = globalThis.matchMedia?.('(pointer: coarse)')?.matches;
-    if (e.key === 'Enter' && !e.shiftKey && !isCoarse && !e.isComposing) {
-      e.preventDefault();
-      handleSendOrStop();
     }
   });
 
@@ -1210,12 +1415,22 @@ export function createChatView(container, {
       updateSendButtonState();
       await ensureActiveSession(opts);
       if (destroyed) return;
+      if (Array.isArray(opts.initialAttachments) && opts.initialAttachments.length > 0) {
+        attachments = opts.initialAttachments.slice();
+        renderAttachments();
+      }
       if (opts.initialPrompt && typeof opts.initialPrompt === 'string') {
         textarea.value = opts.initialPrompt;
         autoResizeTextarea();
       } else if (typeof opts.draftText === 'string' && opts.draftText) {
         textarea.value = opts.draftText;
         autoResizeTextarea();
+      }
+      if (opts.openAtMenu) {
+        openAtRootMenu();
+      } else if (opts.autoSend && textarea.value.trim()) {
+        await handleSendOrStop();
+        return;
       }
       await appendChangeSummaryCardIfDirty();
     },

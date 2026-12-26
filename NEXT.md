@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块及真机实测前总检排雷（结构再审查 + 深度代码审查 + 全链路数字模拟与故障注入）均已完成收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **55 / 55 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷，以及 Antigravity 极简浅色/深色双主题 UI 视觉重塑均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **56 / 56 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收与后续修正清单迭代的条件。
 
 ---
 
@@ -21,7 +21,12 @@
   - ✅ **Phase 2**：纯 JS 异步 `.tar.gz` 官方 TW 拉取器（零 npm、零 `git`/`tar`、零同步压缩，支持 PAX 长路径）+ 纯异步 Node.js PNG `chara`/`ccv3` 读写与结构校验兜底（解决 Termux 无 `python3`）+ 卡库双起点（已有卡入库永久只读原卡备份并自动合并外部绑定世界书 / 从零新建 CCV3 空白卡）+ 单卡 ≤10 个滚动检查点与时光倒流 + 懒加载红绿 Diff（>50KB/1500 行自动 ±5 行上下文折叠）+ HTTP 409 冲突三选一与原地热回写免 F5；
   - ✅ **Phase 3**：零平时负载按需前端视口体检（仅 2 个被动错误监听 30 条环形缓冲、零 `MutationObserver`、零平时 DOM 扫描）+ 完整 `@` 快捷激活菜单（`@选文件`/`@最近试玩`/`@前端报错`/`@当前世界书`/`@MVU状态`，全部只读并附 Token 估算）+ 主/子代理三模式多模型池（跟随 / 固定方案 / 多模型池，`spawn_subagent` 硬限深度 1 + 统一并发限流 + `AbortController` 级联熔断）+ 默认关闭的自配 `URL + API Key` 联网搜索（`web_search`，未开启不暴露、Key 仅存浏览器 `localStorage` 内存透传零落盘）；
   - ✅ **Phase 4**：纯对话 ↔ IDE 一键双视图（手机顶部分段标签 `对话 | 文件 | Diff | 检查点`，宽屏经典三栏 + 源码编辑 + 检查点时光机）+ TW 官方直连双轨更新（轨道 1 默认 0 Token 含 `.tw-backup` 备份、`AGENTS.md` 用户区保留与 `check-client.mjs` 自检自动回滚；轨道 2 Agent 智能更新弹窗醒目提示耗 Token 并隔离暂存发起迁移会话）+ 全套红线静态审计；
-  - ✅ **真机实测前总检排雷（结构审查 + 代码深审 + 全链路数字模拟）**：修复了真实 Node 18/20+ Express 下 `req.on('close')` 提前掐断自定义 API SSE 流、`./.meta.json` 与 `./.backups/original.png` 绕过保护目录守卫、Termux/Docker 符号链接根目录 `list_files`/`search_files` 相对路径异常、5000 行大文件分散改动 Diff 退化（升级精确 Myers O(ND) 算法）、ST 世界书 `null` 变 `0`/重复 `uid`/扩展字段无损往返、PNG `iTXt` 块与对象型 `character_book.entries` 兼容、IDE 截断大文件只读锁防覆盖截断、TW 双目录布局与原子替换锁、子代理池容错与中止传播、`onboarding`/`settings`/`chat`/`ide` 销毁守卫与 XSS/循环 MVU 防护等 18 项实锤缺陷，新增 `tests/digital-simulation.test.mjs` 全链路数字模拟套件（**55 / 55 全绿**）。
+  - ✅ **真机实测前总检排雷（结构审查 + 代码深审 + 全链路数字模拟）**：修复了真实 Node 18/20+ Express 下 `req.on('close')` 提前掐断自定义 API SSE 流、`./.meta.json` 与 `./.backups/original.png` 绕过保护目录守卫、Termux/Docker 符号链接根目录 `list_files`/`search_files` 相对路径异常、5000 行大文件分散改动 Diff 退化（升级精确 Myers O(ND) 算法）、ST 世界书 `null` 变 `0`/重复 `uid`/扩展字段无损往返、PNG `iTXt` 块与对象型 `character_book.entries` 兼容、IDE 截断大文件只读锁防覆盖截断、TW 双目录布局与原子替换锁、子代理池容错与中止传播、`onboarding`/`settings`/`chat`/`ide` 销毁守卫与 XSS/循环 MVU 防护等 18 项实锤缺陷，新增 `tests/digital-simulation.test.mjs` 全链路数字模拟套件；
+  - ✅ **UI 视觉体系重塑（Antigravity 极简浅色/深色双主题）**：
+    - 全面重写 `style.css`：全部 CSS 变量严格隔离于 `.lca-shell` / `.lca-shell[data-theme="dark"]`（零 `:root` 泄漏、零 `backdrop-filter: blur()`，彻底防止被 SillyTavern 深色宿主皮肤串色），新增统一 `1.5px` 单色细线内联 SVG 图标库 `client/icons.js`（零 Emoji）；
+    - 顶栏改为 52px 极简结构（彩色徽标 + 浅描边 API 方案下拉胶囊 + 设置/刷新/窗口形态/**右上角日间月亮·夜间太阳主题切换键**/关闭，已去除头像圈）；
+    - 首页采用无边框细线导航 + `项目列表 ∨` 分组工作区会话树（蓝芯浅蓝光晕圆点 + 紧凑相对时间 + `···` 轻量菜单）+ 底部双层柔边大圆角悬浮输入盒；**「TW 官方工作区与双轨更新」已从首页移回「设置」二级子页**；
+    - 首页与对话底部输入栏统一升级：`+` 号菜单支持**上传本地文本附件**（`client/attachment-upload.js`）与 `@` 快捷引用；新增单行**思考档位选择器**（默认 `AUTO` 不发送思考参数 + `low` / `medium` / `high` / `xhigh` 共 5 档）；盾形图标绑定真实**工具读写权限档位**（`workspace_auto` 工作区自动放行 / `strict` 严格确认模式）；纯黑圆形白色箭头发送键（**默认点击按钮发送，键盘回车仅换行**）。
 
 ---
 
@@ -42,7 +47,8 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.0` + 生命周期钩子）、单例入口、AGY Mobile-First 深色样式（纯对话 + Diff + IDE 三栏/手机标签页） |
+| `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.0` + 生命周期钩子）、单例入口、Antigravity 极简浅色/深色隔离样式（`.lca-shell` 作用域、零模糊） |
+| `client/icons.js` / `client/attachment-upload.js` | 统一 `1.5px` 单色细线内联 SVG 图标集（零 Emoji）与本地文本附件读取/截断估算器 |
 | `shared/constants.js` | 全局配额（检查点 10、大文件 Diff 50KB/1500 行 ±5 折叠、子代理深度 1、搜索 8000 字截断）、工具开关解析 `resolveEnabledTools`、空默认推理参数工具 |
 | `shared/tool-protocol.js` | 防碰撞纯文本工具协议、跨 chunk `createSentinelScanner`、支持 `spawn_subagent`（含模型池提示）与按需暴露的 `web_search` |
 | `client/st-bridge.js` | ST 1.19 能力探测、预设条目读取、`buildStGeneratePayload`、只读 `readMvuVariablesSnapshot`、原地热回写免 F5 缓存刷新 `refreshStCachesAfterApply` |
@@ -57,9 +63,9 @@
 | `client/card-library-view.js` | Phase 2 完整卡库（起点 1：选酒馆已有卡入库含原卡永久备份与外部世界书合并；起点 2：从零新建 CCV3 空白卡；隔离工作区快捷进对话/Diff/IDE） |
 | `client/chat-view.js` | 极简纯对话视图（完整 5 项只读 `@` 菜单含 Token 估算、100ms 节流 `morphdom`、写卡完成后自动附折叠改动汇总卡片、纯对话↔IDE 一键切换） |
 | `client/ide-view.js` | Phase 4 IDE 双视图（手机顶部标签 `对话 \| 文件 \| Diff \| 检查点` 保持对话常驻；宽屏经典三栏：源码/TW只读文件树 + 编辑器/Diff/检查点时光机 + 实时对话） |
-| `client/home-view.js` | AGY 默认首页（状态/续接卡、2×2 模块入口、官方 TW 双轨更新面板含 0 Token 直接拉取/备份回滚 & 耗 Token 二次确认 Agent 智能更新、可折叠跨工作区会话管理） |
+| `client/home-view.js` | Antigravity 极简首页（无框细线入口、`项目列表 ∨` 分组会话树与蓝晕圆点/`···` 菜单、底部双层大圆角输入盒含上传附件/思考档位/读写权限盾/箭头发送键） |
 | `client/onboarding.js` | 0 状态 3 步引导（步骤 2 已接入一键 0 Token 纯 JS 官方 TW 拉取与纯 Node PNG 兜底状态提示） |
-| `client/settings-panel.js` | 分组折叠 + 二级/三级菜单设置（7 大分组含「子代理模型池与联网搜索」子页、三级折叠空默认参数、预设筛选全选/全不选、双导出分家、防误伤卸载引导） |
+| `client/settings-panel.js` | 分组折叠 + 二级/三级菜单设置（8 大分组含独立「TW 官方工作区与双轨更新」与「子代理模型池与联网搜索」子页、5 档 `AUTO..xhigh` 思考参数、日间/夜间主题、双导出分家、防误伤卸载引导） |
 | `client/workbench.js` | 总控路由（`onboarding/home/library/chat/ide/diff/settings`）、宽屏可折叠 AGY 侧栏、挂载/清理被动错误监听 |
 | `server/tw-updater.mjs` + `server/routes/tw.mjs` | 纯 JS 异步 `.tar.gz` 官方 TW 拉取与双轨更新器（流式 `createGunzip` + POSIX ustar/PAX/GNU LongName、符号链接与路径穿越拦截、`AGENTS.md` 标记区合并、`.tw-backup` 与 `check-client.mjs` 自检自动回滚、`tw-staging/` 隔离暂存） |
 | `server/png-card.mjs` | 纯异步 Node.js PNG `chara`+`ccv3` 双块读写、IEEE CRC32 校验、占位封面异步生成与 CCV2/CCV3 结构校验兜底 |
@@ -68,7 +74,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（POST JSON / GET Query、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘、自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（55 项用例全部通过）**，含红线静态审计门禁与全链路数字模拟/故障注入套件 |
+| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（56 项用例全部通过）**，含红线静态审计门禁与全链路数字模拟/故障注入套件 |
 
 ---
 
@@ -101,3 +107,29 @@
   - [ ] 手机窄屏（360px）点击对话顶条「IDE」→ 顶部出现 **`对话 | 文件 | Diff | 检查点`** 4 标签页，切去编辑文件/看 Diff/看检查点再切回「对话」不丢失状态；点「切回纯对话」记忆偏好；
   - [ ] 宽屏（≥860px）展开三栏 IDE（左文件树含 `卡源码 / TW 只读`、中编辑器/Diff/检查点时光机、右实时对话），手动改源码保存并热回写验证通过。
 - [ ] **F. 排错诊断与防误伤卸载**：复制 Markdown 排错报告核验零密钥/零正文泄漏；用 `scripts/uninstall.mjs --dry-run` 核验所有清理路径精确无误伤。
+
+---
+
+## 5. 待修正与后续增强清单（供下一会话逐项补齐）
+
+> 本轮仅完成前端 Antigravity 视觉体系重塑及现有后端能力对接；以下在 UI 交互中已预留入口或涉及后端/协议深水区扩展的能力，统一沉淀于此供新会话按优先级补齐：
+
+1. **上传附件 · 图片多模态与二进制资产落盘（`+` 号上传附件扩展）**
+   - **当前状态**：`+` 号「上传本地附件」已可即刻读取 `.txt / .md / .json / .html / .css / .js / .yaml / .csv` 等文本源码（前 24KB 截断 + Token 估算）并作为只读上下文块随消息发送；遇到图片或二进制文件会温和提示暂未接入。
+   - **待补齐项**：
+     - [ ] **多模态图片消息支持（PNG/JPG/WebP）**：改造 `client/prompt-assembler.js`、`client/st-bridge.js`（`buildStGeneratePayload`）、`server/llm-proxy.mjs` 与 `server/session-store.mjs`，使其在仅文本时保持 `content: string` 兼容，在携带图片附件时支持标准多模态 `content: [{ type: 'text' }, { type: 'image_url' }]` 数组结构、前端压缩限流与会话媒体引用存储；
+     - [ ] **工作区附件 / 角色卡封面直传接口**：在 `server/routes/cards.mjs` 新增受沙箱路径与大小限制的上传路由（例如将 PNG/JPG 直接设为角色卡封面或保存到当前卡工作区指定目录），避免大体积 Base64 塞爆 LLM 上下文。
+
+2. **思考档位 `xhigh` 跨上游厂商适配与降级保护**
+   - **当前状态**：底栏与设置已完整提供 **5 档思考等级**（`AUTO` 默认不传字段 + `low` / `medium` / `high` / `xhigh`），选 `AUTO` 时不写入请求体，选其余 4 档时统一透传 `reasoning_effort`。
+   - **待补齐项**：
+     - [ ] **多厂商协议映射**：在 `client/st-bridge.js` 与 `server/llm-proxy.mjs` 中针对不同上游模型家族补齐思考参数映射与兼容性验证（如 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens`、Gemini `thinkingConfig` / `thinkingLevel`），以及针对不识别 `xhigh` 返回 HTTP 400 的旧反代提供自动降级至 `high` 或清晰报错提示；
+     - [ ] **SillyTavern 1.19+ 兼容态 `xhigh` 透传实测**：在真机/云酒馆实测 `chat_completion_source` 为 `openai` / `claude` / `makersuite` / `custom` 时 ST 后端是否原样保留 `reasoning_effort: 'xhigh'`。
+
+3. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
+   - **当前状态**：底栏盾形图标已真实接入代码现有两档 `PERMISSION_MODES`：`workspace_auto`（工作区自动放行 + 酒馆回写强确认）与 `strict`（每次写/改文件与校验弹窗确认）。
+   - **待补齐项（可选）**：
+     - [ ] 若需要「只读咨询、完全禁止改卡」档位，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `client/agent-runner.js` 与 `shared/constants.js`（`resolveEnabledTools`）中过滤掉 `write_file` / `edit_file` / `run_tw_card`。
+
+4. **全端真机样式微调（首次实机打开后复核）**
+   - [ ] 在真实手机端（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏实测软键盘抬升时底部双层输入盒贴合度、浅色/深色模式下与 SillyTavern 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行溢出情况。

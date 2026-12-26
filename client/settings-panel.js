@@ -2,14 +2,17 @@ import {
   CHANNEL_MODES,
   DEFAULT_LIMITS,
   DEFAULT_LLM_PARAMS,
+  DEFAULT_WORKSPACE_ID,
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
   SUBAGENT_MODES,
+  THEME_MODES,
   WINDOW_MODES,
   WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
   pickExplicitLlmParams,
 } from '../shared/constants.js';
+import { createIcon } from './icons.js';
 import {
   cleanAllLocalExtensionData,
   duplicateCustomProfile,
@@ -197,6 +200,10 @@ function buildParamsFoldSection({
 export function renderSettingsPanel(container, {
   apiClient = null,
   health = null,
+  getHealth = null,
+  onRecheckHealth = null,
+  onStartSmartUpdateSession = null,
+  initialSubpage = 'root',
   diagnostics = null,
   buildDiagnosticBundle = null,
   onSettingsChanged,
@@ -205,13 +212,20 @@ export function renderSettingsPanel(container, {
   onBackHome,
   onBackToChat,
 }) {
-  let subPage = 'root'; // 'root' | 'api' | 'api-editor' | 'presets' | 'ui' | 'agent' | 'storage' | 'uninstall'
+  let subPage = initialSubpage || 'root'; // 'root' | 'api' | 'api-editor' | 'presets' | 'tw' | 'ui' | 'agent' | 'subagent-search' | 'storage' | 'uninstall'
   let statusBanner = '';
   let statusIsError = false;
   let includeParseSnippet = false;
   let presetFilter = '';
   let confirmDeleteProfileId = '';
   let armedBrowserClean = false;
+
+  // TW dual-track update state (moved cleanly from Home into Settings)
+  let twBusy = false;
+  let twActionMsg = '';
+  let twActionErr = false;
+  let twSmartStaged = null;
+  let showSmartConfirmModal = false;
 
   // Draft state for Level 3 API Scheme Editor
   let editorDraft = null;
@@ -293,14 +307,19 @@ export function renderSettingsPanel(container, {
     navigateTo('api-editor');
   }
 
-  function makeSubHeader(title, { backLabel = '‹ 返回设置', onBack = () => navigateTo('root'), rightBadge = null } = {}) {
+  function currentHealth() {
+    return (typeof getHealth === 'function' ? getHealth() : null) || health;
+  }
+
+  function makeSubHeader(title, { backLabel = '返回设置', onBack = () => navigateTo('root'), rightBadge = null } = {}) {
     return el('div', { className: 'lca-subpage-bar' }, [
       el('button', {
         type: 'button',
-        className: 'lca-btn is-sm',
-        textContent: backLabel,
+        className: 'lca-mini-icon-btn',
+        title: backLabel,
+        'aria-label': backLabel,
         onClick: onBack,
-      }),
+      }, [createIcon('chevronLeft')]),
       el('strong', { className: 'lca-subpage-title', textContent: title }),
       rightBadge,
     ]);
@@ -308,11 +327,14 @@ export function renderSettingsPanel(container, {
 
   function renderRootMenu(scroll, settings) {
     const scheme = getActiveApiSchemeSummary();
+    const h = currentHealth();
+    const tw = h?.twWorkspace || {};
+    const twInstalled = Boolean(tw.installed);
     const counts = diagnostics?.getCounts?.() || { requests: 0, tools: 0, errors: 0 };
     const totalDiag = counts.requests + counts.tools + counts.errors;
 
     scroll.appendChild(makeSubHeader('插件设置', {
-      backLabel: '‹ 返回首页',
+      backLabel: '返回首页',
       onBack: handleBackExit,
       rightBadge: el('span', { className: 'lca-pill', textContent: '层级收纳' }),
     }));
@@ -333,6 +355,7 @@ export function renderSettingsPanel(container, {
     const menuItems = [
       {
         id: 'api',
+        icon: 'key',
         title: 'API 与模型方案',
         desc: scheme.isCustom
           ? `自定义：${scheme.name} · ${scheme.model}${scheme.explicitParamCount > 0 ? ` · ${scheme.explicitParamCount} 项参数` : ''}`
@@ -342,27 +365,25 @@ export function renderSettingsPanel(container, {
       },
       {
         id: 'presets',
+        icon: 'shieldCheck',
         title: '预设破限条目',
         desc: '仅勾选破限条目，勿勾选写作/RP；拦截类破限插件默认自动穿透',
         badge: `已选 ${settings.selectedPresetPromptIds.length} 项`,
         badgeCls: settings.selectedPresetPromptIds.length > 0 ? 'is-ok' : '',
       },
       {
-        id: 'ui',
-        title: '入口、窗口与交互',
-        desc: `当前入口：${enabledEntries || '无'}`,
-        badge: WINDOW_MODE_NAMES[settings.windowMode] || '全屏',
-        badgeCls: '',
-      },
-      {
-        id: 'agent',
-        title: 'Agent 权限与运行限额',
-        desc: settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认',
-        badge: `${settings.maxSteps} 步 · 并发 ${settings.customConcurrency}`,
-        badgeCls: '',
+        id: 'tw',
+        icon: 'rocket',
+        title: 'TW 官方工作区与双轨更新',
+        desc: twInstalled
+          ? `已安装 ${tw.skillCount || 0} 项技能 · 轨道 1 (0 Token) / 轨道 2 (Agent 迁移)`
+          : '直连官方 LiarMTTT/TavernWeave 纯 JS 异步拉取（0 Token）',
+        badge: twInstalled ? (tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : '已就绪') : '待拉取',
+        badgeCls: twInstalled ? 'is-ok' : 'is-warn',
       },
       {
         id: 'subagent-search',
+        icon: 'cpu',
         title: '子代理模型池与联网搜索',
         desc: (() => {
           const subMode = settings.subagent?.mode || SUBAGENT_MODES.FOLLOW_MAIN;
@@ -376,7 +397,24 @@ export function renderSettingsPanel(container, {
         badgeCls: settings.webSearch?.enabled ? 'is-ok' : '',
       },
       {
+        id: 'ui',
+        icon: 'layout',
+        title: '主题、入口与窗口',
+        desc: `${settings.theme === THEME_MODES.DARK ? '夜间模式' : '日间浅色默认'} · 入口：${enabledEntries || '无'}`,
+        badge: WINDOW_MODE_NAMES[settings.windowMode] || '全屏',
+        badgeCls: '',
+      },
+      {
+        id: 'agent',
+        icon: 'sliders',
+        title: 'Agent 读写权限与限额',
+        desc: settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认',
+        badge: `${settings.maxSteps} 步 · 并发 ${settings.customConcurrency}`,
+        badgeCls: '',
+      },
+      {
         id: 'storage',
+        icon: 'hardDrive',
         title: '存储位置、备份与排错诊断',
         desc: '方案 1A 固定只读路径 · 双导出彻底分家',
         badge: `诊断 ${totalDiag} 条`,
@@ -384,6 +422,7 @@ export function renderSettingsPanel(container, {
       },
       {
         id: 'uninstall',
+        icon: 'trash',
         title: '彻底卸载与缓存擦除',
         desc: '一键防误伤卸载脚本 · 擦除本机浏览器 Key 与缓存',
         badge: '安全清理',
@@ -398,6 +437,7 @@ export function renderSettingsPanel(container, {
         className: 'lca-menu-item',
         onClick: () => navigateTo(item.id),
       }, [
+        el('span', { className: 'lca-menu-item-icon' }, [createIcon(item.icon)]),
         el('div', { className: 'lca-menu-item-body' }, [
           el('div', { className: 'lca-menu-item-top' }, [
             el('span', { className: 'lca-menu-item-title', textContent: item.title }),
@@ -405,7 +445,7 @@ export function renderSettingsPanel(container, {
           ]),
           el('div', { className: 'lca-menu-item-desc', textContent: item.desc }),
         ]),
-        el('span', { className: 'lca-menu-chevron', textContent: '›' }),
+        el('span', { className: 'lca-menu-chevron' }, [createIcon('chevronRight')]),
       ]));
     }
     scroll.appendChild(list);
@@ -1013,14 +1053,247 @@ export function renderSettingsPanel(container, {
     scroll.appendChild(card);
   }
 
+  function renderTwSubPage(scroll, settings) {
+    const h = currentHealth();
+    const connected = Boolean(h?.ok);
+    const tw = h?.twWorkspace || {};
+    const twInstalled = Boolean(tw.installed);
+    const pyOk = Boolean(h?.python3?.available);
+    const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+
+    scroll.appendChild(makeSubHeader('TW 官方工作区与双轨更新', {
+      rightBadge: el('span', {
+        className: `lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}`,
+        textContent: twInstalled ? (tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : '已就绪') : '待拉取',
+      }),
+    }));
+
+    const twCard = el('div', { className: 'lca-card' }, [
+      el('div', { className: 'lca-row', style: { marginBottom: '10px' } }, [
+        el('span', {
+          className: `lca-pill ${tw.hasAgentsMd ? 'is-ok' : 'is-warn'}`,
+          textContent: `AGENTS.md: ${tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : (tw.hasAgentsMd ? '已存在' : '待拉取')}`,
+        }),
+        el('span', {
+          className: `lca-pill ${tw.skillCount > 0 ? 'is-ok' : 'is-warn'}`,
+          textContent: `技能数: ${tw.skillCount || 0}`,
+        }),
+        el('span', {
+          className: `lca-pill ${pyOk ? 'is-ok' : 'is-accent'}`,
+          textContent: pyOk ? `python3: ${h.python3.version}` : '纯 Node PNG 兜底已就绪',
+        }),
+      ]),
+      twActionMsg
+        ? el('div', {
+            className: `lca-callout ${twActionErr ? 'is-danger' : 'is-info'}`,
+            textContent: twActionMsg,
+          })
+        : null,
+      el('div', { className: 'lca-row', style: { marginBottom: '10px' } }, [
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm is-primary',
+          disabled: !connected || twBusy || !apiClient?.directUpdateTw,
+          textContent: twBusy
+            ? '正在直连官方拉取...'
+            : (twInstalled ? '轨道 1 · 直接拉取更新（0 Token）' : '一键拉取官方 TW（0 Token）'),
+          onClick: async () => {
+            twBusy = true;
+            twActionMsg = '';
+            twActionErr = false;
+            render();
+            try {
+              const res = await apiClient.directUpdateTw();
+              if (destroyed) return;
+              twActionMsg = `直接拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，v${res.version}` : ''}），已通过自检且保留了你的自定义区块。`;
+              twActionErr = false;
+              await onRecheckHealth?.();
+            } catch (err) {
+              if (destroyed) return;
+              twActionMsg = `直接拉取失败：${err.message}`;
+              twActionErr = true;
+            } finally {
+              twBusy = false;
+              if (!destroyed) render();
+            }
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          disabled: !connected || twBusy || !apiClient?.stageSmartUpdateTw,
+          textContent: '轨道 2 · Agent 智能更新（耗 Token）',
+          onClick: () => {
+            showSmartConfirmModal = true;
+            render();
+          },
+        }),
+        tw.backupAvailable
+          ? el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              disabled: !connected || twBusy || !apiClient?.rollbackTw,
+              textContent: '从备份回滚',
+              onClick: async () => {
+                twBusy = true;
+                render();
+                try {
+                  const res = await apiClient.rollbackTw();
+                  if (destroyed) return;
+                  twActionMsg = `已从 .tw-backup 回滚 TW 工作区（版本：${res.status?.frontDoorVersion || '已恢复'}）。`;
+                  twActionErr = false;
+                  await onRecheckHealth?.();
+                } catch (err) {
+                  if (destroyed) return;
+                  twActionMsg = `回滚失败：${err.message}`;
+                  twActionErr = true;
+                } finally {
+                  twBusy = false;
+                  if (!destroyed) render();
+                }
+              },
+            })
+          : null,
+      ]),
+      (twSmartStaged || tw.stagingAvailable)
+        ? el('div', { className: 'lca-callout is-warn' }, [
+            el('div', {
+              style: { fontWeight: '500', marginBottom: '6px' },
+              textContent: twSmartStaged
+                ? `隔离暂存新版已就绪（${twSmartStaged.currentVersion || '未安装'} → ${twSmartStaged.incomingVersion || '最新'}：+${twSmartStaged.summary?.addedCount || 0} / ~${twSmartStaged.summary?.modifiedCount || 0} / -${twSmartStaged.summary?.removedCount || 0}）`
+                : '检测到已拉取的隔离暂存新版（tw-staging/），可继续应用或发起迁移会话。',
+            }),
+            el('div', { className: 'lca-row' }, [
+              twSmartStaged && onStartSmartUpdateSession
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-btn is-sm is-primary',
+                    textContent: '发起一次性迁移会话（耗 Token）',
+                    onClick: () => {
+                      onStartSmartUpdateSession({
+                        workspaceId: activeWs,
+                        title: `TW 智能更新 ${twSmartStaged.incomingVersion || ''}`.trim(),
+                        initialPrompt: twSmartStaged.suggestedPrompt,
+                      });
+                    },
+                  })
+                : null,
+              el('button', {
+                type: 'button',
+                className: `lca-btn is-sm ${twSmartStaged ? '' : 'is-primary'}`,
+                disabled: twBusy,
+                textContent: '直接应用暂存新版（0 Token）',
+                onClick: async () => {
+                  twBusy = true;
+                  render();
+                  try {
+                    const res = await apiClient.applySmartUpdateTw();
+                    if (destroyed) return;
+                    twSmartStaged = null;
+                    twActionMsg = `已将暂存新版应用到 TW 工作区（v${res.version || '最新'}）并通过自检。`;
+                    twActionErr = false;
+                    await onRecheckHealth?.();
+                  } catch (err) {
+                    if (destroyed) return;
+                    twActionMsg = `应用暂存失败：${err.message}`;
+                    twActionErr = true;
+                  } finally {
+                    twBusy = false;
+                    if (!destroyed) render();
+                  }
+                },
+              }),
+            ]),
+          ])
+        : null,
+      el('div', {
+        className: 'lca-muted',
+        textContent:
+          '直连官方 LiarMTTT/TavernWeave（PolyForm Noncommercial License 1.0.0），零内嵌原文件，绝不触碰 cards/ 与 .sessions/。轨道 1 默认 0 Token 含备份与自检自动回滚；Termux 如需完整 Python tw_card.py 可选运行 pkg install python。',
+      }),
+    ]);
+    scroll.appendChild(twCard);
+
+    if (showSmartConfirmModal) {
+      const overlay = el('div', { className: 'lca-confirm-modal' }, [
+        el('div', { className: 'lca-confirm-dialog' }, [
+          el('div', { className: 'lca-card-title' }, [
+            el('span', { textContent: '确认启动 · TW Agent 智能更新' }),
+            el('span', { className: 'lca-pill is-warn', textContent: '会消耗 Token' }),
+          ]),
+          el('div', {
+            className: 'lca-callout is-warn',
+            textContent:
+              '醒目提醒：轨道 2「Agent 智能更新」会将官方新版 TW 拉取到隔离暂存目录，并允许你发起独立一次性 Agent 迁移会话，该过程会消耗你当前已配置 API 的 Token。日常常规更新推荐使用免费的「轨道 1 · 0 Token 直接拉取」。',
+          }),
+          el('div', { className: 'lca-row', style: { justifyContent: 'flex-end', marginTop: '12px' } }, [
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: '取消',
+              onClick: () => {
+                showSmartConfirmModal = false;
+                render();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm is-primary',
+              disabled: twBusy,
+              textContent: '确认拉取至隔离暂存目录',
+              onClick: async () => {
+                showSmartConfirmModal = false;
+                twBusy = true;
+                twActionMsg = '';
+                twActionErr = false;
+                render();
+                try {
+                  twSmartStaged = await apiClient.stageSmartUpdateTw();
+                  if (destroyed) return;
+                  twActionMsg = '已将官方新版 TW 拉取到隔离暂存目录（不影响现有工作区），请选择发起迁移会话或直接应用。';
+                  twActionErr = false;
+                  await onRecheckHealth?.();
+                } catch (err) {
+                  if (destroyed) return;
+                  twActionMsg = `拉取暂存失败：${err.message}`;
+                  twActionErr = true;
+                } finally {
+                  twBusy = false;
+                  if (!destroyed) render();
+                }
+              },
+            }),
+          ]),
+        ]),
+      ]);
+      scroll.appendChild(overlay);
+    }
+  }
+
   function renderUiSubPage(scroll, settings) {
-    scroll.appendChild(makeSubHeader('入口、窗口与交互'));
+    scroll.appendChild(makeSubHeader('主题、入口与窗口'));
     if (statusBanner) {
       scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: statusBanner }));
     }
 
+    const themeSelect = el('select', {
+      className: 'lca-select',
+      onChange: (e) => {
+        updateSettings({ theme: e.target.value });
+        notifyChange(e.target.value === THEME_MODES.DARK ? '已切换至夜间深色模式。' : '已切换至日间极简浅色模式。');
+      },
+    }, [
+      el('option', { value: THEME_MODES.LIGHT, textContent: '日间极简浅色（Antigravity 默认）' }),
+      el('option', { value: THEME_MODES.DARK, textContent: '夜间深色模式' }),
+    ]);
+    themeSelect.value = settings.theme === THEME_MODES.DARK ? THEME_MODES.DARK : THEME_MODES.LIGHT;
+
     const card = el('div', { className: 'lca-card' });
-    card.appendChild(el('div', { className: 'lca-card-title', textContent: '启动入口开关' }));
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('label', { textContent: '界面日间 / 夜间主题（也可在顶栏右上角一键切换）' }),
+      themeSelect,
+    ]));
+    card.appendChild(el('div', { className: 'lca-card-title', style: { marginTop: '12px' }, textContent: '启动入口开关' }));
 
     const entryItems = [
       ['orb', '可拖吸边悬浮球（空闲半透明）'],
@@ -1482,7 +1755,8 @@ export function renderSettingsPanel(container, {
     };
 
     // Scheme 1A locked read-only path
-    const storagePathText = health?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
+    const h = currentHealth();
+    const storagePathText = h?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
     scroll.appendChild(el('div', { className: 'lca-card' }, [
       el('div', { className: 'lca-card-title' }, [
         el('span', { textContent: '工作区存储位置（方案 1A 锁定只读）' }),
@@ -1669,7 +1943,7 @@ export function renderSettingsPanel(container, {
         el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '两步彻底卸载（三重指纹校验，零误伤）' }),
         el('div', {
           className: 'lca-muted',
-          style: { color: '#fecaca' },
+          style: { color: 'var(--lca-danger)' },
           textContent: '第一步擦除浏览器本地 Key 与缓存；第二步在 SillyTavern 根目录运行一键卸载脚本即可清除扩展本体、后端垫片、工作区及 settings.json 残留键——绝不误伤酒馆原角色卡、世界书、聊天记录与其他插件（加 --keep-workspaces 可保留卡源码）。',
         }),
       ]),
@@ -1715,6 +1989,7 @@ export function renderSettingsPanel(container, {
     if (subPage === 'api') renderApiSubPage(scroll, settings);
     else if (subPage === 'api-editor') renderApiEditorSubPage(scroll);
     else if (subPage === 'presets') renderPresetsSubPage(scroll, settings);
+    else if (subPage === 'tw') renderTwSubPage(scroll, settings);
     else if (subPage === 'ui') renderUiSubPage(scroll, settings);
     else if (subPage === 'agent') renderAgentSubPage(scroll, settings);
     else if (subPage === 'subagent-search') renderSubagentAndSearchSubPage(scroll, settings);

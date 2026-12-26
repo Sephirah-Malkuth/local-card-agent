@@ -1,4 +1,5 @@
 import { DEFAULT_WORKSPACE_ID } from '../shared/constants.js';
+import { createIcon } from './icons.js';
 import { getSettings, updateSettings } from './storage.js';
 
 function el(tag, attrs = {}, children = []) {
@@ -43,6 +44,7 @@ function formatTime(ts) {
 export function createCardLibraryView(container, {
   apiClient,
   getHealth,
+  initialPanel = 'workspaces',
   onBackHome,
   onOpenWorkspaceChat,
   onOpenWorkspaceDiff,
@@ -53,7 +55,7 @@ export function createCardLibraryView(container, {
   let stCharacters = [];
   let loading = true;
   let hasLoadedOnce = false;
-  let activePanel = 'workspaces'; // 'workspaces' | 'import' | 'blank'
+  let activePanel = ['workspaces', 'import', 'blank'].includes(initialPanel) ? initialPanel : 'workspaces';
   let charSearch = '';
   let importingAvatar = '';
   let blankDraft = { name: '', workspaceId: '', creator: '', worldName: '', firstMes: '' };
@@ -193,18 +195,20 @@ export function createCardLibraryView(container, {
     frag.appendChild(el('div', { className: 'lca-subpage-bar' }, [
       el('button', {
         type: 'button',
-        className: 'lca-btn is-sm',
-        textContent: '‹ 返回首页',
+        className: 'lca-mini-icon-btn',
+        title: '返回首页',
+        'aria-label': '返回首页',
         onClick: () => onBackHome?.(),
-      }),
+      }, [createIcon('chevronLeft')]),
       el('strong', { className: 'lca-subpage-title', textContent: '卡库与工作区' }),
       el('button', {
         type: 'button',
-        className: 'lca-btn is-sm',
+        className: 'lca-mini-icon-btn',
         disabled: !connected,
-        textContent: '刷新',
+        title: '刷新卡库',
+        'aria-label': '刷新卡库',
         onClick: () => loadAll(),
-      }),
+      }, [createIcon('refresh')]),
     ]));
 
     // Segmented Mode Tabs: My Workspaces | Import from ST | Create Blank Card

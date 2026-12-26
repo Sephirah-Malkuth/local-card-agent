@@ -5,6 +5,7 @@ import {
 } from '../shared/constants.js';
 import { createChatView } from './chat-view.js';
 import { createDiffAndCheckpointsView } from './diff-view.js';
+import { createIcon } from './icons.js';
 
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
@@ -93,14 +94,15 @@ export function createIdeView(container, {
     el('div', { className: 'lca-chat-toolbar-left' }, [
       el('button', {
         type: 'button',
-        className: 'lca-btn is-sm',
-        textContent: '‹ 首页',
+        className: 'lca-mini-icon-btn',
+        title: '返回首页',
+        'aria-label': '返回首页',
         onClick: () => {
           if (agentRunner.isRunning()) return;
           runWithUnsavedGuard(() => onBackHome?.(), '返回首页');
         },
-      }),
-      el('strong', { className: 'lca-chat-session-title', textContent: 'IDE 工作台' }),
+      }, [createIcon('chevronLeft')]),
+      el('span', { className: 'lca-chat-session-title', textContent: 'IDE 工作台' }),
       wsBadge,
     ]),
     el('div', { className: 'lca-row', style: { gap: '6px' } }, [
@@ -123,7 +125,8 @@ export function createIdeView(container, {
 
   // ── Mobile Segmented Tab Bar (`对话 | 文件 | Diff | 检查点`) ──
   const mobileTabButtons = {};
-  const mobileTabsBar = el('div', { className: 'lca-ide-mobile-tabs' });
+  const mobileTabsTrack = el('div', { className: 'lca-tabs-bar' });
+  const mobileTabsBar = el('div', { className: 'lca-ide-mobile-tabs' }, [mobileTabsTrack]);
   const tabDefs = [
     ['chat', '对话'],
     ['files', '文件'],
@@ -138,7 +141,7 @@ export function createIdeView(container, {
       onClick: () => selectMobileTab(id),
     });
     mobileTabButtons[id] = btn;
-    mobileTabsBar.appendChild(btn);
+    mobileTabsTrack.appendChild(btn);
   }
 
   // ── 3-Pane Responsive Grid ──
@@ -193,13 +196,14 @@ export function createIdeView(container, {
 
   function renderCenterTabs() {
     centerTabs.innerHTML = '';
+    const track = el('div', { className: 'lca-tabs-bar' });
     const modes = [
       ['editor', selectedFilePath ? `源码: ${selectedFilePath.split('/').pop()}` : '源码查看'],
       ['diff', '红绿 Diff / 热回写'],
       ['checkpoints', '检查点时光机'],
     ];
     for (const [id, label] of modes) {
-      centerTabs.appendChild(el('button', {
+      track.appendChild(el('button', {
         type: 'button',
         className: `lca-tab-btn ${centerMode === id ? 'is-active' : ''}`,
         textContent: label,
@@ -212,6 +216,7 @@ export function createIdeView(container, {
         },
       }));
     }
+    centerTabs.appendChild(track);
   }
 
   function mountOrRefreshDiffPanel(targetTab) {

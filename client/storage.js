@@ -6,6 +6,7 @@ import {
   PERMISSION_MODES,
   STORAGE_KEYS,
   SUBAGENT_MODES,
+  THEME_MODES,
   WINDOW_MODES,
   WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
@@ -30,6 +31,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   },
   windowMode: WINDOW_MODES.FULLSCREEN,
   workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT,
+  theme: THEME_MODES.LIGHT,
   permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
   maxSteps: DEFAULT_LIMITS.MAX_AGENT_STEPS,
   customConcurrency: DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
@@ -180,6 +182,9 @@ export function getSettings() {
   target.workbenchViewMode = Object.values(WORKBENCH_VIEW_MODES).includes(target.workbenchViewMode)
     ? target.workbenchViewMode
     : WORKBENCH_VIEW_MODES.CHAT;
+  target.theme = Object.values(THEME_MODES).includes(target.theme)
+    ? target.theme
+    : THEME_MODES.LIGHT;
   target.subagent = normalizeSubagentConfig(target.subagent);
   target.webSearch = normalizeWebSearchConfig(target.webSearch);
   target.homeSessionsCollapsed = Boolean(target.homeSessionsCollapsed);
@@ -237,6 +242,11 @@ export function updateSettings(patch) {
   }
   if (Array.isArray(safePatch.customProfiles)) {
     safePatch.customProfiles = safePatch.customProfiles.map((p) => normalizeCustomProfileMeta(p));
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'theme')) {
+    safePatch.theme = Object.values(THEME_MODES).includes(safePatch.theme)
+      ? safePatch.theme
+      : THEME_MODES.LIGHT;
   }
   Object.assign(settings, safePatch);
   saveSettings();
@@ -392,6 +402,35 @@ export function getActiveApiSchemeSummary() {
   };
 }
 
+export function getActiveReasoningEffort() {
+  const settings = getSettings();
+  if (settings.channel === CHANNEL_MODES.CUSTOM) {
+    const prof = settings.customProfiles.find((p) => p.id === settings.activeCustomProfileId)
+      || settings.customProfiles[0]
+      || null;
+    return normalizeLlmParams(prof?.params).reasoningEffort || '';
+  }
+  return normalizeLlmParams(settings.stParams).reasoningEffort || '';
+}
+
+export function setActiveReasoningEffort(effort) {
+  const clean = typeof effort === 'string' ? effort.trim() : '';
+  const settings = getSettings();
+  if (settings.channel === CHANNEL_MODES.CUSTOM) {
+    const prof = settings.customProfiles.find((p) => p.id === settings.activeCustomProfileId)
+      || settings.customProfiles[0]
+      || null;
+    if (prof) {
+      prof.params = normalizeLlmParams({ ...(prof.params || {}), reasoningEffort: clean });
+      saveSettings();
+      return clean;
+    }
+  }
+  settings.stParams = normalizeLlmParams({ ...(settings.stParams || {}), reasoningEffort: clean });
+  saveSettings();
+  return clean;
+}
+
 export function upsertCustomProfile(profileInput) {
   const settings = getSettings();
   const id = profileInput.id || `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -522,6 +561,9 @@ export function importLocalConfigBundle(jsonText) {
     workbenchViewMode: Object.values(WORKBENCH_VIEW_MODES).includes(incoming.workbenchViewMode)
       ? incoming.workbenchViewMode
       : WORKBENCH_VIEW_MODES.CHAT,
+    theme: Object.values(THEME_MODES).includes(incoming.theme)
+      ? incoming.theme
+      : THEME_MODES.LIGHT,
     permissionMode: Object.values(PERMISSION_MODES).includes(incoming.permissionMode)
       ? incoming.permissionMode
       : PERMISSION_MODES.WORKSPACE_AUTO,
