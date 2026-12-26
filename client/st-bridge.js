@@ -322,6 +322,16 @@ export function inspectStContextSnapshot({ includeRecentMessages = 0 } = {}) {
   return snapshot;
 }
 
+export function isFetchWrapped() {
+  try {
+    if (typeof globalThis.fetch !== 'function') return false;
+    const src = Function.prototype.toString.call(globalThis.fetch);
+    return !/\{\s*\[native code\]\s*\}/.test(src);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Capability matrix for development diagnostics (zero secrets, zero prose).
  */
@@ -336,6 +346,7 @@ export function probeStCapabilities() {
     hasExtensionSettings: Boolean(ctx?.extensionSettings),
     hasSaveSettingsDebounced: typeof ctx?.saveSettingsDebounced === 'function',
     hasExtensionPrompts: Boolean(ctx?.extensionPrompts),
+    fetchWrapped: isFetchWrapped(),
     hasEventSource: Boolean(ctx?.eventSource),
     hasPresetManager: typeof ctx?.getPresetManager === 'function',
     libs: {

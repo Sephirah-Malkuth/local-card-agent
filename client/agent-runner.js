@@ -175,8 +175,8 @@ export function createAgentRunner({
           enabledTools: PHASE1_DEFAULT_TOOLS,
           presetEntries: listPresetEntriesFn(),
           selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
-          extensionPrompts: listExtPromptsFn(),
-          selectedExtensionPromptKeys: settings.selectedExtensionPromptKeys || [],
+          extensionPrompts: [],
+          selectedExtensionPromptKeys: [],
           sessionMessages: session.messages,
         });
 

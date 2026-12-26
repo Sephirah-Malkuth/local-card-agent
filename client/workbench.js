@@ -30,6 +30,7 @@ const WINDOW_LABELS = {
 
 export function createWorkbench() {
   let isOpen = false;
+  let hasMountedView = false;
   let activeView = 'home'; // 'onboarding' | 'home' | 'library' | 'chat' | 'settings'
   let health = null;
   let healthError = '';
@@ -308,6 +309,7 @@ export function createWorkbench() {
 
   async function showView(viewName, viewOptions = {}) {
     activeView = viewName;
+    hasMountedView = true;
     unmountActiveView();
     refreshHeaderMeta();
 
@@ -414,6 +416,16 @@ export function createWorkbench() {
 
     const targetView = preferredView
       || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'home');
+
+    // If re-opening the workbench while already mounted on the same healthy target view,
+    // silently refresh in place instead of unmounting and resetting scroll position.
+    if (hasMountedView && activeView === targetView && targetView !== 'onboarding' && !preferredView) {
+      refreshHeaderMeta();
+      activeViewInstance?.refresh?.();
+      refreshSidebarSessions();
+      return;
+    }
+
     await showView(targetView);
   }
 

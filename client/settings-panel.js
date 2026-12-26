@@ -24,7 +24,6 @@ import {
   getActivePresetName,
   getChatCompletionSettings,
   getMainApi,
-  listExtensionPrompts,
   listPresetPromptEntries,
 } from './st-bridge.js';
 
@@ -72,13 +71,23 @@ function paramInputVal(v) {
  * Strict redline: all 6 params default to empty; empty fields are NEVER sent in requests.
  */
 function buildParamsFoldSection({
+  foldId = '',
+  openFolds = null,
   title = '高级生成参数（默认全留空，不覆盖上游）',
   draftParams,
   onClearAll,
   onSaveInline = null,
 }) {
   const explicitCount = Object.keys(pickExplicitLlmParams(draftParams)).length;
-  const details = el('details', { className: 'lca-fold' });
+  const details = el('details', {
+    className: 'lca-fold',
+    open: Boolean(foldId && openFolds?.has(foldId)),
+    onToggle: (e) => {
+      if (!foldId || !openFolds) return;
+      if (e.target.open) openFolds.add(foldId);
+      else openFolds.delete(foldId);
+    },
+  });
 
   const summaryBadge = el('span', {
     className: `lca-pill ${explicitCount > 0 ? 'is-accent' : ''}`,
@@ -211,20 +220,27 @@ export function renderSettingsPanel(container, {
 
   // Draft state for ST built-in optional params
   let stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+  const openFolds = new Set();
+
+  // Persistent scroll container so same-page actions NEVER jump scroll back to top
+  container.innerHTML = '';
+  const scrollEl = el('div', { className: 'lca-scroll' });
+  container.appendChild(scrollEl);
 
   const handleBackExit = () => {
     if (onBackHome) onBackHome();
     else onBackToChat?.();
   };
 
-  function notifyChange(msg = '', isError = false) {
+  function notifyChange(msg = '', isError = false, { resetScroll = false } = {}) {
     statusBanner = msg;
     statusIsError = isError;
     onSettingsChanged?.();
-    render();
+    render({ resetScroll });
   }
 
   function navigateTo(nextPage) {
+    const changed = nextPage !== subPage;
     subPage = nextPage;
     statusBanner = '';
     statusIsError = false;
@@ -233,7 +249,7 @@ export function renderSettingsPanel(container, {
     if (nextPage === 'api') {
       stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
     }
-    render();
+    render({ resetScroll: changed });
   }
 
   function openProfileEditor(profile = null) {
@@ -305,9 +321,9 @@ export function renderSettingsPanel(container, {
       },
       {
         id: 'presets',
-        title: '预设破限与扩展注入',
-        desc: '仅勾选破限条目，勿勾选写作/RP 条目',
-        badge: `破限 ${settings.selectedPresetPromptIds.length} · 扩展 ${settings.selectedExtensionPromptKeys.length}`,
+        title: '预设破限条目',
+        desc: '仅勾选破限条目，勿勾选写作/RP；拦截类破限插件默认自动穿透',
+        badge: `已选 ${settings.selectedPresetPromptIds.length} 项`,
         badgeCls: settings.selectedPresetPromptIds.length > 0 ? 'is-ok' : '',
       },
       {
@@ -420,6 +436,8 @@ export function renderSettingsPanel(container, {
 
     // Level 3 collapsible optional params for ST scheme
     stCard.appendChild(buildParamsFoldSection({
+      foldId: 'st-params',
+      openFolds,
       title: '高级生成参数（默认全留空，不覆盖酒馆/上游）',
       draftParams: stParamsDraft,
       onSaveInline: (normalized) => {
@@ -726,6 +744,8 @@ export function renderSettingsPanel(container, {
 
     // Level 3 collapsible advanced inference params (default all empty!)
     card.appendChild(buildParamsFoldSection({
+      foldId: 'editor-params',
+      openFolds,
       title: '高级生成参数（默认全留空，不覆盖上游）',
       draftParams: editorDraft.params,
       onClearAll: () => {
@@ -764,6 +784,8 @@ export function renderSettingsPanel(container, {
         activate
           ? `已保存并启用「${saved.name}」（API Key 仅存于本机浏览器）。`
           : `已保存方案「${saved.name}」（API Key 仅存于本机浏览器）。`,
+        false,
+        { resetScroll: true },
       );
     };
 
@@ -796,10 +818,18 @@ export function renderSettingsPanel(container, {
 
   function renderPresetsSubPage(scroll, settings) {
     const presetEntries = listPresetPromptEntries();
-    const extPrompts = listExtensionPrompts();
+    const selectedBadge = el('span', {
+      className: 'lca-pill is-accent',
+      textContent: `已选 ${settings.selectedPresetPromptIds.length}/${presetEntries.length}`,
+    });
 
-    scroll.appendChild(makeSubHeader('预设破限与扩展注入', {
-      rightBadge: el('span', { className: 'lca-pill is-accent', textContent: `已选 ${settings.selectedPresetPromptIds.length}` }),
+    const syncSelectedBadge = () => {
+      const cnt = getSettings().selectedPresetPromptIds.length;
+      selectedBadge.textContent = `已选 ${cnt}/${presetEntries.length}`;
+    };
+
+    scroll.appendChild(makeSubHeader('预设破限条目', {
+      rightBadge: selectedBadge,
     }));
 
     if (statusBanner) {
@@ -811,15 +841,57 @@ export function renderSettingsPanel(container, {
       className: 'lca-callout is-warn',
       textContent: '重要提醒：如果启用了酒馆预设，请只勾选「破限」相关条目，不要勾选写作风格、角色扮演（RP）或文风条目，避免串戏与浪费 Token。',
     }));
+    card.appendChild(el('div', {
+      className: 'lca-muted',
+      style: { marginBottom: '10px' },
+      textContent: '兼容说明：双马尾等请求拦截类破限 / 上下文接管插件在「复用酒馆同款 API」时会自动穿透生效，无需在此列举或勾选（如需停用请在酒馆原插件中关闭）。',
+    }));
 
     const listHost = el('div');
+    const getFilteredEntries = () => {
+      const q = presetFilter.trim().toLowerCase();
+      return q
+        ? presetEntries.filter((e) => e.name.toLowerCase().includes(q) || e.identifier.toLowerCase().includes(q))
+        : presetEntries;
+    };
+
+    const selectAllBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      textContent: presetFilter.trim() ? '全选当前' : '全选',
+      disabled: presetEntries.length === 0,
+      onClick: () => {
+        const filtered = getFilteredEntries();
+        if (filtered.length === 0) return;
+        const next = new Set(getSettings().selectedPresetPromptIds);
+        for (const entry of filtered) {
+          next.add(entry.identifier);
+        }
+        updateSettings({ selectedPresetPromptIds: [...next] });
+        syncSelectedBadge();
+        renderPresetListOnly();
+        onSettingsChanged?.();
+      },
+    });
+
+    const clearAllBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      textContent: '全不选',
+      disabled: presetEntries.length === 0,
+      onClick: () => {
+        updateSettings({ selectedPresetPromptIds: [] });
+        syncSelectedBadge();
+        renderPresetListOnly();
+        onSettingsChanged?.();
+      },
+    });
 
     const renderPresetListOnly = () => {
       listHost.innerHTML = '';
-      const q = presetFilter.trim().toLowerCase();
-      const filtered = q
-        ? presetEntries.filter((e) => e.name.toLowerCase().includes(q) || e.identifier.toLowerCase().includes(q))
-        : presetEntries;
+      const filtered = getFilteredEntries();
+      selectAllBtn.textContent = presetFilter.trim() ? '全选当前' : '全选';
+      selectAllBtn.disabled = filtered.length === 0;
 
       if (filtered.length === 0) {
         listHost.appendChild(el('div', {
@@ -848,6 +920,7 @@ export function renderSettingsPanel(container, {
               if (e.target.checked) next.add(entry.identifier);
               else next.delete(entry.identifier);
               updateSettings({ selectedPresetPromptIds: [...next] });
+              syncSelectedBadge();
               onSettingsChanged?.();
             },
           }),
@@ -878,60 +951,14 @@ export function renderSettingsPanel(container, {
     card.appendChild(el('div', { className: 'lca-row', style: { marginBottom: '8px', justifyContent: 'space-between' } }, [
       el('div', { style: { flex: '1 1 160px' } }, [searchInput]),
       el('div', { className: 'lca-row', style: { gap: '6px' } }, [
+        selectAllBtn,
+        clearAllBtn,
         el('button', { type: 'button', className: 'lca-btn is-sm', textContent: '刷新', onClick: () => render() }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '清空勾选',
-          onClick: () => {
-            updateSettings({ selectedPresetPromptIds: [] });
-            notifyChange('已清空预设条目勾选。');
-          },
-        }),
       ]),
     ]));
 
     renderPresetListOnly();
     card.appendChild(listHost);
-
-    // Level 3 collapsible extensionPrompts block
-    const extFold = el('details', { className: 'lca-fold', style: { marginTop: '12px' } });
-    extFold.appendChild(el('summary', { className: 'lca-fold-summary' }, [
-      el('span', { textContent: '扩展注入块（context.extensionPrompts）' }),
-      el('span', { className: 'lca-pill', textContent: `已选 ${settings.selectedExtensionPromptKeys.length}/${extPrompts.length}` }),
-    ]));
-    const extBody = el('div', { className: 'lca-fold-body' });
-    if (extPrompts.length === 0) {
-      extBody.appendChild(el('div', { className: 'lca-muted', textContent: '当前酒馆没有非空的 extensionPrompts 注入块。' }));
-    } else {
-      const selectedExt = new Set(settings.selectedExtensionPromptKeys);
-      const extList = el('div', { className: 'lca-check-list' });
-      for (const ext of extPrompts) {
-        extList.appendChild(el('label', { className: 'lca-check-item' }, [
-          el('input', {
-            type: 'checkbox',
-            checked: selectedExt.has(ext.key),
-            onChange: (e) => {
-              const next = new Set(getSettings().selectedExtensionPromptKeys);
-              if (e.target.checked) next.add(ext.key);
-              else next.delete(ext.key);
-              updateSettings({ selectedExtensionPromptKeys: [...next] });
-              onSettingsChanged?.();
-            },
-          }),
-          el('div', { className: 'lca-check-meta' }, [
-            el('div', { className: 'lca-check-title' }, [
-              el('span', { textContent: ext.key }),
-              el('span', { className: 'lca-pill', textContent: `${ext.role} · ${ext.length}字` }),
-            ]),
-            el('div', { className: 'lca-check-preview', textContent: ext.preview }),
-          ]),
-        ]));
-      }
-      extBody.appendChild(extList);
-    }
-    extFold.appendChild(extBody);
-    card.appendChild(extFold);
     scroll.appendChild(card);
   }
 
@@ -1213,7 +1240,14 @@ export function renderSettingsPanel(container, {
       },
     });
 
-    const backupFold = el('details', { className: 'lca-fold' }, [
+    const backupFold = el('details', {
+      className: 'lca-fold',
+      open: openFolds.has('export-backup'),
+      onToggle: (e) => {
+        if (e.target.open) openFolds.add('export-backup');
+        else openFolds.delete('export-backup');
+      },
+    }, [
       el('summary', { className: 'lca-fold-summary' }, [
         el('span', { textContent: '导出 1 · 本地配置备份 / 迁移（JSON）' }),
         el('span', { className: 'lca-pill', textContent: '零云同步' }),
@@ -1319,10 +1353,10 @@ export function renderSettingsPanel(container, {
     ]));
   }
 
-  function render() {
+  function render({ resetScroll = false } = {}) {
+    const prevScrollTop = resetScroll ? 0 : scrollEl.scrollTop;
     const settings = getSettings();
-    container.innerHTML = '';
-    const scroll = el('div', { className: 'lca-scroll' });
+    const scroll = document.createDocumentFragment();
 
     if (subPage === 'api') renderApiSubPage(scroll, settings);
     else if (subPage === 'api-editor') renderApiEditorSubPage(scroll);
@@ -1333,7 +1367,8 @@ export function renderSettingsPanel(container, {
     else if (subPage === 'uninstall') renderUninstallSubPage(scroll);
     else renderRootMenu(scroll, settings);
 
-    container.appendChild(scroll);
+    scrollEl.replaceChildren(scroll);
+    scrollEl.scrollTop = prevScrollTop;
   }
 
   render();

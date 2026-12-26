@@ -66,6 +66,7 @@ export function createHomeView(container, {
   let sessions = [];
   let workspaces = [];
   let loading = true;
+  let hasLoadedOnce = false;
   let loadError = '';
   let noticeText = '';
   let showTwDetail = false;
@@ -74,23 +75,33 @@ export function createHomeView(container, {
   let confirmDeleteKey = '';
   let destroyed = false;
 
+  // Persistent scroll container so in-place re-renders NEVER reset scrollTop to 0
+  container.innerHTML = '';
+  const scrollEl = el('div', { className: 'lca-scroll' });
+  container.appendChild(scrollEl);
+
   function sessionKey(s) {
     return `${s.workspaceId || DEFAULT_WORKSPACE_ID}:${s.id}`;
   }
 
-  async function loadData() {
+  async function loadData({ silent = false } = {}) {
     const health = getHealth?.();
     if (!health?.ok) {
       loading = false;
+      hasLoadedOnce = true;
       sessions = [];
       workspaces = [];
       render();
       return;
     }
 
-    loading = true;
-    loadError = '';
-    render();
+    if (!hasLoadedOnce && !silent) {
+      loading = true;
+      loadError = '';
+      render();
+    } else {
+      loadError = '';
+    }
 
     const settings = getSettings();
     try {
@@ -104,6 +115,7 @@ export function createHomeView(container, {
       if (destroyed) return;
       workspaces = wsResp?.workspaces || [];
       sessions = sessResp?.sessions || [];
+      hasLoadedOnce = true;
     } catch (err) {
       if (destroyed) return;
       loadError = err?.message || '加载工作区与会话列表失败';
@@ -117,6 +129,7 @@ export function createHomeView(container, {
 
   function render() {
     if (destroyed) return;
+    const prevScrollTop = scrollEl.scrollTop;
     const settings = getSettings();
     const health = getHealth?.();
     const connected = Boolean(health?.ok);
@@ -128,8 +141,7 @@ export function createHomeView(container, {
     const twInstalled = Boolean(health?.twWorkspace?.installed);
     const pyOk = Boolean(health?.python3?.available);
 
-    container.innerHTML = '';
-    const scroll = el('div', { className: 'lca-scroll' });
+    const scroll = document.createDocumentFragment();
 
     // ── 1. Top Status & Quick Action Hero Card ──
     const heroCard = el('div', { className: 'lca-card lca-home-hero' });
@@ -218,10 +230,6 @@ export function createHomeView(container, {
       }
     }
     scroll.appendChild(heroCard);
-
-    if (noticeText) {
-      scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: noticeText }));
-    }
 
     // ── 2. AGY 2×2 Module Entry Grid ──
     const moduleGrid = el('div', { className: 'lca-module-grid' });
@@ -341,7 +349,7 @@ export function createHomeView(container, {
           textContent: showArchived ? '隐藏归档' : '含已归档',
           onClick: async () => {
             updateSettings({ showArchivedSessions: !showArchived });
-            await loadData();
+            await loadData({ silent: true });
           },
         }),
         el('button', {
@@ -354,6 +362,10 @@ export function createHomeView(container, {
       ]),
     ]);
     sessionsCard.appendChild(headerRow);
+
+    if (noticeText) {
+      sessionsCard.appendChild(el('div', { className: 'lca-callout is-info', textContent: noticeText }));
+    }
 
     if (!collapsed) {
       if (loading) {
@@ -413,7 +425,13 @@ export function createHomeView(container, {
                 }),
               ]),
             ]));
-            setTimeout(() => input.focus(), 0);
+            setTimeout(() => {
+              try {
+                input.focus({ preventScroll: true });
+              } catch {
+                input.focus();
+              }
+            }, 0);
           } else {
             const mainBtn = el('button', {
               type: 'button',
@@ -467,7 +485,7 @@ export function createHomeView(container, {
                       ? `已恢复会话「${sess.title}」。`
                       : `已归档关闭会话「${sess.title}」（可在「含已归档」中找回）。`;
                     onSessionMutated?.();
-                    await loadData();
+                    await loadData({ silent: true });
                   } catch (err) {
                     noticeText = `操作失败：${err.message}`;
                     render();
@@ -490,7 +508,7 @@ export function createHomeView(container, {
                     confirmDeleteKey = '';
                     noticeText = `已删除会话「${sess.title}」。`;
                     onSessionMutated?.();
-                    await loadData();
+                    await loadData({ silent: true });
                   } catch (err) {
                     noticeText = `删除失败：${err.message}`;
                     render();
@@ -509,7 +527,8 @@ export function createHomeView(container, {
     }
 
     scroll.appendChild(sessionsCard);
-    container.appendChild(scroll);
+    scrollEl.replaceChildren(scroll);
+    scrollEl.scrollTop = prevScrollTop;
   }
 
   async function submitRename(sess) {
@@ -524,7 +543,7 @@ export function createHomeView(container, {
       renamingSessionKey = '';
       noticeText = `已重命名为「${nextTitle}」。`;
       onSessionMutated?.();
-      await loadData();
+      await loadData({ silent: true });
     } catch (err) {
       noticeText = `重命名失败：${err.message}`;
       render();
@@ -536,7 +555,7 @@ export function createHomeView(container, {
       return loadData();
     },
     refresh() {
-      return loadData();
+      return loadData({ silent: true });
     },
     destroy() {
       destroyed = true;

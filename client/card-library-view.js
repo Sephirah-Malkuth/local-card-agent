@@ -44,26 +44,36 @@ export function createCardLibraryView(container, {
 }) {
   let workspaces = [];
   let loading = true;
+  let hasLoadedOnce = false;
   let newIdDraft = '';
   let statusMsg = '';
   let isErrorMsg = false;
   let creating = false;
   let destroyed = false;
 
-  async function loadWorkspaces() {
+  // Persistent scroll container so in-place re-renders preserve scrollTop
+  container.innerHTML = '';
+  const scrollEl = el('div', { className: 'lca-scroll' });
+  container.appendChild(scrollEl);
+
+  async function loadWorkspaces({ silent = false } = {}) {
     const health = getHealth?.();
     if (!health?.ok) {
       loading = false;
+      hasLoadedOnce = true;
       workspaces = [];
       render();
       return;
     }
-    loading = true;
-    render();
+    if (!hasLoadedOnce && !silent) {
+      loading = true;
+      render();
+    }
     try {
       const resp = await apiClient.listWorkspaces();
       if (destroyed) return;
       workspaces = resp?.workspaces || [];
+      hasLoadedOnce = true;
     } catch (err) {
       if (destroyed) return;
       statusMsg = `加载工作区失败：${err.message}`;
@@ -106,7 +116,7 @@ export function createCardLibraryView(container, {
       }
       statusMsg = `已新建空白工作区「${createdId}」并设为当前活动工作区。`;
       isErrorMsg = false;
-      await loadWorkspaces();
+      await loadWorkspaces({ silent: true });
     } catch (err) {
       statusMsg = err?.message || '新建工作区失败';
       isErrorMsg = true;
@@ -119,14 +129,14 @@ export function createCardLibraryView(container, {
 
   function render() {
     if (destroyed) return;
+    const prevScrollTop = scrollEl.scrollTop;
     const settings = getSettings();
     const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
     const health = getHealth?.();
     const connected = Boolean(health?.ok);
     const storagePath = health?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
 
-    container.innerHTML = '';
-    const scroll = el('div', { className: 'lca-scroll' });
+    const scroll = document.createDocumentFragment();
 
     // Sticky Subheader
     scroll.appendChild(el('div', { className: 'lca-subpage-bar' }, [
@@ -296,7 +306,8 @@ export function createCardLibraryView(container, {
       el('div', { className: 'lca-code-box', textContent: `${storagePath}/cards/` }),
     ]));
 
-    container.appendChild(scroll);
+    scrollEl.replaceChildren(scroll);
+    scrollEl.scrollTop = prevScrollTop;
   }
 
   return {
@@ -304,7 +315,7 @@ export function createCardLibraryView(container, {
       return loadWorkspaces();
     },
     refresh() {
-      return loadWorkspaces();
+      return loadWorkspaces({ silent: true });
     },
     destroy() {
       destroyed = true;
