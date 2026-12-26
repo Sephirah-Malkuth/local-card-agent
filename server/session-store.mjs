@@ -1,15 +1,133 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DEFAULT_LIMITS, DEFAULT_WORKSPACE_ID } from '../shared/constants.js';
+import {
+  DEFAULT_LIMITS,
+  DEFAULT_WORKSPACE_ID,
+  IMAGE_DATA_URL_RE,
+  LCA_MEDIA_REF_PREFIX,
+  normalizeTokenUsage,
+} from '../shared/constants.js';
 import {
   WorkspaceError,
   atomicWriteFile,
   ensureWorkspaceDirs,
+  fileExists,
   validateSessionId,
   validateWorkspaceId,
   withCardLock,
 } from './user-workspace.mjs';
+
+const SAFE_MEDIA_ID_RE = /^m_[a-f0-9]{16,32}\.(png|jpg|webp)$/;
+const MIME_TO_EXT = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+});
+const EXT_TO_MIME = Object.freeze({
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+});
+
+async function writeBinaryAtomic(filePath, buf) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    await fs.writeFile(tmpPath, buf);
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function externalizeImagePart(dirs, part) {
+  const rawUrl = typeof part?.image_url === 'string'
+    ? part.image_url
+    : String(part?.image_url?.url || '');
+  const trimmed = rawUrl.trim();
+  const name = String(part?.name || 'image').slice(0, 120);
+
+  if (trimmed.startsWith(LCA_MEDIA_REF_PREFIX)) {
+    const mediaId = trimmed.slice(LCA_MEDIA_REF_PREFIX.length);
+    if (SAFE_MEDIA_ID_RE.test(mediaId)) {
+      return {
+        type: 'image_url',
+        image_url: { url: `${LCA_MEDIA_REF_PREFIX}${mediaId}` },
+        mediaId,
+        name,
+        mimeType: String(part?.mimeType || EXT_TO_MIME[mediaId.split('.').pop()] || 'image/png'),
+        byteLength: Number(part?.byteLength) || 0,
+      };
+    }
+    return { type: 'text', text: `[图片附件: ${name}]` };
+  }
+
+  const m = IMAGE_DATA_URL_RE.exec(trimmed);
+  if (!m) {
+    return { type: 'text', text: `[图片附件: ${name}]` };
+  }
+
+  const mimeLower = m[1].toLowerCase();
+  const ext = MIME_TO_EXT[mimeLower] || 'png';
+  const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+  const maxAllowed = Math.ceil(DEFAULT_LIMITS.MULTIMODAL_IMAGE_MAX_BYTES * 1.5);
+  if (buf.length === 0 || buf.length > maxAllowed) {
+    return { type: 'text', text: `[图片附件体积超限未落盘: ${name}]` };
+  }
+
+  const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 20);
+  const mediaId = `m_${hash}.${ext}`;
+  const mediaDir = path.join(dirs.sessionsDir, 'media');
+  const targetPath = path.join(mediaDir, mediaId);
+  if (!(await fileExists(targetPath))) {
+    await writeBinaryAtomic(targetPath, buf);
+  }
+
+  return {
+    type: 'image_url',
+    image_url: { url: `${LCA_MEDIA_REF_PREFIX}${mediaId}` },
+    mediaId,
+    name,
+    mimeType: EXT_TO_MIME[ext] || 'image/png',
+    byteLength: buf.length,
+    ...(Number(part?.width) > 0 ? { width: Number(part.width) } : {}),
+    ...(Number(part?.height) > 0 ? { height: Number(part.height) } : {}),
+  };
+}
+
+async function sanitizeMessageContent(dirs, content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return String(content ?? '');
+
+  const outParts = [];
+  let hasImageRef = false;
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text') {
+      const txt = String(part.text ?? '');
+      if (txt) outParts.push({ type: 'text', text: txt });
+    } else if (part.type === 'image_url') {
+      const stored = await externalizeImagePart(dirs, part);
+      if (stored.type === 'image_url') hasImageRef = true;
+      outParts.push(stored);
+    }
+  }
+
+  if (!hasImageRef) {
+    return outParts
+      .filter((p) => p.type === 'text' && p.text)
+      .map((p) => p.text)
+      .join('\n');
+  }
+  return outParts;
+}
 
 function makeSessionId() {
   const ts = Date.now().toString(36);
@@ -17,20 +135,39 @@ function makeSessionId() {
   return `s_${ts}_${rand}`;
 }
 
-function sanitizeMessages(messages) {
+async function sanitizeMessages(dirs, messages) {
   if (!Array.isArray(messages)) return [];
-  return messages.slice(-DEFAULT_LIMITS.MAX_SESSION_MESSAGES).map((msg) => ({
-    role: String(msg?.role || 'user'),
-    content: typeof msg?.content === 'string' ? msg.content : String(msg?.content ?? ''),
-    ts: Number(msg?.ts) || Date.now(),
-    meta: msg?.meta && typeof msg.meta === 'object' ? {
-      kind: msg.meta.kind ? String(msg.meta.kind) : undefined,
-      stepIndex: typeof msg.meta.stepIndex === 'number' ? msg.meta.stepIndex : undefined,
-      toolCalls: Array.isArray(msg.meta.toolCalls) ? msg.meta.toolCalls : undefined,
-      toolResults: Array.isArray(msg.meta.toolResults) ? msg.meta.toolResults : undefined,
-      abortedBySentinel: Boolean(msg.meta.abortedBySentinel),
-    } : undefined,
-  }));
+  const sliced = messages.slice(-DEFAULT_LIMITS.MAX_SESSION_MESSAGES);
+  const out = [];
+  for (const msg of sliced) {
+    const content = await sanitizeMessageContent(dirs, msg?.content);
+    out.push({
+      role: String(msg?.role || 'user'),
+      content,
+      ts: Number(msg?.ts) || Date.now(),
+      meta: msg?.meta && typeof msg.meta === 'object' ? {
+        kind: msg.meta.kind ? String(msg.meta.kind) : undefined,
+        stepIndex: typeof msg.meta.stepIndex === 'number' ? msg.meta.stepIndex : undefined,
+        toolCalls: Array.isArray(msg.meta.toolCalls) ? msg.meta.toolCalls : undefined,
+        toolResults: Array.isArray(msg.meta.toolResults) ? msg.meta.toolResults : undefined,
+        abortedBySentinel: Boolean(msg.meta.abortedBySentinel),
+      } : undefined,
+    });
+  }
+  return out;
+}
+
+function sanitizeLastUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const norm = normalizeTokenUsage(raw, raw.source || 'upstream');
+  if (!norm) return null;
+  return {
+    ...norm,
+    model: typeof raw.model === 'string' ? raw.model.slice(0, 120) : '',
+    channel: typeof raw.channel === 'string' ? raw.channel.slice(0, 32) : '',
+    messageCount: Number.isFinite(Number(raw.messageCount)) ? Math.max(0, Math.floor(Number(raw.messageCount))) : 0,
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+  };
 }
 
 async function sessionFilePath(userCtx, workspaceId, sessionId) {
@@ -54,6 +191,7 @@ function buildSessionSummary(data, fallbackWorkspaceId) {
     messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
     touchedFiles: Array.isArray(data.touchedFiles) ? data.touchedFiles : [],
     canResume: Boolean(data.resumeState?.canResume),
+    lastUsage: data.lastUsage ? sanitizeLastUsage(data.lastUsage) : null,
     createdAt: data.createdAt || 0,
     updatedAt: data.updatedAt || 0,
   };
@@ -132,6 +270,7 @@ export async function createSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
     steps: [],
     touchedFiles: [],
     resumeState: null,
+    lastUsage: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -236,7 +375,10 @@ export async function persistSessionStep(userCtx, workspaceId = DEFAULT_WORKSPAC
       session.stepCount = patch.stepCount;
     }
     if (Array.isArray(patch.messages)) {
-      session.messages = sanitizeMessages(patch.messages);
+      session.messages = await sanitizeMessages(dirs, patch.messages);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'lastUsage')) {
+      session.lastUsage = sanitizeLastUsage(patch.lastUsage);
     }
     if (patch.appendStep && typeof patch.appendStep === 'object') {
       if (!Array.isArray(session.steps)) session.steps = [];
@@ -282,4 +424,32 @@ export async function deleteSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
       throw error;
     }
   });
+}
+
+/**
+ * Reads a persisted session media attachment back as a base64 data URL (strictly sandboxed by mediaId format).
+ */
+export async function readSessionMedia(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, mediaId) {
+  const safeMediaId = String(mediaId || '').trim();
+  if (!SAFE_MEDIA_ID_RE.test(safeMediaId)) {
+    throw new WorkspaceError('非法的媒体引用 ID', 400, 'INVALID_MEDIA_ID');
+  }
+  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
+  const targetPath = path.join(dirs.sessionsDir, 'media', safeMediaId);
+  try {
+    const buf = await fs.readFile(targetPath);
+    const ext = safeMediaId.split('.').pop();
+    const mimeType = EXT_TO_MIME[ext] || 'image/png';
+    return {
+      mediaId: safeMediaId,
+      mimeType,
+      byteLength: buf.length,
+      dataUrl: `data:${mimeType};base64,${buf.toString('base64')}`,
+    };
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new WorkspaceError('媒体附件不存在或已清理', 404, 'MEDIA_NOT_FOUND');
+    }
+    throw error;
+  }
 }

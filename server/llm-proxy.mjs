@@ -1,4 +1,13 @@
-import { toUpstreamLlmParams } from '../shared/constants.js';
+import {
+  detectModelProvider,
+  formatXhighUnsupportedHint,
+  isClaudeNoSamplingModel,
+  mergeTokenUsage,
+  normalizeLlmParams,
+  normalizeMessageContentForUpstream,
+  normalizeTokenUsage,
+  toUpstreamLlmParams,
+} from '../shared/constants.js';
 import { PROTOCOL_MARKERS, createSentinelScanner } from '../shared/tool-protocol.js';
 import { WorkspaceError } from './user-workspace.mjs';
 
@@ -280,11 +289,44 @@ function extractDeltaFromOpenAiChunk(obj) {
   return { content: '', reasoning: '', error: null };
 }
 
+function extractUsageFromChunk(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  let found = null;
+  if (obj.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.usage));
+  }
+  if (obj.message?.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.message.usage, 'anthropic'));
+  }
+  if (obj.usageMetadata) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.usageMetadata, 'gemini'));
+  }
+  if (obj.x_groq?.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.x_groq.usage, 'openai'));
+  }
+  return found;
+}
+
+function isStreamOptionsRejection(status, errText) {
+  if (Number(status) !== 400) return false;
+  return /stream_options|include_usage/i.test(String(errText || ''));
+}
+
+function isNativeThinkingKeyRejection(status, errText) {
+  if (Number(status) !== 400) return false;
+  const s = String(errText || '');
+  return /\b(thinkingConfig|thinking)\b/i.test(s)
+    && /unknown|unrecognized|extra|not allowed|invalid field|unexpected|additional properties/i.test(s);
+}
+
 /**
  * Streams a custom OpenAI-compatible Chat Completion request using transient in-memory apiKey.
  * Strict redlines:
  * - apiKey is NEVER written to disk and NEVER logged.
  * - NEVER attaches `tools` or `response_format` (unified plain-text tool protocol).
+ * - Preserves `content: string` for text messages & multimodal arrays when images exist.
+ * - Enforces Claude 4.7+ sampling guard & cross-provider reasoning mapping.
+ * - Safely requests `stream_options.include_usage` with automatic 400 fallback & extracts real `usage`.
  * - Immediately aborts upstream on WAIT_TOOL_SENTINEL hit or client disconnect.
  */
 export async function streamCustomLlmProxy(req, res, body) {
@@ -306,15 +348,31 @@ export async function streamCustomLlmProxy(req, res, body) {
     return;
   }
 
+  const mergedParamsInput = body?.params && typeof body.params === 'object'
+    ? { ...body.params, ...body }
+    : body;
+  const normalizedParams = normalizeLlmParams(mergedParamsInput);
+  const provider = detectModelProvider(model, { baseUrl });
+  const disableSampling = isClaudeNoSamplingModel(model);
+
   const upstreamPayload = {
     model,
     messages: messages.map((m) => ({
       role: String(m?.role || 'user'),
-      content: typeof m?.content === 'string' ? m.content : String(m?.content ?? ''),
+      content: normalizeMessageContentForUpstream(m?.content),
     })),
     stream: true,
-    ...toUpstreamLlmParams(body?.params && typeof body.params === 'object' ? { ...body.params, ...body } : body),
+    ...toUpstreamLlmParams(mergedParamsInput, {
+      disableSampling,
+      provider,
+      model,
+      includeProviderReasoning: true,
+    }),
   };
+
+  if (body?.includeUsage !== false) {
+    upstreamPayload.stream_options = { include_usage: true };
+  }
 
   const headers = {
     'Content-Type': 'application/json',
@@ -357,22 +415,75 @@ export async function streamCustomLlmProxy(req, res, body) {
 
   const scanner = createSentinelScanner(PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL);
   let abortedBySentinel = false;
+  let capturedUsage = null;
 
   try {
-    const upstreamResp = await fetch(endpointUrl, {
+    let upstreamResp = await fetch(endpointUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(upstreamPayload),
       signal: controller.signal,
     });
 
+    // Seamless retry on HTTP 400 if an older proxy rejects optional `stream_options` or provider-native thinking keys
+    for (let retry = 0; retry < 2 && !upstreamResp.ok && upstreamResp.status === 400; retry += 1) {
+      const errText = await upstreamResp.text().catch(() => '');
+      let patched = false;
+      if (upstreamPayload.stream_options && isStreamOptionsRejection(upstreamResp.status, errText)) {
+        delete upstreamPayload.stream_options;
+        patched = true;
+      } else if (
+        (upstreamPayload.thinking || upstreamPayload.thinkingConfig)
+        && isNativeThinkingKeyRejection(upstreamResp.status, errText)
+      ) {
+        delete upstreamPayload.thinking;
+        delete upstreamPayload.thinkingConfig;
+        patched = true;
+      }
+      if (!patched) {
+        // Not a retriable optional field — emit clear redacted error (with xhigh downgrade hint if applicable)
+        const safeErr = redactSecret(errText.slice(0, 500), apiKey);
+        const xhighCheck = formatXhighUnsupportedHint(
+          upstreamResp.status,
+          safeErr,
+          normalizedParams.reasoningEffort,
+        );
+        const finalMsg = xhighCheck.isXhighUnsupported
+          ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${xhighCheck.hint}`
+          : `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}`;
+        writeSseEvent(res, {
+          type: 'error',
+          status: upstreamResp.status,
+          ...(xhighCheck.isXhighUnsupported ? { code: 'REASONING_XHIGH_UNSUPPORTED', suggestedReasoningEffort: 'high' } : {}),
+          error: finalMsg,
+        });
+        res.end();
+        return;
+      }
+      upstreamResp = await fetch(endpointUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(upstreamPayload),
+        signal: controller.signal,
+      });
+    }
+
     if (!upstreamResp.ok) {
       const errText = await upstreamResp.text().catch(() => '');
       const safeErr = redactSecret(errText.slice(0, 500), apiKey);
+      const xhighCheck = formatXhighUnsupportedHint(
+        upstreamResp.status,
+        safeErr,
+        normalizedParams.reasoningEffort,
+      );
+      const finalMsg = xhighCheck.isXhighUnsupported
+        ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${xhighCheck.hint}`
+        : `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}`;
       writeSseEvent(res, {
         type: 'error',
         status: upstreamResp.status,
-        error: `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}`,
+        ...(xhighCheck.isXhighUnsupported ? { code: 'REASONING_XHIGH_UNSUPPORTED', suggestedReasoningEffort: 'high' } : {}),
+        error: finalMsg,
       });
       res.end();
       return;
@@ -382,6 +493,7 @@ export async function streamCustomLlmProxy(req, res, body) {
     // Handle non-streaming JSON fallback gracefully if a proxy ignores stream: true
     if (contentType.includes('application/json')) {
       const json = await upstreamResp.json();
+      capturedUsage = mergeTokenUsage(capturedUsage, extractUsageFromChunk(json));
       const { content, reasoning, error: upstreamErr } = extractDeltaFromOpenAiChunk(json);
       if (upstreamErr) {
         writeSseEvent(res, { type: 'error', error: redactSecret(upstreamErr.slice(0, 500), apiKey) });
@@ -397,7 +509,11 @@ export async function streamCustomLlmProxy(req, res, body) {
       if (textToEmit) {
         writeSseEvent(res, { type: 'delta', delta: textToEmit });
       }
-      writeSseEvent(res, { type: 'done', abortedBySentinel: done.hitSentinel });
+      writeSseEvent(res, {
+        type: 'done',
+        abortedBySentinel: done.hitSentinel,
+        ...(capturedUsage ? { usage: capturedUsage } : {}),
+      });
       res.end();
       return;
     }
@@ -431,6 +547,10 @@ export async function streamCustomLlmProxy(req, res, body) {
         parsedChunk = JSON.parse(dataStr);
       } catch {
         return;
+      }
+      const chunkUsage = extractUsageFromChunk(parsedChunk);
+      if (chunkUsage) {
+        capturedUsage = mergeTokenUsage(capturedUsage, chunkUsage);
       }
       const { content, reasoning, error: chunkErr } = extractDeltaFromOpenAiChunk(parsedChunk);
       if (chunkErr) {
@@ -496,6 +616,7 @@ export async function streamCustomLlmProxy(req, res, body) {
     if (!sawAnySseData && !streamError && rawFallbackBuf.trim().startsWith('{')) {
       try {
         const fallbackJson = JSON.parse(rawFallbackBuf.trim());
+        capturedUsage = mergeTokenUsage(capturedUsage, extractUsageFromChunk(fallbackJson));
         const { content, reasoning, error: fbErr } = extractDeltaFromOpenAiChunk(fallbackJson);
         if (fbErr) {
           streamError = redactSecret(fbErr.slice(0, 500), apiKey);
@@ -522,7 +643,11 @@ export async function streamCustomLlmProxy(req, res, body) {
     if (finished.tailDelta) {
       writeSseEvent(res, { type: 'delta', delta: finished.tailDelta });
     }
-    writeSseEvent(res, { type: 'done', abortedBySentinel: abortedBySentinel || finished.hitSentinel });
+    writeSseEvent(res, {
+      type: 'done',
+      abortedBySentinel: abortedBySentinel || finished.hitSentinel,
+      ...(capturedUsage ? { usage: capturedUsage } : {}),
+    });
     res.end();
   } catch (error) {
     if (abortedBySentinel || controller.signal.reason === 'LCA_SENTINEL_HIT') {
@@ -530,7 +655,11 @@ export async function streamCustomLlmProxy(req, res, body) {
       if (finished.tailDelta) {
         writeSseEvent(res, { type: 'delta', delta: finished.tailDelta });
       }
-      writeSseEvent(res, { type: 'done', abortedBySentinel: true });
+      writeSseEvent(res, {
+        type: 'done',
+        abortedBySentinel: true,
+        ...(capturedUsage ? { usage: capturedUsage } : {}),
+      });
       res.end();
       return;
     }

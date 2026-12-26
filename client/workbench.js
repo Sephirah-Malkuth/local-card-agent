@@ -540,12 +540,13 @@ export function createWorkbench() {
         onCreateNewChat: (workspaceId) => openPreferredChatOrIde({ workspaceId, createNew: true }),
         onQuickStartPrompt: ({ workspaceId, text, attachments = [], openAtMenu = false }) => {
           updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
+          const hasPayload = Boolean(String(text || '').trim() || attachments.length > 0);
           showView('chat', {
             workspaceId: workspaceId || getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID,
-            createNew: Boolean(text || attachments.length),
+            createNew: hasPayload,
             initialPrompt: text || '',
             initialAttachments: attachments,
-            autoSend: Boolean(text),
+            autoSend: hasPayload && !openAtMenu,
             openAtMenu,
           });
         },
@@ -609,7 +610,8 @@ export function createWorkbench() {
         getHealth: () => health,
         frontendInspector,
         onBackHome: () => showView('home'),
-        onOpenSettings: () => showView('settings'),
+        onOpenSettings: (initialSubpage = 'root') => showView('settings', { initialSubpage }),
+        onSettingsChanged: () => refreshHeaderMeta(),
         onSwitchToPureChat: ({ workspaceId, sessionId, draftText }) => {
           updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
           showView('chat', { workspaceId, sessionId, draftText });
@@ -662,7 +664,7 @@ export function createWorkbench() {
       getSettings,
       getHealth: () => health,
       frontendInspector,
-      onOpenSettings: () => showView('settings'),
+      onOpenSettings: (initialSubpage = 'root') => showView('settings', { initialSubpage }),
       onBackHome: () => showView('home'),
       onToggleIde: () => {
         const sid = chatViewInstance?.getActiveSessionId?.() || '';
@@ -681,6 +683,7 @@ export function createWorkbench() {
       },
       onSessionMutated: () => refreshSidebarSessions(),
     });
+    activeViewInstance = chatViewInstance;
     await chatViewInstance.activate(viewOptions);
     refreshSidebarSessions();
   }

@@ -325,6 +325,14 @@ test('REDLINE AUDIT: zero sync blocking I/O in server/, zero ST Generate/saveCha
   const inspectorSrc = stripJsComments(await fs.readFile(path.join(REPO_ROOT, 'client', 'frontend-inspector.js'), 'utf8'));
   assert.ok(!/\bMutationObserver\b/.test(inspectorSrc), 'frontend-inspector MUST NOT mount any MutationObserver');
 
+  // 3b. CSS isolation & performance redline (zero :root leak, zero backdrop-filter blur, light/dark scoped to .lca-shell)
+  const cssSrc = await fs.readFile(path.join(REPO_ROOT, 'style.css'), 'utf8');
+  const cssNoComments = cssSrc.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(!/:root\b/.test(cssNoComments), 'REDLINE VIOLATION: style.css MUST NOT leak variables into :root');
+  assert.ok(!/backdrop-filter\s*:/i.test(cssNoComments), 'REDLINE VIOLATION: style.css MUST NOT use backdrop-filter blur');
+  assert.ok(cssNoComments.includes('.lca-shell'), 'style.css must scope variables under .lca-shell');
+  assert.ok(cssNoComments.includes('.lca-shell[data-theme="dark"]'), 'style.css must define dark theme under .lca-shell[data-theme="dark"]');
+
   // 4. LICENSE & manifest integrity check
   const licenseText = await fs.readFile(path.join(REPO_ROOT, 'LICENSE'), 'utf8');
   assert.ok(licenseText.includes('PolyForm Noncommercial License 1.0.0'));

@@ -116,6 +116,12 @@ export function createDiagnosticsCollector() {
         ok: Boolean(entry?.ok),
         abortedBySentinel: Boolean(entry?.abortedBySentinel),
         abortedByUser: Boolean(entry?.abortedByUser),
+        usage: entry?.usage && typeof entry.usage === 'object' ? {
+          promptTokens: Number(entry.usage.promptTokens) || 0,
+          completionTokens: Number(entry.usage.completionTokens) || 0,
+          totalTokens: Number(entry.usage.totalTokens) || 0,
+          source: String(entry.usage.source || ''),
+        } : null,
         sseFrames: Array.isArray(entry?.sseFrames) ? entry.sseFrames.slice(0, 2) : [],
         error: entry?.error ? redactSensitiveText(String(entry.error).slice(0, 300)) : null,
       },
@@ -308,6 +314,7 @@ export function createDiagnosticsCollector() {
         channel: settings.channel,
         stMainApi: getMainApi() || null,
         stChatCompletionSource: oai?.chat_completion_source || null,
+        stModelOverride: settings.stModelOverride || null,
         stActivePresetName: getActivePresetName() || null,
         customProfileSummary: activeCustom
           ? {

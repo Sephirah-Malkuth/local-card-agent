@@ -25,6 +25,7 @@ const MAX_CACHED_MODELS = 200;
 export const DEFAULT_SETTINGS = Object.freeze({
   onboardingCompleted: false,
   channel: CHANNEL_MODES.ST,
+  stModelOverride: '', // Empty = follow active ST model; non-empty = local plugin-only override (NEVER mutates ST)
   stParams: { ...DEFAULT_LLM_PARAMS },
   activeCustomProfileId: '',
   customProfiles: [], // [{ id, name, baseUrl, model, fetchedModelsCache, params }] — NEVER stores apiKey!
@@ -38,6 +39,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   windowMode: WINDOW_MODES.FULLSCREEN,
   workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT,
   theme: THEME_MODES.LIGHT,
+  contextWindowAuto: true,
   contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
   permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
   maxSteps: DEFAULT_LIMITS.MAX_AGENT_STEPS,
@@ -185,6 +187,9 @@ export function getSettings() {
     target.entries = { ...defaults.entries, ...target.entries };
   }
 
+  target.stModelOverride = typeof target.stModelOverride === 'string'
+    ? target.stModelOverride.trim().slice(0, 160)
+    : '';
   target.stParams = normalizeLlmParams(target.stParams);
   target.workbenchViewMode = Object.values(WORKBENCH_VIEW_MODES).includes(target.workbenchViewMode)
     ? target.workbenchViewMode
@@ -192,6 +197,7 @@ export function getSettings() {
   target.theme = Object.values(THEME_MODES).includes(target.theme)
     ? target.theme
     : THEME_MODES.LIGHT;
+  target.contextWindowAuto = target.contextWindowAuto !== false;
   const ctxWin = Number(target.contextWindowTokens);
   target.contextWindowTokens = Number.isFinite(ctxWin) && ctxWin >= 4096
     ? Math.floor(ctxWin)
@@ -242,6 +248,11 @@ export function saveSettings() {
 export function updateSettings(patch) {
   const settings = getSettings();
   const safePatch = { ...(patch || {}) };
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'stModelOverride')) {
+    safePatch.stModelOverride = typeof safePatch.stModelOverride === 'string'
+      ? safePatch.stModelOverride.trim().slice(0, 160)
+      : '';
+  }
   if (Object.prototype.hasOwnProperty.call(safePatch, 'stParams')) {
     safePatch.stParams = normalizeLlmParams(safePatch.stParams);
   }
@@ -264,6 +275,12 @@ export function updateSettings(patch) {
     safePatch.contextWindowTokens = Number.isFinite(n) && n >= 4096
       ? Math.floor(n)
       : DEFAULT_CONTEXT_WINDOW_TOKENS;
+    if (!Object.prototype.hasOwnProperty.call(safePatch, 'contextWindowAuto')) {
+      safePatch.contextWindowAuto = false;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'contextWindowAuto')) {
+    safePatch.contextWindowAuto = Boolean(safePatch.contextWindowAuto);
   }
   Object.assign(settings, safePatch);
   saveSettings();
@@ -406,7 +423,8 @@ export function getActiveApiSchemeSummary() {
   }
   const oai = getChatCompletionSettings();
   const source = oai?.chat_completion_source || 'openai';
-  const stModel = getActiveStModelName() || source;
+  const stFollowModel = getActiveStModelName() || source;
+  const stModelOverride = String(settings.stModelOverride || '').trim();
   const explicitCount = Object.keys(pickExplicitLlmParams(settings.stParams)).length;
   return {
     channel: CHANNEL_MODES.ST,
@@ -415,10 +433,23 @@ export function getActiveApiSchemeSummary() {
     label: '酒馆通道',
     name: '酒馆通道',
     source,
-    model: stModel,
+    stFollowModel,
+    stModelOverride,
+    isModelOverridden: Boolean(stModelOverride),
+    model: stModelOverride || stFollowModel,
     hasKey: true,
     explicitParamCount: explicitCount,
   };
+}
+
+export function getStModelOverride() {
+  return String(getSettings().stModelOverride || '').trim();
+}
+
+export function setStModelOverride(modelId) {
+  const clean = typeof modelId === 'string' ? modelId.trim().slice(0, 160) : '';
+  updateSettings({ stModelOverride: clean });
+  return clean;
 }
 
 export function setActiveCustomProfileModel(modelId) {
@@ -577,6 +608,7 @@ export function importLocalConfigBundle(jsonText) {
 
   updateSettings({
     channel: incoming.channel === CHANNEL_MODES.CUSTOM ? CHANNEL_MODES.CUSTOM : CHANNEL_MODES.ST,
+    stModelOverride: typeof incoming.stModelOverride === 'string' ? incoming.stModelOverride.trim().slice(0, 160) : '',
     stParams: normalizeLlmParams(incoming.stParams),
     activeCustomProfileId: resolvedActiveId,
     customProfiles: safeProfiles,
@@ -596,6 +628,7 @@ export function importLocalConfigBundle(jsonText) {
     theme: Object.values(THEME_MODES).includes(incoming.theme)
       ? incoming.theme
       : THEME_MODES.LIGHT,
+    contextWindowAuto: incoming.contextWindowAuto !== false,
     contextWindowTokens: Number.isFinite(Number(incoming.contextWindowTokens)) && Number(incoming.contextWindowTokens) >= 4096
       ? Math.floor(Number(incoming.contextWindowTokens))
       : DEFAULT_CONTEXT_WINDOW_TOKENS,

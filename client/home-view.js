@@ -1,4 +1,5 @@
 import {
+  DEFAULT_LIMITS,
   DEFAULT_WORKSPACE_ID,
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
@@ -11,6 +12,7 @@ import {
   renderContextPopoverContent,
 } from './context-meter.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
+import { fetchStChannelModels, listStChannelModels } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
   getActiveCustomProfile,
@@ -18,6 +20,7 @@ import {
   getSettings,
   setActiveCustomProfileModel,
   setActiveReasoningEffort,
+  setStModelOverride,
   updateProfileFetchedModels,
   updateSettings,
 } from './storage.js';
@@ -102,6 +105,8 @@ export function createHomeView(container, {
   let modelSearchQuery = '';
   let fetchingModels = false;
   let fetchModelsError = '';
+  let stModelsCache = [];
+  let stModelsSource = '';
   let activeModelsFetchCtrl = null;
   let destroyed = false;
 
@@ -128,8 +133,19 @@ export function createHomeView(container, {
       renderBody();
       return;
     }
+    if (res.attachment.kind === 'uploaded_image') {
+      const imgCount = draftAttachments.filter((a) => a.kind === 'uploaded_image').length;
+      if (imgCount >= DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG) {
+        noticeText = `单条消息最多附加 ${DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG} 张图片。`;
+        noticeIsErr = true;
+        renderBody();
+        return;
+      }
+    }
     draftAttachments.push(res.attachment);
-    noticeText = `已附加文本附件「${res.attachment.path}」（~${res.attachment.tokens} tok）。`;
+    noticeText = res.attachment.kind === 'uploaded_image'
+      ? `已附加图片「${res.attachment.path}」（~${res.attachment.tokens} tok）。`
+      : `已附加文本附件「${res.attachment.path}」（~${res.attachment.tokens} tok）。`;
     noticeIsErr = false;
     renderBody();
     renderComposer();
@@ -569,8 +585,8 @@ export function createHomeView(container, {
         el('span', { className: 'lca-popover-item-left' }, [
           createIcon('paperclip'),
           el('div', { style: { minWidth: '0' } }, [
-            el('div', { textContent: '上传本地附件' }),
-            el('div', { className: 'lca-popover-item-sub', textContent: '支持 .txt / .md / .json / .html / .css / .js 文本源码' }),
+            el('div', { textContent: '上传本地附件（文本 / 图片）' }),
+            el('div', { className: 'lca-popover-item-sub', textContent: '支持文本源码及 PNG / JPG / WebP 多模态图片' }),
           ]),
         ]),
       ]));
@@ -603,23 +619,113 @@ export function createHomeView(container, {
       const customProfile = scheme.isCustom ? getActiveCustomProfile() : null;
 
       pop.appendChild(el('div', { className: 'lca-popover-head' }, [
-        el('span', { textContent: scheme.isCustom ? `选择模型 · ${scheme.name}` : '当前模型 · 酒馆通道' }),
-        scheme.isCustom
-          ? el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm',
-              disabled: fetchingModels,
-              textContent: fetchingModels ? '拉取中...' : '拉取模型',
-              onClick: () => triggerFetchModelsForActiveProfile(),
-            })
-          : null,
+        el('span', { textContent: scheme.isCustom ? `选择模型 · ${scheme.name}` : `选择模型 · 酒馆通道 (${scheme.source || 'st'})` }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          disabled: fetchingModels,
+          textContent: fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型'),
+          onClick: () => (scheme.isCustom ? triggerFetchModelsForActiveProfile() : triggerFetchStChannelModels()),
+        }),
       ]));
 
       if (!scheme.isCustom) {
-        pop.appendChild(el('div', { style: { padding: '6px 8px 8px', fontSize: '12px', color: 'var(--lca-text-muted)', lineHeight: '1.55' } }, [
-          el('div', { style: { color: 'var(--lca-text)', fontWeight: '500', marginBottom: '4px' }, textContent: `当前跟随酒馆模型：${scheme.model || '未检测到'}` }),
-          el('div', { textContent: '当前顶栏为「酒馆通道」，默认跟随酒馆自身选定模型；酒馆通道内直接拉取/覆写模型列表已登记至修正清单。如需在此直接拉取并点选模型，可在顶栏切至自定义独立 API 方案。' }),
+        const localSt = listStChannelModels();
+        if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
+          stModelsSource = localSt.source;
+          stModelsCache = localSt.models;
+        }
+        const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
+
+        // Follow active ST model option (clears local override)
+        pop.appendChild(el('button', {
+          type: 'button',
+          className: 'lca-popover-item',
+          onClick: () => {
+            setStModelOverride('');
+            openComposerPopover = '';
+            onSettingsChanged?.();
+            renderComposer();
+          },
+        }, [
+          el('div', { style: { minWidth: '0', flex: '1' } }, [
+            el('div', { style: { fontWeight: !scheme.isModelOverridden ? '500' : '400' }, textContent: `跟随酒馆当前模型 (${scheme.stFollowModel || '未检测到'})` }),
+            el('div', { className: 'lca-popover-item-sub', textContent: '留空局部覆写，默认随酒馆当前选定模型' }),
+          ]),
+          !scheme.isModelOverridden ? el('span', { className: 'lca-halo-dot' }) : null,
         ]));
+
+        if (fetchModelsError) {
+          pop.appendChild(el('div', { className: 'lca-callout is-warn', style: { margin: '4px 6px' }, textContent: fetchModelsError }));
+        }
+
+        const listWrap = el('div', { style: { maxHeight: '160px', overflowY: 'auto' } });
+        const renderStList = () => {
+          listWrap.innerHTML = '';
+          const q = modelSearchQuery.trim().toLowerCase();
+          const filtered = q ? stIds.filter((id) => id.toLowerCase().includes(q)) : stIds;
+          if (filtered.length === 0) {
+            listWrap.appendChild(el('div', {
+              className: 'lca-muted',
+              style: { padding: '6px 8px' },
+              textContent: stIds.length === 0 ? '未在酒馆面板读取到模型列表，可点右上「拉取酒馆模型」或在上方直接输入模型 ID 局部覆写。' : '未匹配到已有模型，可直接点击下方按钮使用输入值局部覆写。',
+            }));
+          } else {
+            for (const id of filtered.slice(0, 80)) {
+              const isCur = scheme.isModelOverridden && scheme.stModelOverride === id;
+              listWrap.appendChild(el('button', {
+                type: 'button',
+                className: 'lca-popover-item',
+                onClick: () => {
+                  setStModelOverride(id);
+                  openComposerPopover = '';
+                  onSettingsChanged?.();
+                  renderComposer();
+                },
+              }, [
+                el('span', {
+                  style: { fontFamily: 'var(--lca-mono)', fontSize: '12px', fontWeight: isCur ? '500' : '400', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                  textContent: id,
+                }),
+                isCur ? el('span', { className: 'lca-halo-dot' }) : null,
+              ]));
+            }
+          }
+          const manualId = modelSearchQuery.trim();
+          if (manualId && !filtered.includes(manualId)) {
+            listWrap.appendChild(el('button', {
+              type: 'button',
+              className: 'lca-popover-item',
+              onClick: () => {
+                setStModelOverride(manualId);
+                openComposerPopover = '';
+                onSettingsChanged?.();
+                renderComposer();
+              },
+            }, [
+              el('span', { style: { fontSize: '12px' }, textContent: `使用局部覆写：${manualId}` }),
+            ]));
+          }
+        };
+
+        const searchBox = el('input', {
+          className: 'lca-input',
+          style: { height: '32px', margin: '4px 0 6px', fontSize: '12.5px' },
+          placeholder: '筛选或输入局部覆写模型 ID（不改酒馆全局设置）...',
+          value: modelSearchQuery,
+          onInput: (e) => {
+            modelSearchQuery = e.target.value;
+            renderStList();
+          },
+        });
+        renderStList();
+        pop.append(searchBox, listWrap);
+
+        pop.appendChild(el('div', { className: 'lca-popover-sep' }));
+        pop.appendChild(el('div', {
+          className: 'lca-ctx-note',
+          textContent: '局部覆写仅作用于本插件请求，严禁修改酒馆全局配置。',
+        }));
         pop.appendChild(el('button', {
           type: 'button',
           className: 'lca-popover-item',
@@ -686,8 +792,10 @@ export function createHomeView(container, {
     }
 
     if (openComposerPopover === 'context') {
+      const scheme = getActiveApiSchemeSummary();
       const usage = estimateContextUsage({
         sessionMessages: [],
+        modelId: scheme.model || '',
         draftText: homeDraft,
         attachments: draftAttachments,
         settings,
@@ -777,6 +885,29 @@ export function createHomeView(container, {
         }),
         isCur ? el('span', { className: 'lca-halo-dot' }) : null,
       ]));
+    }
+  }
+
+  async function triggerFetchStChannelModels() {
+    if (fetchingModels) return;
+    fetchingModels = true;
+    fetchModelsError = '';
+    activeModelsFetchCtrl?.abort();
+    activeModelsFetchCtrl = new AbortController();
+    renderComposer();
+    try {
+      const res = await fetchStChannelModels({ signal: activeModelsFetchCtrl.signal });
+      if (destroyed) return;
+      stModelsSource = res.source;
+      stModelsCache = res.models || [];
+      if (res.warning) fetchModelsError = res.warning;
+    } catch (err) {
+      if (destroyed || err?.name === 'AbortError') return;
+      fetchModelsError = err?.message || '拉取酒馆模型列表失败';
+    } finally {
+      activeModelsFetchCtrl = null;
+      fetchingModels = false;
+      if (!destroyed) renderComposer();
     }
   }
 
@@ -918,6 +1049,7 @@ export function createHomeView(container, {
 
     const ctxUsage = estimateContextUsage({
       sessionMessages: [],
+      modelId: scheme.model || '',
       draftText: homeDraft,
       attachments: draftAttachments,
       settings,

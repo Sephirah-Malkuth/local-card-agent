@@ -81,6 +81,11 @@ export function persistSessionStep(workspaceId = DEFAULT_WORKSPACE_ID, sessionId
   });
 }
 
+export function getSessionMedia(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, mediaId) {
+  const qs = encodeURIComponent(workspaceId);
+  return requestJson('GET', `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(mediaId)}?workspaceId=${qs}`);
+}
+
 export function deleteSession(workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {
   const qs = encodeURIComponent(workspaceId);
   return requestJson('DELETE', `/sessions/${encodeURIComponent(sessionId)}?workspaceId=${qs}`);
@@ -177,6 +182,10 @@ export function applyCardToSt(workspaceId = DEFAULT_WORKSPACE_ID, { resolution =
     resolution,
     newCardName,
   });
+}
+
+export function uploadCardAsset(workspaceId = DEFAULT_WORKSPACE_ID, payload = {}) {
+  return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/upload`, payload);
 }
 
 export function listCardCheckpoints(workspaceId = DEFAULT_WORKSPACE_ID) {

@@ -1574,3 +1574,124 @@ test('SIMULATION 5: IDE unsaved-edit guard & live dirty badge, Chat<->IDE draft/
   });
   ideView.destroy();
 });
+
+// ── Scenario 6: P0 Wiring (chatView.refresh / ideView.refresh / onSettingsChanged / onOpenSettings('api') / Attachment-only send) + P1-6 Live Usage Sync ──
+
+test('SIMULATION 6: P0 Chat/IDE refresh & bidirectional settings sync, onOpenSettings("api"), attachment-only send, and P1-6 live real usage updates', async (t) => {
+  const { doc, body } = createFakeDom({ innerWidth: 1280, innerHeight: 800 });
+  const fakeLs = new Map();
+  const stExtSettings = {};
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const prevST = globalThis.SillyTavern;
+
+  globalThis.document = doc;
+  globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+  globalThis.localStorage = {
+    getItem: (k) => (fakeLs.has(k) ? fakeLs.get(k) : null),
+    setItem: (k, v) => fakeLs.set(k, String(v)),
+    removeItem: (k) => fakeLs.delete(k),
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      extensionSettings: stExtSettings,
+      saveSettingsDebounced: () => {},
+      chatCompletionSettings: { chat_completion_source: 'openai', openai_model: 'gpt-4o', prompts: [] },
+      chat: [],
+      characters: [],
+    }),
+    libs: {},
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevLs;
+    globalThis.SillyTavern = prevST;
+  });
+
+  const prof = upsertCustomProfile({
+    name: 'ClaudeCustom',
+    baseUrl: 'https://api.example.com/v1',
+    model: 'claude-sonnet-4-5',
+    apiKey: 'sk-sim6-only',
+  });
+  updateSettings({ channel: CHANNEL_MODES.ST, stModelOverride: '' });
+
+  const pane = doc.createElement('div');
+  body.appendChild(pane);
+
+  let settingsChangedCount = 0;
+  let openedSettingsSubpage = null;
+  let sentPayloads = [];
+
+  const ideView = createIdeView(pane, {
+    apiClient: {
+      getSession: async () => ({
+        session: {
+          id: 's_p0',
+          workspaceId: '_sandbox',
+          title: 'P0联调',
+          messages: [{ role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }],
+          lastUsage: { promptTokens: 4800, completionTokens: 200, totalTokens: 5000, source: 'openai', messageCount: 2 },
+        },
+      }),
+      getCardDiffSummary: async () => ({ hasChanges: false }),
+      executeTool: async (_ws, name) => (name === TOOL_NAMES.LIST_FILES ? { output: { entries: [] } } : { output: {} }),
+    },
+    agentRunner: {
+      isRunning: () => false,
+      stop: () => {},
+      sendUserMessage: async (_sess, payload) => { sentPayloads.push(payload); },
+    },
+    getSettings,
+    getHealth: () => ({ ok: true }),
+    onOpenSettings: (sub) => { openedSettingsSubpage = sub; },
+    onSettingsChanged: () => { settingsChangedCount += 1; },
+  });
+
+  await ideView.activate({
+    workspaceId: '_sandbox',
+    sessionId: 's_p0',
+    initialAttachments: [{ kind: 'uploaded_file', path: 'lore.md', chipLabel: '附件:lore.md', content: 'hello', tokens: 2 }],
+  });
+
+  // 1. Real usage is displayed in ring title & external scheme change + ideView.refresh() syncs bottom model label immediately!
+  const ctxRingBtn = pane.querySelector('.lca-ctx-ring-btn');
+  assert.ok(ctxRingBtn.title.includes('真实 usage') && ctxRingBtn.title.includes('5,002'));
+  assert.ok(pane.querySelector('.lca-compact-trigger-label').textContent.includes('gpt-4o'));
+
+  updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: prof.id });
+  ideView.refresh();
+  assert.equal(pane.querySelector('.lca-compact-trigger-label').textContent, 'claude-sonnet-4-5');
+
+  // 2. Switching thinking effort inside IDE's embedded ChatView notifies parent via onSettingsChanged!
+  const thinkingTrigger = pane.querySelector('.lca-thinking-trigger');
+  await thinkingTrigger.click();
+  const highOpt = pane.querySelectorAll('.lca-popover-item').find((b) => b.textContent.includes('high（高）'));
+  assert.ok(highOpt);
+  await highOpt.click();
+  assert.equal(settingsChangedCount, 1, 'IDE embedded ChatView must propagate onSettingsChanged to workbench');
+
+  // 3. Switch back to ST channel -> open model picker -> click '前往 API 方案管理...' -> passes 'api' subpage!
+  updateSettings({ channel: CHANNEL_MODES.ST });
+  ideView.refresh();
+  const modelTrigger = pane.querySelector('.lca-compact-trigger');
+  await modelTrigger.click();
+  const goApiBtn = pane.querySelectorAll('.lca-popover-item').find((b) => b.textContent.includes('前往 API 方案管理'));
+  assert.ok(goApiBtn);
+  await goApiBtn.click();
+  assert.equal(openedSettingsSubpage, 'api', 'onOpenSettings must pass "api" subpage');
+
+  // 4. Attachment-only send (empty textarea + attached chip) MUST send cleanly!
+  const sendBtn = pane.querySelector('.lca-send-btn');
+  await sendBtn.click();
+  assert.equal(sentPayloads.length, 1, 'Attachment-only message must send even when textarea is empty');
+  assert.equal(sentPayloads[0].attachments.length, 1);
+  assert.equal(sentPayloads[0].attachments[0].path, 'lore.md');
+  assert.ok(sentPayloads[0].text.length > 0);
+
+  ideView.destroy();
+});

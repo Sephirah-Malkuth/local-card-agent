@@ -50,6 +50,10 @@ export const DEFAULT_LIMITS = Object.freeze({
   WEB_SEARCH_MAX_CHARS: 8000,
   WEB_SEARCH_DEFAULT_RESULTS: 5,
   WEB_SEARCH_MAX_RESULTS: 10,
+  MULTIMODAL_IMAGE_MAX_BYTES: 800 * 1024,
+  MULTIMODAL_IMAGE_MAX_DIM: 1280,
+  MULTIMODAL_MAX_IMAGES_PER_MSG: 4,
+  ASSET_UPLOAD_MAX_BYTES: Math.floor(2.5 * 1024 * 1024),
 });
 
 export const DEFAULT_WORKSPACE_ID = '_sandbox';
@@ -213,16 +217,353 @@ export function pickExplicitLlmParams(raw) {
   return out;
 }
 
-export function toUpstreamLlmParams(raw, { disableSampling = false, omitTopP = false } = {}) {
+export function toUpstreamLlmParams(
+  raw,
+  {
+    disableSampling = false,
+    omitTopP = false,
+    provider = '',
+    model = '',
+    includeProviderReasoning = false,
+  } = {},
+) {
   const norm = normalizeLlmParams(raw);
+  const effProvider = provider || (model ? detectModelProvider(model) : 'openai');
+  const anthropicThinkingActive = Boolean(
+    effProvider === 'anthropic' && includeProviderReasoning && norm.reasoningEffort !== '',
+  );
+  const effDisableSampling = Boolean(
+    disableSampling || isClaudeNoSamplingModel(model) || anthropicThinkingActive,
+  );
+  const effOmitTopP = Boolean(omitTopP || (effProvider === 'anthropic' && norm.temperature !== null));
+
   const out = {};
-  if (!disableSampling) {
+  if (!effDisableSampling) {
     if (norm.temperature !== null) out.temperature = norm.temperature;
-    if (!omitTopP && norm.topP !== null) out.top_p = norm.topP;
+    if (!effOmitTopP && norm.topP !== null) out.top_p = norm.topP;
   }
   if (norm.maxTokens !== null) out.max_tokens = norm.maxTokens;
   if (norm.presencePenalty !== null) out.presence_penalty = norm.presencePenalty;
   if (norm.frequencyPenalty !== null) out.frequency_penalty = norm.frequencyPenalty;
-  if (norm.reasoningEffort !== '') out.reasoning_effort = norm.reasoningEffort;
+  if (norm.reasoningEffort !== '') {
+    Object.assign(
+      out,
+      buildReasoningUpstreamParams(norm.reasoningEffort, {
+        provider: effProvider,
+        model,
+        maxTokens: norm.maxTokens,
+        includeProviderNative: includeProviderReasoning,
+      }),
+    );
+  }
   return out;
+}
+
+// ── Cross-Provider Reasoning Effort & Claude 4.7+ Sampling Guard (P1-5) ──
+
+export const CLAUDE_NO_SAMPLING_RE = /claude-(?:opus-4[.-][789]|fable-5|mythos-5)/i;
+
+export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 32768,
+});
+
+export const GEMINI_THINKING_BUDGETS = Object.freeze({
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+});
+
+export const GEMINI_THINKING_LEVELS = Object.freeze({
+  low: 'LOW',
+  medium: 'MEDIUM',
+  high: 'HIGH',
+  xhigh: 'HIGH',
+});
+
+export function isClaudeNoSamplingModel(model) {
+  return CLAUDE_NO_SAMPLING_RE.test(String(model || ''));
+}
+
+export function detectModelProvider(model = '', { source = '', baseUrl = '' } = {}) {
+  const src = String(source || '').trim().toLowerCase();
+  if (src === 'claude') return 'anthropic';
+  if (src === 'makersuite' || src === 'vertexai') return 'gemini';
+  if (src === 'openai' || src === 'azure_openai') return 'openai';
+
+  const m = String(model || '').trim().toLowerCase();
+  const u = String(baseUrl || '').trim().toLowerCase();
+  if (/\bclaude\b|anthropic/i.test(m) || /api\.anthropic\.com/i.test(u)) {
+    return 'anthropic';
+  }
+  if (/\bgemini\b/i.test(m) || /generativelanguage\.googleapis\.com/i.test(u)) {
+    return 'gemini';
+  }
+  return 'openai';
+}
+
+export function buildReasoningUpstreamParams(
+  reasoningEffort,
+  { provider = 'openai', model = '', maxTokens = null, includeProviderNative = true } = {},
+) {
+  const effort = typeof reasoningEffort === 'string' ? reasoningEffort.trim().toLowerCase() : '';
+  if (!effort) return {};
+
+  const out = { reasoning_effort: effort };
+  if (!includeProviderNative) return out;
+
+  if (provider === 'anthropic') {
+    let budget = ANTHROPIC_THINKING_BUDGETS[effort] || ANTHROPIC_THINKING_BUDGETS.medium;
+    const maxTok = Number(maxTokens);
+    if (Number.isFinite(maxTok) && maxTok > 1024 && budget >= maxTok) {
+      budget = Math.max(1024, Math.floor(maxTok - 1024));
+    }
+    out.thinking = { type: 'enabled', budget_tokens: budget };
+    return out;
+  }
+
+  if (provider === 'gemini') {
+    if (/gemini[-_]?3/i.test(String(model || ''))) {
+      out.thinkingConfig = {
+        thinkingLevel: GEMINI_THINKING_LEVELS[effort] || 'HIGH',
+      };
+    } else {
+      out.thinkingConfig = {
+        thinkingBudget: GEMINI_THINKING_BUDGETS[effort] || GEMINI_THINKING_BUDGETS.medium,
+      };
+    }
+    return out;
+  }
+
+  return out;
+}
+
+export function formatXhighUnsupportedHint(status, errText = '', reasoningEffort = '') {
+  const effort = String(reasoningEffort || '').trim().toLowerCase();
+  if (Number(status) !== 400 || effort !== 'xhigh') {
+    return { isXhighUnsupported: false, hint: '' };
+  }
+  const text = String(errText || '').toLowerCase();
+  const looksLikeReasoningReject = !text
+    || /reasoning|xhigh|effort|thinking|budget|enum|invalid|unsupported|allowed|one of|must be/i.test(text);
+  if (!looksLikeReasoningReject) {
+    return { isXhighUnsupported: false, hint: '' };
+  }
+  return {
+    isXhighUnsupported: true,
+    suggestedEffort: 'high',
+    hint: '提示：当前上游接口或反代可能不识别思考档位 "xhigh"（HTTP 400），建议在底部输入栏将思考档位降级为 "high" 或切换为 "AUTO" 默认档位后重试。',
+  };
+}
+
+// ── Multimodal Message Content Helpers (P1-3) ──
+
+export const LCA_MEDIA_REF_PREFIX = 'lca-media://';
+export const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+export function isValidImageDataUrl(url) {
+  return typeof url === 'string' && IMAGE_DATA_URL_RE.test(url.trim());
+}
+
+/**
+ * Normalizes message content for upstream LLM APIs:
+ * - Pure text stays strictly `string` for 100% legacy/proxy compatibility.
+ * - Multimodal array with valid `image_url` parts returns OpenAI-standard content part array.
+ * - Unresolved `lca-media://` refs degrade gracefully to text markers instead of invalid URLs.
+ */
+export function normalizeMessageContentForUpstream(content, { resolveMediaUrl = null } = {}) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return String(content ?? '');
+
+  const normalizedParts = [];
+  let hasImage = false;
+
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text') {
+      const txt = String(part.text ?? '');
+      if (txt) normalizedParts.push({ type: 'text', text: txt });
+      continue;
+    }
+    if (part.type === 'image_url') {
+      const rawUrl = typeof part.image_url === 'string'
+        ? part.image_url
+        : String(part.image_url?.url || '');
+      const trimmedUrl = rawUrl.trim();
+      let resolvedUrl = '';
+      if (isValidImageDataUrl(trimmedUrl)) {
+        resolvedUrl = trimmedUrl;
+      } else if (trimmedUrl.startsWith(LCA_MEDIA_REF_PREFIX) && typeof resolveMediaUrl === 'function') {
+        const candidate = resolveMediaUrl(trimmedUrl.slice(LCA_MEDIA_REF_PREFIX.length), part);
+        if (isValidImageDataUrl(candidate)) {
+          resolvedUrl = candidate.trim();
+        }
+      }
+      if (resolvedUrl) {
+        hasImage = true;
+        const imgObj = { url: resolvedUrl };
+        if (part.image_url && typeof part.image_url === 'object' && typeof part.image_url.detail === 'string') {
+          imgObj.detail = part.image_url.detail;
+        }
+        normalizedParts.push({ type: 'image_url', image_url: imgObj });
+      } else {
+        const name = String(part.name || 'image').trim();
+        normalizedParts.push({ type: 'text', text: `[历史图片附件: ${name}]` });
+      }
+    }
+  }
+
+  if (!hasImage) {
+    return normalizedParts
+      .filter((p) => p.type === 'text' && p.text)
+      .map((p) => p.text)
+      .join('\n');
+  }
+  return normalizedParts;
+}
+
+export function extractPlainTextFromMessageContent(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return String(content ?? '');
+  const segments = [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && part.text) {
+      segments.push(String(part.text));
+    } else if (part.type === 'image_url') {
+      const name = String(part.name || '图片附件').trim();
+      segments.push(`[图片: ${name}]`);
+    }
+  }
+  return segments.join('\n');
+}
+
+// ── Model Context Window Auto-Detection & Upstream Usage Normalization (P1-6) ──
+
+const MODEL_CONTEXT_WINDOW_RULES = Object.freeze([
+  { re: /gemini[-_ ]?(?:1\.5|2(?:\.\d)?|3(?:\.\d)?)/i, tokens: 1_000_000 },
+  { re: /gpt-4\.1/i, tokens: 1_000_000 },
+  { re: /llama[-_ ]?4/i, tokens: 1_000_000 },
+  { re: /gpt-5/i, tokens: 400_000 },
+  { re: /grok[-_ ]?4/i, tokens: 256_000 },
+  { re: /claude[-_ ]?(?:3|4|opus|sonnet|haiku)/i, tokens: 200_000 },
+  { re: /(?:^|\/)(?:o1|o3|o4)(?:$|[-_ ])/i, tokens: 200_000 },
+  { re: /gpt-4o|gpt-4-turbo/i, tokens: 128_000 },
+  { re: /deepseek/i, tokens: 128_000 },
+  { re: /grok[-_ ]?[23]/i, tokens: 128_000 },
+  { re: /qwen[-_ ]?(?:2\.5|3|max|plus|turbo)|qwq/i, tokens: 128_000 },
+  { re: /kimi|moonshot-v1-128k/i, tokens: 128_000 },
+  { re: /glm-4/i, tokens: 128_000 },
+  { re: /llama[-_ ]?3\.[123]/i, tokens: 128_000 },
+  { re: /mistral-large|codestral/i, tokens: 128_000 },
+  { re: /moonshot-v1-32k|gpt-4-32k/i, tokens: 32_000 },
+  { re: /moonshot-v1-8k/i, tokens: 8_192 },
+]);
+
+export function inferModelContextWindow(modelId) {
+  const clean = String(modelId || '').trim();
+  if (!clean) return null;
+  for (const rule of MODEL_CONTEXT_WINDOW_RULES) {
+    if (rule.re.test(clean)) return rule.tokens;
+  }
+  return null;
+}
+
+function parseNonNegInt(val) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+}
+
+export function normalizeTokenUsage(raw, sourceHint = '') {
+  if (!raw || typeof raw !== 'object') return null;
+
+  // Already normalized shape
+  const normPrompt = parseNonNegInt(raw.promptTokens);
+  const normComp = parseNonNegInt(raw.completionTokens);
+  const normTotal = parseNonNegInt(raw.totalTokens);
+  if (normPrompt !== null || normComp !== null || normTotal !== null) {
+    const promptTokens = normPrompt ?? 0;
+    const completionTokens = normComp ?? 0;
+    const totalTokens = normTotal ?? (promptTokens + completionTokens);
+    if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) return null;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      source: String(raw.source || sourceHint || 'upstream'),
+    };
+  }
+
+  // OpenAI / OpenRouter / DeepSeek / Compatible shape
+  const oaiPrompt = parseNonNegInt(raw.prompt_tokens);
+  const oaiComp = parseNonNegInt(raw.completion_tokens);
+  const oaiTotal = parseNonNegInt(raw.total_tokens);
+  if (oaiPrompt !== null || oaiComp !== null || oaiTotal !== null) {
+    const promptTokens = oaiPrompt ?? 0;
+    const completionTokens = oaiComp ?? 0;
+    const totalTokens = oaiTotal ?? (promptTokens + completionTokens);
+    if (promptTokens === 0 && completionTokens === 0 && totalTokens === 0) return null;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      source: sourceHint || 'openai',
+    };
+  }
+
+  // Anthropic Messages API shape
+  const anthIn = parseNonNegInt(raw.input_tokens);
+  const anthOut = parseNonNegInt(raw.output_tokens);
+  const anthCacheRead = parseNonNegInt(raw.cache_read_input_tokens) ?? 0;
+  const anthCacheCreate = parseNonNegInt(raw.cache_creation_input_tokens) ?? 0;
+  if (anthIn !== null || anthOut !== null || anthCacheRead > 0 || anthCacheCreate > 0) {
+    const promptTokens = (anthIn ?? 0) + anthCacheRead + anthCacheCreate;
+    const completionTokens = anthOut ?? 0;
+    const totalTokens = promptTokens + completionTokens;
+    if (totalTokens === 0) return null;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      source: sourceHint || 'anthropic',
+    };
+  }
+
+  // Gemini usageMetadata shape
+  const gemPrompt = parseNonNegInt(raw.promptTokenCount);
+  const gemCand = parseNonNegInt(raw.candidatesTokenCount);
+  const gemThoughts = parseNonNegInt(raw.thoughtsTokenCount) ?? 0;
+  const gemTotal = parseNonNegInt(raw.totalTokenCount);
+  if (gemPrompt !== null || gemCand !== null || gemTotal !== null) {
+    const promptTokens = gemPrompt ?? 0;
+    const completionTokens = (gemCand ?? 0) + gemThoughts;
+    const totalTokens = gemTotal ?? (promptTokens + completionTokens);
+    if (totalTokens === 0) return null;
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      source: sourceHint || 'gemini',
+    };
+  }
+
+  return null;
+}
+
+export function mergeTokenUsage(prev, next) {
+  if (!next) return prev || null;
+  if (!prev) return { ...next };
+  const promptTokens = Math.max(prev.promptTokens || 0, next.promptTokens || 0);
+  const completionTokens = Math.max(prev.completionTokens || 0, next.completionTokens || 0);
+  const rawTotal = Math.max(prev.totalTokens || 0, next.totalTokens || 0);
+  return {
+    promptTokens,
+    completionTokens,
+    totalTokens: Math.max(rawTotal, promptTokens + completionTokens),
+    source: next.source || prev.source || 'upstream',
+  };
 }

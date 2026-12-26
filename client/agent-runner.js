@@ -2,9 +2,12 @@ import {
   CHANNEL_MODES,
   DEFAULT_LIMITS,
   DEFAULT_WORKSPACE_ID,
+  LCA_MEDIA_REF_PREFIX,
   PERMISSION_MODES,
   SUBAGENT_MODES,
   TOOL_NAMES,
+  extractPlainTextFromMessageContent,
+  isValidImageDataUrl,
   resolveEnabledTools,
 } from '../shared/constants.js';
 import {
@@ -17,6 +20,7 @@ import {
   formatUserMessageWithAttachments,
 } from './prompt-assembler.js';
 import {
+  getActiveStModelName,
   inspectStContextSnapshot,
   listPresetPromptEntries,
 } from './st-bridge.js';
@@ -52,7 +56,8 @@ export function resolveSubagentTarget({
         channel: CHANNEL_MODES.ST,
         profile: null,
         stParams: settings?.stParams,
-        label: '酒馆同款 (ST)',
+        stModelOverride: settings?.stModelOverride || '',
+        label: settings?.stModelOverride ? `酒馆通道 (${settings.stModelOverride})` : '酒馆同款 (ST)',
       };
     }
     const prof = getCustomProfileFn(profileId);
@@ -114,9 +119,10 @@ export function resolveSubagentTarget({
     channel: mainChannel,
     profile: mainCustomProfile,
     stParams: mainChannel === CHANNEL_MODES.ST ? settings?.stParams : null,
+    stModelOverride: mainChannel === CHANNEL_MODES.ST ? (settings?.stModelOverride || '') : '',
     label: mainChannel === CHANNEL_MODES.CUSTOM
       ? `${mainCustomProfile?.name || '自定义API'} (${mainCustomProfile?.model || ''})`
-      : '跟随主模型 (ST)',
+      : (settings?.stModelOverride ? `跟随主模型 (${settings.stModelOverride})` : '跟随主模型 (ST)'),
   };
 }
 
@@ -228,6 +234,7 @@ export function createAgentRunner({
           channel: target.channel,
           profile: target.profile,
           stParams: target.stParams,
+          stModelOverride: target.stModelOverride || '',
           messages: assembled,
           signal: childController.signal,
         });
@@ -525,11 +532,100 @@ export function createAgentRunner({
     let stepIndex = Number(session.stepCount) || 0;
     let formatRetries = 0;
     const touchedFiles = new Set(session.touchedFiles || []);
+    // Ephemeral in-memory cache mapping persisted `lca-media://<id>` refs back to live dataUrls
+    // during multi-step runs without ever storing raw base64 inside `.sessions/<sid>.json`
+    const mediaDataUrlCache = new Map();
+
+    const captureInlineMediaBeforePersist = (msgs) => {
+      const snapshots = [];
+      const total = Array.isArray(msgs) ? msgs.length : 0;
+      for (let mIdx = 0; mIdx < total; mIdx += 1) {
+        const msg = msgs[mIdx];
+        if (!Array.isArray(msg?.content)) continue;
+        const fromEnd = total - mIdx;
+        for (let pIdx = 0; pIdx < msg.content.length; pIdx += 1) {
+          const part = msg.content[pIdx];
+          const url = part?.image_url?.url;
+          if (part?.type === 'image_url' && isValidImageDataUrl(url)) {
+            snapshots.push({ fromEnd, pIdx, url });
+          }
+        }
+      }
+      return snapshots;
+    };
+
+    const bindPersistedMediaRefs = (snapshots, persistedMsgs) => {
+      if (!snapshots.length || !Array.isArray(persistedMsgs)) return;
+      const total = persistedMsgs.length;
+      for (const snap of snapshots) {
+        const targetIdx = total - snap.fromEnd;
+        if (targetIdx < 0 || targetIdx >= total) continue;
+        const part = persistedMsgs[targetIdx]?.content?.[snap.pIdx];
+        const url = String(part?.image_url?.url || '');
+        if (url.startsWith(LCA_MEDIA_REF_PREFIX)) {
+          mediaDataUrlCache.set(url.slice(LCA_MEDIA_REF_PREFIX.length), snap.url);
+        }
+      }
+    };
+
+    const hydrateLatestUserMediaIfNeeded = async () => {
+      if (typeof apiClient?.getSessionMedia !== 'function') return;
+      const msgs = Array.isArray(session.messages) ? session.messages : [];
+      // Only hydrate images on the most recent user message to avoid re-sending stale images
+      for (let i = msgs.length - 1; i >= 0; i -= 1) {
+        const m = msgs[i];
+        if (m?.role !== 'user' || m?.meta?.kind === 'tool_result' || m?.meta?.kind === 'format_correction') {
+          continue;
+        }
+        if (Array.isArray(m.content)) {
+          for (const part of m.content) {
+            const rawUrl = String(part?.image_url?.url || '');
+            if (part?.type === 'image_url' && rawUrl.startsWith(LCA_MEDIA_REF_PREFIX)) {
+              const mediaId = rawUrl.slice(LCA_MEDIA_REF_PREFIX.length);
+              if (!mediaDataUrlCache.has(mediaId)) {
+                try {
+                  const fetched = await apiClient.getSessionMedia(workspaceId, session.id, mediaId);
+                  if (fetched?.dataUrl && isValidImageDataUrl(fetched.dataUrl)) {
+                    mediaDataUrlCache.set(mediaId, fetched.dataUrl);
+                  }
+                } catch {
+                  // Degrades cleanly to text marker inside normalizeMessageContentForUpstream
+                }
+              }
+            }
+          }
+        }
+        break;
+      }
+    };
+
+    const activeModelForUsage = channel === CHANNEL_MODES.CUSTOM
+      ? (customProfile?.model || '')
+      : (settings.stModelOverride || getActiveStModelName() || '');
+
+    const recordCompletionUsage = (usage, nextMessageCount) => {
+      if (!usage) return;
+      session.lastUsage = {
+        ...usage,
+        model: activeModelForUsage,
+        channel,
+        messageCount: nextMessageCount,
+        updatedAt: Date.now(),
+      };
+      callbacks.onUsageUpdate?.(session.lastUsage, session);
+    };
 
     const persistSafe = async (patch) => {
+      const inlineSnaps = Array.isArray(patch?.messages)
+        ? captureInlineMediaBeforePersist(patch.messages)
+        : [];
+      const payload = session.lastUsage && !Object.prototype.hasOwnProperty.call(patch, 'lastUsage')
+        ? { ...patch, lastUsage: session.lastUsage }
+        : patch;
       try {
-        const resp = await apiClient.persistSessionStep(workspaceId, session.id, patch);
+        const resp = await apiClient.persistSessionStep(workspaceId, session.id, payload);
         if (resp?.session) {
+          bindPersistedMediaRefs(inlineSnaps, resp.session.messages);
           Object.assign(session, resp.session);
         }
       } catch (err) {
@@ -553,6 +649,7 @@ export function createAgentRunner({
           touchedFiles: [...touchedFiles],
           resumeState: { canResume: true, reason: 'in_progress', stepIndex },
         });
+        await hydrateLatestUserMediaIfNeeded();
 
         const messages = assembleAgentMessages({
           workspaceId,
@@ -564,6 +661,7 @@ export function createAgentRunner({
           extensionPrompts: [],
           selectedExtensionPromptKeys: [],
           sessionMessages: session.messages,
+          resolveMediaUrl: (mediaId) => mediaDataUrlCache.get(mediaId) || '',
         });
 
         callbacks.onTurnStart?.({ stepIndex, channel });
@@ -572,6 +670,7 @@ export function createAgentRunner({
           channel,
           profile: customProfile,
           stParams: settings.stParams,
+          stModelOverride: settings.stModelOverride || '',
           messages,
           signal,
           onDelta: (delta, cleanSoFar) => {
@@ -581,6 +680,10 @@ export function createAgentRunner({
             callbacks.onReasoningDelta?.({ delta, fullReasoning, stepIndex });
           },
         });
+
+        if (completion.usage) {
+          recordCompletionUsage(completion.usage, session.messages.length + 1);
+        }
 
         const parsed = parseAssistantTurn(completion.text, {
           allowedTools,
@@ -806,7 +909,10 @@ export function createAgentRunner({
 
   async function sendUserMessage(session, { text, attachments = [] }, callbacks = {}) {
     const content = formatUserMessageWithAttachments(text, attachments);
-    if (!content) return session;
+    const hasContent = typeof content === 'string'
+      ? content.trim().length > 0
+      : (Array.isArray(content) && content.length > 0);
+    if (!hasContent) return session;
 
     if (!Array.isArray(session.messages)) {
       session.messages = [];
@@ -818,14 +924,18 @@ export function createAgentRunner({
       meta: { kind: 'user_input' },
     });
 
-    // Derive nice title from first user message
+    // Derive nice title from first user message (or attachment name when text is blank)
     const shouldRetitle = session.messages.length === 1 && (!session.title || session.title === '写卡对话');
     if (shouldRetitle) {
-      session.title = String(text || '').trim().slice(0, 32) || '写卡对话';
+      const cleanRaw = String(text || '').trim();
+      const firstAtt = attachments[0]?.path || attachments[0]?.chipLabel || '';
+      const fallbackPlain = extractPlainTextFromMessageContent(content).trim();
+      session.title = (cleanRaw || (firstAtt ? `附件: ${firstAtt}` : fallbackPlain) || '写卡对话').slice(0, 32);
+      // Do not overwrite inline media before runLoop captures it; persist title only
       await apiClient.persistSessionStep(
         session.workspaceId || DEFAULT_WORKSPACE_ID,
         session.id,
-        { title: session.title, messages: session.messages },
+        { title: session.title },
       ).catch(() => {});
     }
 

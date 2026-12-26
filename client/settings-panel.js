@@ -509,6 +509,24 @@ export function renderSettingsPanel(container, {
         : `注意：当前酒馆主 API 为 "${mainApi}"（非 Chat Completion）。请切回 Chat Completion，或启用下方自定义独立 API 方案。`,
     }));
 
+    if (settings.stModelOverride) {
+      stCard.appendChild(el('div', {
+        className: 'lca-callout is-info',
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+      }, [
+        el('span', { textContent: `本插件局部模型覆写：${settings.stModelOverride}（仅作用于本插件，未修改酒馆全局设置）` }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: '恢复跟随酒馆',
+          onClick: () => {
+            updateSettings({ stModelOverride: '' });
+            notifyChange('已清除酒馆通道局部模型覆写，恢复跟随酒馆当前模型。');
+          },
+        }),
+      ]));
+    }
+
     // Level 3 collapsible optional params for ST scheme
     stCard.appendChild(buildParamsFoldSection({
       foldId: 'st-params',

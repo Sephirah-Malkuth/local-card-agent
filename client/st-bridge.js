@@ -1,4 +1,9 @@
-import { toUpstreamLlmParams } from '../shared/constants.js';
+import {
+  detectModelProvider,
+  isClaudeNoSamplingModel,
+  normalizeMessageContentForUpstream,
+  toUpstreamLlmParams,
+} from '../shared/constants.js';
 
 /**
  * Defensive capability-probing adapter for SillyTavern 1.19+ frontend APIs.
@@ -32,7 +37,29 @@ const SOURCE_MODEL_KEY_MAP = Object.freeze({
   siliconflow: 'siliconflow_model',
 });
 
-const CLAUDE_NO_SAMPLING_RE = /claude-(?:opus-4-[789]|fable-5|mythos-5)/i;
+const SOURCE_SELECT_ID_MAP = Object.freeze({
+  openai: 'model_openai_select',
+  claude: 'model_claude_select',
+  openrouter: 'model_openrouter_select',
+  ai21: 'model_ai21_select',
+  makersuite: 'model_google_select',
+  vertexai: 'model_vertexai_select',
+  mistralai: 'model_mistralai_select',
+  custom: 'model_custom_select',
+  cohere: 'model_cohere_select',
+  perplexity: 'model_perplexity_select',
+  groq: 'model_groq_select',
+  deepseek: 'model_deepseek_select',
+  aimlapi: 'model_aimlapi_select',
+  xai: 'model_xai_select',
+  pollinations: 'model_pollinations_select',
+  moonshot: 'model_moonshot_select',
+  fireworks: 'model_fireworks_select',
+  cometapi: 'model_cometapi_select',
+  azure_openai: 'model_azure_openai_select',
+  zai: 'model_zai_select',
+  siliconflow: 'model_siliconflow_select',
+});
 
 export function getContextSafe() {
   try {
@@ -87,6 +114,145 @@ export function getActiveStModelName() {
   const source = String(oai.chat_completion_source || 'openai');
   const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
   return String(oai[modelKey] || oai.model || '').trim();
+}
+
+function normalizeModelOptionList(rawItems) {
+  const byId = new Map();
+  for (const item of (rawItems || [])) {
+    let id = '';
+    let label = '';
+    if (typeof item === 'string') {
+      id = item.trim();
+      label = id;
+    } else if (item && typeof item === 'object') {
+      id = String(item.id ?? item.value ?? item.model ?? item.name ?? '').trim();
+      const rawLabel = String(item.label ?? item.display_name ?? item.displayName ?? item.text ?? '').trim();
+      label = rawLabel && rawLabel !== id ? `${id} (${rawLabel})` : id;
+    }
+    if (!id || byId.has(id)) continue;
+    byId.set(id, { id, label: label || id });
+  }
+  return [...byId.values()];
+}
+
+/**
+ * Strictly read-only discovery of available models in the current ST Chat Completion channel.
+ * Reads ST's existing DOM model <select> options + active oai_settings value without EVER
+ * mutating ST DOM or ST global configuration.
+ */
+export function listStChannelModels({ doc = null } = {}) {
+  const oai = getChatCompletionSettings();
+  const source = String(oai?.chat_completion_source || 'openai');
+  const activeModel = getActiveStModelName();
+  const collected = [];
+
+  const targetDoc = doc || (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
+  if (targetDoc && typeof targetDoc.getElementById === 'function') {
+    const selectId = SOURCE_SELECT_ID_MAP[source] || `model_${source}_select`;
+    const selectEl = targetDoc.getElementById(selectId);
+    const options = selectEl?.options
+      ? Array.from(selectEl.options)
+      : (typeof selectEl?.querySelectorAll === 'function' ? selectEl.querySelectorAll('option') : []);
+    for (const opt of options) {
+      const val = String(opt?.value ?? '').trim();
+      const txt = String(opt?.textContent ?? '').trim();
+      if (!val || opt?.disabled) continue;
+      collected.push({ id: val, label: txt || val });
+    }
+  }
+
+  // Optional read-only inspect of ST cached arrays if present on oai_settings
+  const cachedKey = `${source}_models`;
+  if (Array.isArray(oai?.[cachedKey])) {
+    for (const m of oai[cachedKey]) collected.push(m);
+  }
+
+  if (activeModel) {
+    collected.unshift({ id: activeModel, label: activeModel });
+  }
+
+  return {
+    source,
+    activeModel,
+    models: normalizeModelOptionList(collected),
+  };
+}
+
+/**
+ * Safely queries ST's same-origin read-only `/api/backends/chat-completions/status` endpoint
+ * to refresh the model list for the current ST Chat Completion source, merging with DOM options.
+ * Strictly NEVER mutates ST `chatCompletionSettings` or calls main chat APIs.
+ */
+export async function fetchStChannelModels({ fetchImpl = null, doc = null, signal = undefined } = {}) {
+  const local = listStChannelModels({ doc });
+  const oai = getChatCompletionSettings();
+  if (!oai) {
+    return { ...local, fetchedRemote: false, warning: '未检测到 SillyTavern Chat Completion 设置。' };
+  }
+
+  const doFetch = typeof fetchImpl === 'function'
+    ? fetchImpl
+    : (typeof globalThis.fetch === 'function' ? (...args) => globalThis.fetch(...args) : null);
+  if (!doFetch) {
+    return { ...local, fetchedRemote: false, warning: '' };
+  }
+
+  const source = local.source;
+  const body = { chat_completion_source: source };
+  if (source === 'custom' && typeof oai.custom_url === 'string' && oai.custom_url.trim()) {
+    body.custom_url = oai.custom_url.trim();
+    if (typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+      body.custom_include_headers = oai.custom_include_headers;
+    }
+  }
+  if (typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
+    body.reverse_proxy = oai.reverse_proxy.trim();
+    if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
+      body.proxy_password = oai.proxy_password;
+    }
+  }
+
+  try {
+    const resp = await doFetch('/api/backends/chat-completions/status', {
+      method: 'POST',
+      headers: getRequestHeadersSafe(),
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!resp.ok) {
+      return {
+        ...local,
+        fetchedRemote: false,
+        warning: `酒馆状态接口返回 HTTP ${resp.status}，已回退展示当前酒馆面板读取到的模型列表。`,
+      };
+    }
+    const json = await resp.json().catch(() => null);
+    let remoteList = [];
+    if (Array.isArray(json?.data)) remoteList = json.data;
+    else if (Array.isArray(json?.models)) remoteList = json.models;
+    else if (Array.isArray(json?.data?.data)) remoteList = json.data.data;
+    else if (Array.isArray(json)) remoteList = json;
+
+    const merged = normalizeModelOptionList([
+      ...(local.activeModel ? [{ id: local.activeModel, label: local.activeModel }] : []),
+      ...remoteList,
+      ...local.models,
+    ]);
+    return {
+      source,
+      activeModel: local.activeModel,
+      models: merged,
+      fetchedRemote: remoteList.length > 0,
+      warning: '',
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    return {
+      ...local,
+      fetchedRemote: false,
+      warning: `读取酒馆远端模型列表失败（${err?.message || '网络异常'}），已展示本地面板选项。`,
+    };
+  }
 }
 
 export function getActivePresetName() {
@@ -230,19 +396,25 @@ export function buildStGeneratePayload(messages, overrides = {}) {
 
   const source = String(oai.chat_completion_source || 'openai');
   const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
-  const model = String(oai[modelKey] || oai.model || '').trim();
+  // Local plugin-only model override (NEVER mutates ST global oai_settings!)
+  const stModelOverride = String(overrides?.stModelOverride ?? overrides?.model ?? '').trim();
+  const model = stModelOverride || String(oai[modelKey] || oai.model || '').trim();
 
-  // Respect Anthropic Opus 4.7+ / Fable / Mythos sampling restriction (D3 §4.2)
-  const disableSampling = source === 'claude' && CLAUDE_NO_SAMPLING_RE.test(model);
+  // Cross-provider reasoning parameter mapping & Claude 4.7+ sampling guard
+  const provider = detectModelProvider(model, { source });
+  const disableSampling = isClaudeNoSamplingModel(model);
   const explicitParams = toUpstreamLlmParams(overrides, {
     disableSampling,
     omitTopP: source === 'claude',
+    provider,
+    model,
+    includeProviderReasoning: true,
   });
 
   const payload = {
     messages: messages.map((m) => ({
       role: String(m.role || 'user'),
-      content: typeof m.content === 'string' ? m.content : String(m.content ?? ''),
+      content: normalizeMessageContentForUpstream(m.content),
     })),
     model,
     chat_completion_source: source,

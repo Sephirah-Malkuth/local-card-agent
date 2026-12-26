@@ -10,6 +10,7 @@ import {
   listStCharacters,
   readStWorldbookSummary,
   restoreCardCheckpoint,
+  uploadCardWorkspaceAsset,
 } from '../card-library.mjs';
 import { createCheckpoint, listCheckpoints } from '../checkpoints.mjs';
 import { validateWorkspaceId, withCardLock } from '../user-workspace.mjs';
@@ -111,6 +112,24 @@ export function registerCardRoutes(router) {
         newCardName: req.body?.newCardName || '',
       });
       res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/upload', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await uploadCardWorkspaceAsset(req.lcaUser, ws, {
+        mode: req.body?.mode || 'asset',
+        filename: req.body?.filename || '',
+        targetDir: req.body?.targetDir || '',
+        targetPath: req.body?.targetPath || '',
+        mimeType: req.body?.mimeType || '',
+        dataBase64: req.body?.dataBase64 || '',
+        dataUrl: req.body?.dataUrl || '',
+      });
+      res.status(201).json(result);
     } catch (error) {
       next(error);
     }

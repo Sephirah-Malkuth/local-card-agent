@@ -4,12 +4,18 @@ import {
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
   TOOL_NAMES,
+  extractPlainTextFromMessageContent,
 } from '../shared/constants.js';
 import {
   extractStreamingPreview,
   parseAssistantTurn,
 } from '../shared/tool-protocol.js';
-import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
+import {
+  ASSET_UPLOAD_ACCEPT_ATTR,
+  UPLOAD_ACCEPT_ATTR,
+  readLocalFileAsAttachment,
+  readLocalFileForWorkspaceUpload,
+} from './attachment-upload.js';
 import {
   buildContextRingSvgMarkup,
   estimateContextUsage,
@@ -19,8 +25,10 @@ import {
 import { createChatChangeSummaryCard } from './diff-view.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
 import {
+  fetchStChannelModels,
   getLibsSafe,
   inspectStContextSnapshot,
+  listStChannelModels,
   readMvuVariablesSnapshot,
 } from './st-bridge.js';
 import {
@@ -29,6 +37,7 @@ import {
   getActiveReasoningEffort,
   setActiveCustomProfileModel,
   setActiveReasoningEffort,
+  setStModelOverride,
   updateProfileFetchedModels,
   updateSettings,
 } from './storage.js';
@@ -236,10 +245,13 @@ export function createChatView(container, {
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let atPopoverOpen = false;
-  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'model' | 'thinking' | 'context' | 'permission'
+  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'upload-asset' | 'model' | 'thinking' | 'context' | 'permission'
   let modelSearchQuery = '';
   let fetchingModels = false;
   let fetchModelsError = '';
+  let stModelsCache = [];
+  let stModelsSource = '';
+  let pendingAssetUploadMode = 'asset'; // 'cover' | 'asset'
   let activeModelsFetchCtrl = null;
   let liveStreamMsgEl = null;
   let liveStreamBubbleEl = null;
@@ -351,9 +363,52 @@ export function createChatView(container, {
       appendSystemNotice(res.error, true);
       return;
     }
+    if (res.attachment.kind === 'uploaded_image') {
+      const imgCount = attachments.filter((a) => a.kind === 'uploaded_image').length;
+      if (imgCount >= DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG) {
+        appendSystemNotice(`单条消息最多附加 ${DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG} 张图片。`, true);
+        return;
+      }
+    }
     attachments.push(res.attachment);
     renderAttachments();
     textarea.focus();
+  });
+
+  const hiddenAssetInput = document.createElement('input');
+  hiddenAssetInput.type = 'file';
+  hiddenAssetInput.accept = ASSET_UPLOAD_ACCEPT_ATTR;
+  hiddenAssetInput.style.display = 'none';
+  hiddenAssetInput.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    hiddenAssetInput.value = '';
+    if (!file || destroyed) return;
+    const mode = pendingAssetUploadMode === 'cover' ? 'cover' : 'asset';
+    const readRes = await readLocalFileForWorkspaceUpload(file, { coverOnly: mode === 'cover' });
+    if (destroyed) return;
+    if (!readRes.ok) {
+      appendSystemNotice(readRes.error, true);
+      return;
+    }
+    if (typeof apiClient?.uploadCardAsset !== 'function') {
+      appendSystemNotice('当前环境未提供工作区资产上传接口。', true);
+      return;
+    }
+    try {
+      const uploaded = await apiClient.uploadCardAsset(getWorkspaceId(), {
+        mode,
+        ...readRes.payload,
+      });
+      if (destroyed) return;
+      if (mode === 'cover') {
+        appendSystemNotice(`已更新当前角色卡自定义封面 PNG（${Math.max(1, Math.round((uploaded.size || 0) / 1024))} KB），原卡永久备份已完整保留；热回写酒馆后生效。`);
+      } else {
+        appendSystemNotice(`已将资产上传至工作区「${uploaded.path}」（${Math.max(1, Math.round((uploaded.size || 0) / 1024))} KB），未占用对话上下文。`);
+      }
+      onWorkspaceDiffChanged?.();
+    } catch (err) {
+      if (!destroyed) appendSystemNotice(`上传失败：${err?.message || err}`, true);
+    }
   });
 
   const composerOuter = document.createElement('div');
@@ -414,7 +469,7 @@ export function createChatView(container, {
   composerBar.append(composerLeft, composerRight);
   composer.append(textarea, composerBar);
   composerOuter.appendChild(composer);
-  composerLimit.append(atPopover, attachChipsEl, composerOuter, hiddenUploadInput);
+  composerLimit.append(atPopover, attachChipsEl, composerOuter, hiddenUploadInput, hiddenAssetInput);
   composerWrap.appendChild(composerLimit);
 
   container.append(toolbar, resumeBanner, messagesEl, composerWrap);
@@ -454,14 +509,18 @@ export function createChatView(container, {
   }
 
   function syncContextRing() {
+    const scheme = getActiveApiSchemeSummary();
     const usage = estimateContextUsage({
       sessionMessages: activeSession?.messages || [],
+      lastUsage: activeSession?.lastUsage || null,
+      modelId: scheme?.model || '',
       draftText: textarea.value || '',
       attachments,
       settings: getSettings(),
     });
     ctxBtn.innerHTML = buildContextRingSvgMarkup(usage.ratio, usage.level);
-    ctxBtn.title = `上下文与总 Token：约 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
+    const modeTag = usage.isRealUsage ? '真实 usage' : '约';
+    ctxBtn.title = `上下文与总 Token（${modeTag}）：${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
     ctxBtn.classList.toggle('is-active', atPopoverOpen && atPopoverMode === 'context');
     return usage;
   }
@@ -475,6 +534,13 @@ export function createChatView(container, {
       onWindowChanged: () => {
         onSettingsChanged?.();
         openContextPopover();
+      },
+      onCompactSession: () => {
+        closeAtPopover();
+        textarea.value = '请基于目前已完成的工作和源码变动，输出一份精炼的阶段进展与待办摘要（列出已改动文件路径、核心设定与下一步计划），方便我开启新会话继续开发。';
+        autoResizeTextarea();
+        syncContextRing();
+        textarea.focus();
       },
     });
   }
@@ -762,6 +828,31 @@ export function createChatView(container, {
     textarea.focus();
   }
 
+  async function fetchStModelsForChatPicker() {
+    if (fetchingModels) return;
+    fetchingModels = true;
+    fetchModelsError = '';
+    activeModelsFetchCtrl?.abort();
+    activeModelsFetchCtrl = new AbortController();
+    openModelPickerPopover(false);
+    try {
+      const res = await fetchStChannelModels({ signal: activeModelsFetchCtrl.signal });
+      if (destroyed) return;
+      stModelsSource = res.source;
+      stModelsCache = res.models || [];
+      if (res.warning) fetchModelsError = res.warning;
+    } catch (err) {
+      if (destroyed || err?.name === 'AbortError') return;
+      fetchModelsError = err?.message || '拉取酒馆模型列表失败';
+    } finally {
+      activeModelsFetchCtrl = null;
+      fetchingModels = false;
+      if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
+        openModelPickerPopover(false);
+      }
+    }
+  }
+
   async function fetchModelsForChatPicker() {
     const prof = getActiveCustomProfile();
     if (!prof?.baseUrl || !apiClient?.fetchCustomModels || fetchingModels) return;
@@ -803,48 +894,154 @@ export function createChatView(container, {
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
     const title = document.createElement('span');
-    title.textContent = scheme.isCustom ? `选择模型 · ${scheme.name}` : '当前模型 · 酒馆通道';
+    title.textContent = scheme.isCustom ? `选择模型 · ${scheme.name}` : `选择模型 · 酒馆通道 (${scheme.source || 'st'})`;
     head.appendChild(title);
 
-    if (scheme.isCustom) {
-      const pullBtn = document.createElement('button');
-      pullBtn.type = 'button';
-      pullBtn.className = 'lca-btn is-sm';
-      pullBtn.disabled = fetchingModels;
-      pullBtn.textContent = fetchingModels ? '拉取中...' : '拉取模型';
-      pullBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        fetchModelsForChatPicker();
-      });
-      head.appendChild(pullBtn);
-    }
+    const pullBtn = document.createElement('button');
+    pullBtn.type = 'button';
+    pullBtn.className = 'lca-btn is-sm';
+    pullBtn.disabled = fetchingModels;
+    pullBtn.textContent = fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型');
+    pullBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (scheme.isCustom) fetchModelsForChatPicker();
+      else fetchStModelsForChatPicker();
+    });
+    head.appendChild(pullBtn);
     atPopover.appendChild(head);
 
     if (!scheme.isCustom) {
-      const note = document.createElement('div');
-      note.style.padding = '6px 8px 8px';
-      note.style.fontSize = '12px';
-      note.style.color = 'var(--lca-text-muted)';
-      note.style.lineHeight = '1.55';
-      const curLine = document.createElement('div');
-      curLine.style.color = 'var(--lca-text)';
-      curLine.style.fontWeight = '500';
-      curLine.style.marginBottom = '4px';
-      curLine.textContent = `当前跟随酒馆模型：${scheme.model || '未检测到'}`;
-      const subLine = document.createElement('div');
-      subLine.textContent = '顶栏为「酒馆通道」时默认跟随酒馆当前模型；酒馆通道内直接拉取/覆写模型已记入修正清单。切至自定义方案后可在此直接拉取并点选模型。';
-      note.append(curLine, subLine);
-      atPopover.appendChild(note);
+      const localSt = listStChannelModels();
+      if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
+        stModelsSource = localSt.source;
+        stModelsCache = localSt.models;
+      }
+      const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
 
+      const followBtn = document.createElement('button');
+      followBtn.type = 'button';
+      followBtn.className = 'lca-popover-item';
+      const followBox = document.createElement('div');
+      followBox.style.minWidth = '0';
+      followBox.style.flex = '1';
+      const fTitle = document.createElement('div');
+      fTitle.style.fontWeight = !scheme.isModelOverridden ? '500' : '400';
+      fTitle.textContent = `跟随酒馆当前模型 (${scheme.stFollowModel || '未检测到'})`;
+      const fSub = document.createElement('div');
+      fSub.className = 'lca-popover-item-sub';
+      fSub.textContent = '留空局部覆写，默认跟随酒馆自身模型';
+      followBox.append(fTitle, fSub);
+      followBtn.appendChild(followBox);
+      if (!scheme.isModelOverridden) {
+        const dot = document.createElement('span');
+        dot.className = 'lca-halo-dot';
+        followBtn.appendChild(dot);
+      }
+      followBtn.addEventListener('click', () => {
+        setStModelOverride('');
+        closeAtPopover();
+        syncComposerControls();
+        onSettingsChanged?.();
+      });
+      atPopover.appendChild(followBtn);
+
+      if (fetchModelsError) {
+        const errDiv = document.createElement('div');
+        errDiv.className = 'lca-callout is-warn';
+        errDiv.textContent = fetchModelsError;
+        atPopover.appendChild(errDiv);
+      }
+
+      const listWrap = document.createElement('div');
+      listWrap.style.maxHeight = '160px';
+      listWrap.style.overflowY = 'auto';
+
+      const renderStList = () => {
+        listWrap.innerHTML = '';
+        const q = modelSearchQuery.trim().toLowerCase();
+        const filtered = q ? stIds.filter((id) => id.toLowerCase().includes(q)) : stIds;
+        if (filtered.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'lca-muted';
+          empty.style.padding = '6px 8px';
+          empty.textContent = stIds.length === 0
+            ? '未从酒馆面板读取到模型列表，可点右上「拉取酒馆模型」或在上方直接输入模型 ID 局部覆写。'
+            : '未匹配到已有模型，可点击下方选项直接使用输入值覆写。';
+          listWrap.appendChild(empty);
+        } else {
+          for (const id of filtered.slice(0, 80)) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'lca-popover-item';
+            const isCur = scheme.isModelOverridden && scheme.stModelOverride === id;
+            const lbl = document.createElement('span');
+            lbl.style.fontFamily = 'var(--lca-mono)';
+            lbl.style.fontSize = '12px';
+            lbl.style.fontWeight = isCur ? '500' : '400';
+            lbl.style.overflow = 'hidden';
+            lbl.style.textOverflow = 'ellipsis';
+            lbl.style.whiteSpace = 'nowrap';
+            lbl.textContent = id;
+            btn.appendChild(lbl);
+            if (isCur) {
+              const dot = document.createElement('span');
+              dot.className = 'lca-halo-dot';
+              btn.appendChild(dot);
+            }
+            btn.addEventListener('click', () => {
+              setStModelOverride(id);
+              closeAtPopover();
+              syncComposerControls();
+              onSettingsChanged?.();
+            });
+            listWrap.appendChild(btn);
+          }
+        }
+        const manualId = modelSearchQuery.trim();
+        if (manualId && !filtered.includes(manualId)) {
+          const manualBtn = document.createElement('button');
+          manualBtn.type = 'button';
+          manualBtn.className = 'lca-popover-item';
+          manualBtn.textContent = `使用局部覆写：${manualId}`;
+          manualBtn.addEventListener('click', () => {
+            setStModelOverride(manualId);
+            closeAtPopover();
+            syncComposerControls();
+            onSettingsChanged?.();
+          });
+          listWrap.appendChild(manualBtn);
+        }
+      };
+
+      const searchInp = document.createElement('input');
+      searchInp.className = 'lca-input';
+      searchInp.style.height = '32px';
+      searchInp.style.margin = '4px 0 6px';
+      searchInp.style.fontSize = '12.5px';
+      searchInp.placeholder = '筛选或输入局部覆写模型 ID（不改酒馆设置）...';
+      searchInp.value = modelSearchQuery;
+      searchInp.addEventListener('input', (e) => {
+        modelSearchQuery = e.target.value;
+        renderStList();
+      });
+
+      renderStList();
+      atPopover.append(searchInp, listWrap);
+
+      const sep = document.createElement('div');
+      sep.className = 'lca-popover-sep';
+      const note = document.createElement('div');
+      note.className = 'lca-ctx-note';
+      note.textContent = '局部覆写仅作用于本插件，严禁修改酒馆全局配置。';
       const goBtn = document.createElement('button');
       goBtn.type = 'button';
       goBtn.className = 'lca-popover-item';
       goBtn.textContent = '前往 API 方案管理...';
       goBtn.addEventListener('click', () => {
         closeAtPopover();
-        onOpenSettings?.();
+        onOpenSettings?.('api');
       });
-      atPopover.appendChild(goBtn);
+      atPopover.append(sep, note, goBtn);
       return;
     }
 
@@ -1028,6 +1225,54 @@ export function createChatView(container, {
     }
   }
 
+  function openAssetUploadMenu() {
+    atPopoverOpen = true;
+    atPopoverMode = 'upload-asset';
+    atPopover.style.display = 'block';
+    atPopover.innerHTML = '';
+
+    const backItem = document.createElement('button');
+    backItem.type = 'button';
+    backItem.className = 'lca-at-item';
+    backItem.textContent = '← 返回快捷菜单';
+    backItem.addEventListener('click', () => openAtRootMenu());
+    atPopover.appendChild(backItem);
+
+    const coverBtn = document.createElement('button');
+    coverBtn.type = 'button';
+    coverBtn.className = 'lca-at-item';
+    const cLeft = document.createElement('strong');
+    cLeft.textContent = '替换当前角色卡封面 (PNG)';
+    const cRight = document.createElement('span');
+    cRight.className = 'lca-muted';
+    cRight.textContent = '保留原卡永久备份';
+    coverBtn.append(cLeft, cRight);
+    coverBtn.addEventListener('click', () => {
+      closeAtPopover();
+      pendingAssetUploadMode = 'cover';
+      hiddenAssetInput.accept = '.png,image/png';
+      hiddenAssetInput.click();
+    });
+
+    const assetBtn = document.createElement('button');
+    assetBtn.type = 'button';
+    assetBtn.className = 'lca-at-item';
+    const aLeft = document.createElement('strong');
+    aLeft.textContent = '直传工作区资产至 src/assets/';
+    const aRight = document.createElement('span');
+    aRight.className = 'lca-muted';
+    aRight.textContent = '不占聊天上下文';
+    assetBtn.append(aLeft, aRight);
+    assetBtn.addEventListener('click', () => {
+      closeAtPopover();
+      pendingAssetUploadMode = 'asset';
+      hiddenAssetInput.accept = ASSET_UPLOAD_ACCEPT_ATTR;
+      hiddenAssetInput.click();
+    });
+
+    atPopover.append(coverBtn, assetBtn);
+  }
+
   function openAtRootMenu() {
     atPopoverOpen = true;
     atPopoverMode = 'root';
@@ -1037,13 +1282,20 @@ export function createChatView(container, {
     const items = [
       {
         icon: 'paperclip',
-        label: '上传本地附件',
-        hint: '读取文本/JSON/HTML/MD 源码附件',
+        label: '上传本地附件（文本 / 图片）',
+        hint: '文本源码或 PNG/JPG/WebP 多模态图片',
         enabled: true,
         onClick: () => {
           closeAtPopover();
           hiddenUploadInput.click();
         },
+      },
+      {
+        icon: 'folderPlus',
+        label: '上传卡封面 / 工作区资产',
+        hint: '受沙箱限制直传，不撑爆上下文',
+        enabled: true,
+        onClick: () => openAssetUploadMenu(),
       },
       {
         icon: 'file',
@@ -1148,7 +1400,7 @@ export function createChatView(container, {
         wrap.className = 'lca-msg is-user';
         const bubble = document.createElement('div');
         bubble.className = 'lca-bubble';
-        bubble.textContent = msg.content;
+        bubble.textContent = extractPlainTextFromMessageContent(msg.content);
         wrap.appendChild(bubble);
         messagesEl.appendChild(wrap);
         continue;
@@ -1405,6 +1657,10 @@ export function createChatView(container, {
           appendSystemNotice(`检测到工具格式小瑕疵，正在自动纠错重试（第 ${attempt} 次）：${errors.join('；')}`);
         }
       },
+      onUsageUpdate: () => {
+        if (destroyed) return;
+        syncContextRing();
+      },
       onComplete: () => {
         if (destroyed) return;
         if (throttleTimer) {
@@ -1438,7 +1694,41 @@ export function createChatView(container, {
         if (destroyed) return;
         syncToolbarMeta();
         renderSessionMessages();
-        appendSystemNotice(`执行出错：${err?.message || err}`, true);
+        if (err?.code === 'REASONING_XHIGH_UNSUPPORTED' || err?.suggestedReasoningEffort === 'high') {
+          const box = document.createElement('div');
+          box.className = 'lca-callout is-danger';
+          const msgDiv = document.createElement('div');
+          msgDiv.style.marginBottom = '8px';
+          msgDiv.textContent = `执行出错：${err?.message || err}`;
+          const btnRow = document.createElement('div');
+          btnRow.className = 'lca-row';
+          const downHighBtn = document.createElement('button');
+          downHighBtn.type = 'button';
+          downHighBtn.className = 'lca-btn is-sm is-primary';
+          downHighBtn.textContent = '一键降级为 high';
+          downHighBtn.addEventListener('click', () => {
+            setActiveReasoningEffort('high');
+            syncComposerControls();
+            onSettingsChanged?.();
+            appendSystemNotice('已将思考档位降级为 high，可点击【继续执行】或重新发送。');
+          });
+          const downAutoBtn = document.createElement('button');
+          downAutoBtn.type = 'button';
+          downAutoBtn.className = 'lca-btn is-sm';
+          downAutoBtn.textContent = '切换为 AUTO 默认';
+          downAutoBtn.addEventListener('click', () => {
+            setActiveReasoningEffort('');
+            syncComposerControls();
+            onSettingsChanged?.();
+            appendSystemNotice('已切换为 AUTO（不发送思考参数），可点击【继续执行】或重新发送。');
+          });
+          btnRow.append(downHighBtn, downAutoBtn);
+          box.append(msgDiv, btnRow);
+          messagesEl.appendChild(box);
+          scrollToBottom(true);
+        } else {
+          appendSystemNotice(`执行出错：${err?.message || err}`, true);
+        }
         updateResumeBanner();
         onSessionMutated?.();
       },
@@ -1525,12 +1815,12 @@ export function createChatView(container, {
     }
 
     const text = textarea.value.trim();
-    if (!text) return;
+    if (!text && attachments.length === 0) return;
 
     const health = getHealth?.();
     if (!health?.ok) {
       appendSystemNotice('Server Plugin 尚未连通，请先在引导或设置中启用后端插件。', true);
-      onOpenSettings?.();
+      onOpenSettings?.('storage');
       return;
     }
 
@@ -1539,6 +1829,7 @@ export function createChatView(container, {
     if (!session) return;
 
     const sendingAttachments = attachments.slice();
+    const effectiveText = text || '请查看我附加的上下文/附件内容并给出分析或修改建议。';
     attachments = [];
     renderAttachments();
     textarea.value = '';
@@ -1551,8 +1842,9 @@ export function createChatView(container, {
     userWrap.className = 'lca-msg is-user';
     const userBubble = document.createElement('div');
     userBubble.className = 'lca-bubble';
+    const attLabels = sendingAttachments.map((a) => a.chipLabel || a.path).join(', ');
     userBubble.textContent = sendingAttachments.length > 0
-      ? `${text}\n\n[已附 ${sendingAttachments.map((a) => a.path).join(', ')}]`
+      ? (text ? `${text}\n\n[已附 ${attLabels}]` : `[已附 ${attLabels}]`)
       : text;
     userWrap.appendChild(userBubble);
     messagesEl.appendChild(userWrap);
@@ -1561,7 +1853,7 @@ export function createChatView(container, {
     try {
       await agentRunner.sendUserMessage(
         session,
-        { text, attachments: sendingAttachments },
+        { text: effectiveText, attachments: sendingAttachments },
         buildRunnerCallbacks(),
       );
     } catch {
@@ -1682,11 +1974,21 @@ export function createChatView(container, {
       }
       if (opts.openAtMenu) {
         openAtRootMenu();
-      } else if (opts.autoSend && textarea.value.trim()) {
+      } else if (opts.autoSend && (textarea.value.trim() || attachments.length > 0)) {
         await handleSendOrStop();
         return;
       }
       await appendChangeSummaryCardIfDirty();
+    },
+    refresh() {
+      if (destroyed) return;
+      syncToolbarMeta();
+      if (atPopoverOpen) {
+        if (atPopoverMode === 'model') openModelPickerPopover(false);
+        else if (atPopoverMode === 'thinking') openThinkingPopover();
+        else if (atPopoverMode === 'context') openContextPopover();
+        else if (atPopoverMode === 'permission') openPermissionPopover();
+      }
     },
     getActiveSessionId() {
       return activeSession?.id || '';

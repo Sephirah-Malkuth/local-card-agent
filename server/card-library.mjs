@@ -13,7 +13,9 @@ import {
 } from './user-workspace.mjs';
 import {
   createMinimalPngBuffer,
+  isPngBuffer,
   normalizeCardObject,
+  parsePngChunks,
   readCardFromPngBuffer,
   validateCardStructure,
   writeCardToPngBuffer,
@@ -1274,6 +1276,9 @@ async function findUniqueAvatarName(charactersDir, preferredName) {
 }
 
 async function resolveCoverBuffer(dirs, existingStPngBuf = null) {
+  // User-uploaded custom cover takes highest priority (never overwrites permanent original.png!)
+  const customCoverPath = path.join(dirs.cardDir, '.backups', 'custom-cover.png');
+  if (await fileExists(customCoverPath)) return fs.readFile(customCoverPath);
   if (Buffer.isBuffer(existingStPngBuf)) return existingStPngBuf;
   const origPath = path.join(dirs.cardDir, '.backups', 'original.png');
   if (await fileExists(origPath)) return fs.readFile(origPath);
@@ -1376,6 +1381,8 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
         meta.lastSyncAt = Date.now();
         meta.lastSyncStCardHash = currentStCardHash;
         meta.lastSyncStWorldHash = currentStWorldHash;
+        meta.hasCustomCover = false;
+        await fs.unlink(path.join(dirs.cardDir, '.backups', 'custom-cover.png')).catch(() => {});
         await writeCardMeta(dirs.cardDir, meta);
 
         return {
@@ -1498,10 +1505,19 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
     }
 
     const targetCardSafe = await assertSafePath(charactersDir, targetAvatar, { allowMissing: true });
+    const customCoverPath = path.join(dirs.cardDir, '.backups', 'custom-cover.png');
+    const hadCustomCover = await fileExists(customCoverPath);
     const coverBuf = await resolveCoverBuffer(dirs, action === 'in_place_update' || action === 'conflict_overwrote_st' ? existingStPngBuf : null);
     const outPngBuf = writeCardToPngBuffer(coverBuf, compiledCard);
     await writeBinaryAtomic(targetCardSafe.absPath, outPngBuf);
     const newStCardHash = sha256(outPngBuf);
+
+    // Once a custom uploaded cover is applied to ST, archive it as workspace cover.png and clear the override flag
+    // so future native cover edits in SillyTavern are not overwritten by stale custom-cover.png
+    if (hadCustomCover) {
+      await writeBinaryAtomic(path.join(dirs.cardDir, '.backups', 'cover.png'), coverBuf);
+      await fs.unlink(customCoverPath).catch(() => {});
+    }
 
     // Sync bound external worldbook in-place if worldsDir available and card has worldbook entries (or already bound)
     let worldUpdated = false;
@@ -1527,6 +1543,7 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
       cardName: compiledCard.data.name,
       stAvatar: targetAvatar,
       boundWorldName: targetWorldName,
+      hasCustomCover: false,
       lastSyncAt: Date.now(),
       lastSyncStCardHash: newStCardHash,
       lastSyncStWorldHash: newStWorldHash,
@@ -1570,6 +1587,12 @@ export async function restoreCardCheckpoint(userCtx, workspaceId = DEFAULT_WORKS
           restoredCard = mergeExternalWorldIntoCard(card, JSON.parse(worldRaw), origMeta?.worldName || '').card;
         }
         const files = await unpackCardToSrc(cardDirs.srcDir, restoredCard);
+        await fs.unlink(path.join(cardDirs.cardDir, '.backups', 'custom-cover.png')).catch(() => {});
+        const curMeta = await readCardMeta(cardDirs.cardDir);
+        if (curMeta) {
+          curMeta.hasCustomCover = false;
+          await writeCardMeta(cardDirs.cardDir, curMeta);
+        }
         return { restoredFileCount: files.length };
       },
     });
@@ -1589,4 +1612,163 @@ export async function getCardWorkspaceDetails(userCtx, workspaceId = DEFAULT_WOR
     diff,
     checkpoints: cpInfo,
   };
+}
+
+// ── Sandboxed Card Cover / Workspace Asset Direct Upload (P1-3) ──
+
+const ALLOWED_ASSET_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg',
+  '.json', '.txt', '.md', '.css', '.html', '.htm', '.js',
+]);
+
+function detectBinaryImageType(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return '';
+  if (isPngBuffer(buf)) return 'image/png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  if (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a') {
+    return 'image/gif';
+  }
+  return '';
+}
+
+function decodeUploadBase64(dataBase64, dataUrl) {
+  let raw = typeof dataBase64 === 'string' ? dataBase64.trim() : '';
+  let declaredMime = '';
+  if (!raw && typeof dataUrl === 'string' && dataUrl.trim().startsWith('data:')) {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx > 5) {
+      const header = dataUrl.slice(5, commaIdx);
+      declaredMime = header.split(';')[0].trim().toLowerCase();
+      raw = dataUrl.slice(commaIdx + 1).trim();
+    }
+  }
+  if (!raw) {
+    throw new WorkspaceError('缺少上传文件内容（需要 dataBase64 或 dataUrl）', 400, 'MISSING_UPLOAD_DATA');
+  }
+  const cleaned = raw.replace(/\s+/g, '');
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleaned)) {
+    throw new WorkspaceError('上传文件 Base64 编码格式无效', 400, 'INVALID_BASE64');
+  }
+  // Quick pre-check before allocating full decoded buffer
+  const approxBytes = Math.floor((cleaned.length * 3) / 4);
+  if (approxBytes > DEFAULT_LIMITS.ASSET_UPLOAD_MAX_BYTES + 16) {
+    throw new WorkspaceError(
+      `上传文件超过体积上限（${(DEFAULT_LIMITS.ASSET_UPLOAD_MAX_BYTES / (1024 * 1024)).toFixed(1)} MB）`,
+      413,
+      'ASSET_TOO_LARGE',
+    );
+  }
+  const buf = Buffer.from(cleaned, 'base64');
+  if (buf.length === 0) {
+    throw new WorkspaceError('上传文件内容为空', 400, 'EMPTY_UPLOAD');
+  }
+  if (buf.length > DEFAULT_LIMITS.ASSET_UPLOAD_MAX_BYTES) {
+    throw new WorkspaceError(
+      `上传文件超过体积上限（${(DEFAULT_LIMITS.ASSET_UPLOAD_MAX_BYTES / (1024 * 1024)).toFixed(1)} MB）`,
+      413,
+      'ASSET_TOO_LARGE',
+    );
+  }
+  return { buf, declaredMime };
+}
+
+/**
+ * Sandboxed upload route handler for:
+ * - mode: 'cover' -> replaces card cover PNG in `.backups/custom-cover.png` (preserving permanent `.backups/original.png`)
+ * - mode: 'asset' -> writes image/text asset under `src/assets/` (or caller-specified safe relative path inside cardDir)
+ */
+export async function uploadCardWorkspaceAsset(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, options = {}) {
+  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
+  const mode = String(options.mode || 'asset').trim().toLowerCase();
+  if (mode !== 'cover' && mode !== 'asset') {
+    throw new WorkspaceError(`不支持的上传模式："${mode}"（仅支持 cover 或 asset）`, 400, 'INVALID_UPLOAD_MODE');
+  }
+
+  const { buf, declaredMime } = decodeUploadBase64(options.dataBase64, options.dataUrl);
+  const detectedImgMime = detectBinaryImageType(buf);
+  const fileHash = sha256(buf);
+
+  return withCardLock(`${userCtx.handle}:${dirs.workspaceId}`, async () => {
+    if (mode === 'cover') {
+      if (detectedImgMime !== 'image/png') {
+        throw new WorkspaceError('角色卡封面仅支持有效的 PNG 图像', 400, 'INVALID_COVER_PNG');
+      }
+      // Validate PNG chunk structure without touching permanent original.png
+      parsePngChunks(buf, { verifyCrc: false });
+      const coverPath = path.join(dirs.cardDir, '.backups', 'custom-cover.png');
+      await writeBinaryAtomic(coverPath, buf);
+
+      const meta = (await readCardMeta(dirs.cardDir)) || {
+        schemaVersion: 1,
+        workspaceId: dirs.workspaceId,
+        origin: 'blank',
+        cardName: dirs.workspaceId,
+        stAvatar: null,
+        boundWorldName: '',
+      };
+      meta.hasCustomCover = true;
+      meta.customCoverUpdatedAt = Date.now();
+      meta.customCoverHash = fileHash;
+      await writeCardMeta(dirs.cardDir, meta);
+
+      return {
+        ok: true,
+        mode: 'cover',
+        workspaceId: dirs.workspaceId,
+        coverUpdated: true,
+        size: buf.length,
+        mimeType: 'image/png',
+        sha256: fileHash,
+      };
+    }
+
+    // mode === 'asset': strictly sandboxed inside cardDir (forbidReserved blocks .backups/.sessions/.checkpoints/.baseline/.meta.json)
+    const rawTarget = String(options.targetPath || '').trim();
+    let relCandidate = rawTarget;
+    if (!relCandidate) {
+      const rawName = path.basename(String(options.filename || 'asset.png').replace(/\\/g, '/'));
+      const ext = path.extname(rawName).toLowerCase() || (detectedImgMime === 'image/png' ? '.png' : '.bin');
+      const stem = slugifyFilePart(rawName.slice(0, rawName.length - path.extname(rawName).length), 'asset');
+      const safeDir = String(options.targetDir || 'src/assets').trim().replace(/^\/+|\/+$/g, '') || 'src/assets';
+      relCandidate = `${safeDir}/${stem}${ext}`;
+    }
+
+    const extLower = path.extname(relCandidate).toLowerCase();
+    if (!ALLOWED_ASSET_EXTS.has(extLower)) {
+      throw new WorkspaceError(`不支持上传该扩展名资产："${extLower || '(无)'}"`, 400, 'DISALLOWED_ASSET_EXT');
+    }
+
+    // If claiming to be PNG/JPG/WebP/GIF, verify magic bytes match
+    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(extLower)) {
+      const expectedMime = extLower === '.jpg' || extLower === '.jpeg'
+        ? 'image/jpeg'
+        : `image/${extLower.slice(1)}`;
+      if (detectedImgMime !== expectedMime) {
+        throw new WorkspaceError(`文件内容与扩展名 ${extLower} 不匹配（图片魔数校验未通过）`, 400, 'INVALID_IMAGE_BYTES');
+      }
+    }
+
+    const safe = await assertSafePath(dirs.cardDir, relCandidate, {
+      allowMissing: true,
+      forbidReserved: true,
+    });
+    if (!safe.relPath) {
+      throw new WorkspaceError('目标资产路径不能为空', 400, 'INVALID_ASSET_PATH');
+    }
+
+    await writeBinaryAtomic(safe.absPath, buf);
+
+    return {
+      ok: true,
+      mode: 'asset',
+      workspaceId: dirs.workspaceId,
+      path: safe.relPath,
+      size: buf.length,
+      mimeType: detectedImgMime || declaredMime || String(options.mimeType || 'application/octet-stream'),
+      sha256: fileHash,
+    };
+  });
 }

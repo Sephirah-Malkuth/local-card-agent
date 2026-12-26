@@ -1,4 +1,9 @@
-import { PHASE1_DEFAULT_TOOLS } from '../shared/constants.js';
+import {
+  DEFAULT_LIMITS,
+  PHASE1_DEFAULT_TOOLS,
+  isValidImageDataUrl,
+  normalizeMessageContentForUpstream,
+} from '../shared/constants.js';
 import { buildToolProtocolPrompt } from '../shared/tool-protocol.js';
 
 function buildBaseSystemPrompt({
@@ -54,6 +59,7 @@ export function assembleAgentMessages({
   extensionPrompts = [],
   selectedExtensionPromptKeys = [],
   sessionMessages = [],
+  resolveMediaUrl = null,
 } = {}) {
   const selectedPresetSet = new Set(selectedPresetPromptIds || []);
   const selectedExtSet = new Set(selectedExtensionPromptKeys || []);
@@ -112,13 +118,28 @@ export function assembleAgentMessages({
     }),
   };
 
-  // Build clean history array
-  const history = (sessionMessages || [])
-    .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
-    .map((m) => ({
-      role: normalizeRole(m.role),
-      content: m.content,
-    }));
+  // Build clean history array (preserves `content: string` when pure text;
+  // emits standard OpenAI multimodal array ONLY when valid image_url parts exist)
+  const history = [];
+  for (const m of (sessionMessages || [])) {
+    if (!m) continue;
+    if (typeof m.content === 'string') {
+      if (m.content.trim().length > 0) {
+        history.push({ role: normalizeRole(m.role), content: m.content });
+      }
+      continue;
+    }
+    if (Array.isArray(m.content) && m.content.length > 0) {
+      const normalized = normalizeMessageContentForUpstream(m.content, { resolveMediaUrl });
+      if (typeof normalized === 'string') {
+        if (normalized.trim().length > 0) {
+          history.push({ role: normalizeRole(m.role), content: normalized });
+        }
+      } else if (Array.isArray(normalized) && normalized.length > 0) {
+        history.push({ role: normalizeRole(m.role), content: normalized });
+      }
+    }
+  }
 
   // Apply In-Chat depth injections: depth=0 -> after last message; depth=N -> before last Nth message
   // Lower injection_order appears earlier in final sequence (A4 §2.3 verified).
@@ -150,7 +171,21 @@ export function formatUserMessageWithAttachments(userText, attachments = []) {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return cleanText;
   }
-  const blocks = attachments.map((att) => {
+
+  const imageAtts = [];
+  const textAtts = [];
+  for (const att of attachments) {
+    if (!att || typeof att !== 'object') continue;
+    if (att.kind === 'uploaded_image' && isValidImageDataUrl(att.dataUrl)) {
+      if (imageAtts.length < DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG) {
+        imageAtts.push(att);
+      }
+    } else {
+      textAtts.push(att);
+    }
+  }
+
+  const textBlocks = textAtts.map((att) => {
     const label = att.label || att.path || '上下文引用';
     const kind = att.kind || 'file';
     const prefix = kind === 'file'
@@ -158,5 +193,29 @@ export function formatUserMessageWithAttachments(userText, attachments = []) {
       : `[${label}${att.range ? ` (${att.range})` : ''}]`;
     return `${prefix}\n\`\`\`\n${att.content}\n\`\`\``;
   });
-  return `${cleanText}\n\n${blocks.join('\n\n')}`;
+
+  const combinedText = [cleanText, ...textBlocks].filter(Boolean).join('\n\n');
+
+  // Strict compatibility: when NO image attachments exist, always return plain `string`
+  if (imageAtts.length === 0) {
+    return combinedText;
+  }
+
+  const parts = [];
+  parts.push({
+    type: 'text',
+    text: combinedText || '请查看我附加的图片内容并给出建议。',
+  });
+  for (const img of imageAtts) {
+    parts.push({
+      type: 'image_url',
+      image_url: { url: img.dataUrl },
+      name: String(img.path || 'image').slice(0, 120),
+      mimeType: String(img.mimeType || 'image/png'),
+      byteLength: Number(img.byteLength) || 0,
+      ...(img.width ? { width: Number(img.width) } : {}),
+      ...(img.height ? { height: Number(img.height) } : {}),
+    });
+  }
+  return parts;
 }

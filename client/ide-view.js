@@ -40,6 +40,7 @@ export function createIdeView(container, {
   frontendInspector = null,
   onBackHome,
   onOpenSettings,
+  onSettingsChanged = null,
   onSwitchToPureChat,
   onSessionArchived,
   onSessionMutated,
@@ -521,6 +522,7 @@ export function createIdeView(container, {
     showToolbar: false,
     onOpenSettings,
     onBackHome,
+    onSettingsChanged,
     onSessionArchived,
     onSessionMutated,
     onWorkspaceDiffChanged: () => {
@@ -547,6 +549,11 @@ export function createIdeView(container, {
         chatViewInstance.activate(opts),
         loadFileTree(),
       ]);
+    },
+    refresh() {
+      if (destroyed) return;
+      chatViewInstance?.refresh?.();
+      diffViewInstance?.refresh?.();
     },
     getActiveSessionId() {
       return chatViewInstance?.getActiveSessionId?.() || '';

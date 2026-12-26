@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷，以及 Antigravity 极简浅色/深色双主题 UI 视觉重塑均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **56 / 56 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收与后续修正清单迭代的条件。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑，以及第 5 节全部 P0 与 P1 缺口（多模态图片消息与沙箱资产/封面直传、酒馆通道模型拉取与局部覆写、思考档位 `xhigh` 跨厂商映射与 400 降级提示、上游真实 `usage` 采集与自动模型窗口上限）均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **64 / 64 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
 
 ---
 
@@ -74,7 +74,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（POST JSON / GET Query、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘、自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（56 项用例全部通过）**，含红线静态审计门禁与全链路数字模拟/故障注入套件 |
+| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（64 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、P0/P1 协议与端到端数字模拟/故障注入套件 |
 
 ---
 
@@ -110,47 +110,34 @@
 
 ---
 
-## 5. 待修正与后续增强清单（供下一会话逐项补齐）
+## 5. 待修正与后续增强清单（P0 & P1 已全部闭环）
 
-> 本轮已完成前端 Antigravity 极简浅色/深色双主题重塑及现有后端能力对接；经逐项代码核对，以下 **前端已露出入口但存在接口/状态联动缺口（P0）** 或 **底层协议/后端路由尚未实现（P1 / P2）** 的事项统一沉淀于此，供新会话按优先级逐项修复并补齐自动化测试：
+> P0 前端接线缺口与 P1 后端/协议增强已全部实现并补齐 `node:test` 自动化验证（64/64 全绿）；下方保留闭环记录与剩余 P2 可选/真机终验项：
 
-### P0 · 前端联动与接口接线缺口（建议优先修）
-1. **顶栏切 API 方案 ↔ Chat / IDE 底栏未实时同步（接口位置缺失）**
-   - **现状定位**：
-     - [client/workbench.js](./client/workbench.js) 在 `showView('chat')` 时未将 `activeViewInstance = chatViewInstance`，且 `client/chat-view.js` 与 `client/ide-view.js` 的返回对象均未暴露 `refresh()` 方法；
-     - `createIdeView`（[client/ide-view.js](./client/ide-view.js)）未把 `onSettingsChanged` 透传给内嵌的 `createChatView`；
-     - 导致处于**纯对话**或**IDE 视图**时，若点击顶栏切换 API 方案，底栏的 `✦ <模型名>`、`AUTO` 思考档位与环状上下文视图不会立即刷新；在 IDE 右栏切换模型/思考/权限时也不会回刷顶栏。
-   - **修正目标**：补齐 `chatView.refresh()`、`ideView.refresh()`、`activeViewInstance = chatViewInstance` 绑定，以及 `workbench.js → ide-view.js → chat-view.js` 的 `onSettingsChanged` 双向联动；同时让 `chat-view.js` 的 `onOpenSettings` 支持透传子页参数（如 `onOpenSettings('api')` 直达 API 方案页）。
+### P0 · 前端联动与接口接线缺口（✅ 已全部闭环）
+1. **✅ 顶栏切 API 方案 ↔ Chat / IDE 底栏实时同步 & `onOpenSettings('api')` 直达**
+   - 已在 [client/workbench.js](./client/workbench.js) 的 `showView('chat')` 绑定 `activeViewInstance = chatViewInstance`，为 [client/chat-view.js](./client/chat-view.js) 与 [client/ide-view.js](./client/ide-view.js) 补齐 `refresh()`，打通 `workbench → ide-view → chat-view` 的 `onSettingsChanged` 双向联动，并支持 `onOpenSettings('api')` 直达 API 方案页。
 
-2. **仅上传附件（未填正文）时无法点击发送**
-   - **现状定位**：[client/chat-view.js](./client/chat-view.js) 的 `handleSendOrStop()` 仍判断 `if (!text) return;`，当用户通过 `+` 上传本地文本附件或挂 `@` 芯片后未额外输入文字时，点击发送箭头无响应。
-   - **修正目标**：改为 `if (!text && attachments.length === 0) return;`（仅附附件时自动补简短默认引导语或允许纯附件上下文发送）。
+2. **✅ 仅上传附件 / `@` 引用芯片（正文留空）时允许正常发送**
+   - 已修复 [client/chat-view.js](./client/chat-view.js) 的 `handleSendOrStop()` 与 `activate()` 及 [client/workbench.js](./client/workbench.js) 的 `onQuickStartPrompt`，在仅携带上传附件或 `@` 芯片时自动补齐简短默认引导语并正常发起会话。
 
 ---
 
-### P1 · 前端已设入口、后端/协议尚未实现的功能
-3. **`+` 号「上传本地附件」→ 图片多模态消息 & 工作区二进制/封面直传**
-   - **现状**：[client/attachment-upload.js](./client/attachment-upload.js) 已支持读取 `.txt / .md / .json / .html / .css / .js / .yaml / .csv` 文本源码（前 24KB 截断 + Token 估算）；选择 PNG/JPG/WebP 等图片或二进制文件会拦截提示。
-   - **待补齐**：
-     - [ ] **多模态图片消息支持（PNG/JPG/WebP）**：改造 `client/prompt-assembler.js`、`client/st-bridge.js`（`buildStGeneratePayload`）、`server/llm-proxy.mjs` 与 `server/session-store.mjs`，无图时保持 `content: string` 兼容，带图时支持标准多模态 `content: [{ type: 'text' }, { type: 'image_url' }]` 数组结构、前端压图限流与会话媒体引用存储；
-     - [ ] **工作区资产 / 角色卡封面直传路由**：在 `server/routes/cards.mjs` 新增受沙箱路径与体积限制的上传接口（如直接替换当前卡封面 PNG 或保存资产到指定目录），避免大 Base64 塞爆上下文。
+### P1 · 底层协议与后端路由增强（✅ 已全部闭环）
+3. **✅ `+` 号「上传本地附件」→ 图片多模态消息 & 受沙箱约束的封面/资产直传**
+   - [x] **多模态图片消息支持（PNG/JPG/WebP）**：改造 [client/attachment-upload.js](./client/attachment-upload.js)（魔数校验、浏览器 Canvas 限流压图、Token 估算）、[client/prompt-assembler.js](./client/prompt-assembler.js)、[client/st-bridge.js](./client/st-bridge.js)、[server/llm-proxy.mjs](./server/llm-proxy.mjs)、[server/session-store.mjs](./server/session-store.mjs) 与 [client/agent-runner.js](./client/agent-runner.js)；纯文本消息严格保持 `content: string` 兼容，带图时组装标准多模态 `content: [{ type: 'text' }, { type: 'image_url' }]`，会话落盘自动外置至 `.sessions/media/` 并在会话 JSON 中仅存轻量 `lca-media://` 引用（支持 `GET /sessions/:sessionId/media/:mediaId` 按需水合）。
+   - [x] **工作区资产 / 角色卡封面直传路由**：在 [server/card-library.mjs](./server/card-library.mjs) 与 [server/routes/cards.mjs](./server/routes/cards.mjs) 新增 `POST /cards/:workspaceId/upload`（`mode: 'cover'` 更新 `.backups/custom-cover.png` 并零触碰永久原卡 `.backups/original.png`；`mode: 'asset'` 受 `assertSafePath(..., { forbidReserved: true })`、魔数与 2.5MB 体积上限约束写入 `src/assets/`），并在对话 `+` 菜单接入入口。
 
-4. **底栏「模型选择器」→ 酒馆通道（ST）内直接拉取模型列表与局部覆写**
-   - **现状**：顶栏胶囊负责切换 **API 方案/通道**，底栏 `✦ <模型名> ∨` 在**自定义独立 API 方案**下已可直接调 `POST /llm/models` 拉取并点选切换模型；在**酒馆通道**下目前仅只读显示 `getActiveStModelName()`。
-   - **待补齐**：
-     - [ ] **酒馆通道模型列表读取与局部覆写**：在 `client/st-bridge.js` 增加安全读取 ST 当前渠道已拉取模型列表的适配（只读 ST 选项或同源查询，零篡改 ST 全局配置），并在 `client/storage.js` + `buildStGeneratePayload` 新增可选 `stModelOverride`（留空跟随酒馆当前模型、非空仅作用于本插件请求），实现酒馆通道下也可在底栏直接下拉换模型。
+4. **✅ 底栏「模型选择器」→ 酒馆通道（ST）模型列表只读拉取与局部覆写**
+   - [x] **酒馆通道模型列表读取与局部覆写**：在 [client/st-bridge.js](./client/st-bridge.js) 新增只读 `listStChannelModels()` 与同源 `fetchStChannelModels()`（严禁修改 ST 全局配置），在 [client/storage.js](./client/storage.js) + `buildStGeneratePayload` + [client/llm-dispatcher.js](./client/llm-dispatcher.js) + [client/agent-runner.js](./client/agent-runner.js) 接入可选 `stModelOverride`（留空跟随酒馆、非空仅作用于本插件请求），并在首页与对话底栏模型菜单支持直接筛选、拉取、局部覆写与恢复跟随。
 
-5. **底栏「思考档位」→ `xhigh` 跨厂商参数映射、自定义通道 Claude 4.7+ 守卫与 400 自动降级**
-   - **现状**：底栏与设置已完整提供 5 档（`AUTO` 默认不传字段 + `low` / `medium` / `high` / `xhigh`），4 个显式档位统一透传 `reasoning_effort`。
-   - **待补齐**：
-     - [ ] **多厂商思考参数适配**：在 `client/st-bridge.js` 与 `server/llm-proxy.mjs` 针对 OpenAI（`reasoning_effort`）、Anthropic（`thinking.budget_tokens`）、Gemini（`thinkingConfig` / `thinkingLevel`）补齐参数映射，并在代理端同步补齐 Claude 4.7+ 采样参数守卫；
-     - [ ] **`xhigh` 兼容性与降级**：针对不识别 `xhigh` 返回 HTTP 400 的旧反代提供自动降级提示或清晰报错，并在真机核验 ST 1.19+ 兼容态透传行为。
+5. **✅ 底栏「思考档位」→ `xhigh` 跨厂商参数映射、自定义通道 Claude 4.7+ 守卫与 400 降级提示**
+   - [x] **多厂商思考参数适配与守卫**：在 [shared/constants.js](./shared/constants.js)、[client/st-bridge.js](./client/st-bridge.js) 与 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 补齐 OpenAI（`reasoning_effort`）、Anthropic（`thinking.budget_tokens` + `max_tokens` 边界保护）、Gemini（Gemini 2.5 `thinkingConfig.thinkingBudget` / Gemini 3 `thinkingConfig.thinkingLevel`）参数映射，`AUTO` 留空绝不写入请求体；代理端同步补齐 Claude 4.7+ 采样守卫与旧代理不识别 `thinking`/`thinkingConfig` 的无感重试。
+   - [x] **`xhigh` 兼容性与降级提示**：在 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 与 [client/llm-dispatcher.js](./client/llm-dispatcher.js) 识别旧反代对 `xhigh` 返回的 HTTP 400，输出脱敏后的清晰中文降级提示与结构化错误码 `REASONING_XHIGH_UNSUPPORTED`，并在 [client/chat-view.js](./client/chat-view.js) 提供「一键降级为 high / 切换 AUTO」快捷按钮（真机 ST 1.19+ 透传行为随第 4 节真机终验一并复核）。
 
-6. **底栏「环状上下文查看器」→ 上游真实 `usage` 精确回传与自动窗口上限**
-   - **现状**：[client/context-meter.js](./client/context-meter.js) 已支持四类实时字符估算（约 3 字符 ≈ 1 tok）+ 手动选择参考上限（`32K / 64K / 128K / 200K / 1M`）。
-   - **待补齐**：
-     - [ ] **上游真实 `usage` 采集**：在 `server/llm-proxy.mjs`（安全尝试 `stream_options: { include_usage: true }` 并解析 SSE 末尾 `usage`）与 `client/llm-dispatcher.js`（解析 OpenAI `usage` / Anthropic `usage` / Gemini `usageMetadata`）捕获真实 `prompt_tokens` / `completion_tokens` / `total_tokens`，落盘到会话元数据并优先展示真实值（无 `usage` 时平滑回退估算）；
-     - [ ] **按模型 ID 自动匹配窗口上限 & 高占比一键压缩**：内置常见模型默认上下文窗口映射，并在占比 ≥ 80% 时提供一键会话摘要压缩入口。
+6. **✅ 底栏「环状上下文查看器」→ 上游真实 `usage` 精确回传与自动窗口上限**
+   - [x] **上游真实 `usage` 采集与会话落盘**：[server/llm-proxy.mjs](./server/llm-proxy.mjs) 安全附带 `stream_options: { include_usage: true }`（若旧反代返回 HTTP 400 自动剔除重试）并在流末回传真实 `usage`；[client/llm-dispatcher.js](./client/llm-dispatcher.js) 统一解析 OpenAI `usage` / Anthropic `message_start`+`message_delta` / Gemini `usageMetadata`，经 [client/agent-runner.js](./client/agent-runner.js) 与 [server/session-store.mjs](./server/session-store.mjs) 持久化 `lastUsage`，[client/context-meter.js](./client/context-meter.js) 优先展示真实 `prompt`/`completion`/`total` 用量（叠加当前草稿与附件增量），无 `usage` 时平滑回退字符估算。
+   - [x] **按模型 ID 自动匹配窗口上限 & 高占比摘要入口**：在 [shared/constants.js](./shared/constants.js) 与 [client/context-meter.js](./client/context-meter.js) 补齐常见模型默认窗口上限自动识别（`contextWindowAuto` 支持 `自动` 与手动 `32K..1M` 切换），并在占比 ≥ 80% 时提供一键请求阶段摘要压缩入口。
 
 ---
 

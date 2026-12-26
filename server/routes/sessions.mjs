@@ -6,6 +6,7 @@ import {
   listAllRecentSessions,
   listSessions,
   persistSessionStep,
+  readSessionMedia,
   updateSessionMeta,
 } from '../session-store.mjs';
 
@@ -85,6 +86,18 @@ export function registerSessionRoutes(router) {
         req.body || {},
       );
       res.json({ ok: true, session });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/sessions/:sessionId/media/:mediaId', async (req, res, next) => {
+    try {
+      const workspaceId = req.query?.workspaceId || DEFAULT_WORKSPACE_ID;
+      // Validate session exists inside user's workspace before reading media
+      await getSession(req.lcaUser, workspaceId, req.params.sessionId);
+      const media = await readSessionMedia(req.lcaUser, workspaceId, req.params.mediaId);
+      res.json({ ok: true, ...media });
     } catch (error) {
       next(error);
     }

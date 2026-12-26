@@ -2,6 +2,9 @@ import {
   API_BASE,
   CHANNEL_MODES,
   DEFAULT_LIMITS,
+  formatXhighUnsupportedHint,
+  mergeTokenUsage,
+  normalizeTokenUsage,
   pickExplicitLlmParams,
 } from '../shared/constants.js';
 import { PROTOCOL_MARKERS, createSentinelScanner } from '../shared/tool-protocol.js';
@@ -73,25 +76,59 @@ export function createConcurrencyLimiter(maxConcurrent = 1) {
 }
 
 /**
+ * Extracts normalized upstream token usage across LCA proxy, OpenAI, Anthropic, and Gemini SSE payloads.
+ */
+export function extractUsageFromSsePayload(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  let found = null;
+  if (obj.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.usage));
+  }
+  if (obj.message?.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.message.usage, 'anthropic'));
+  }
+  if (obj.usageMetadata) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.usageMetadata, 'gemini'));
+  }
+  if (obj.x_groq?.usage) {
+    found = mergeTokenUsage(found, normalizeTokenUsage(obj.x_groq.usage, 'openai'));
+  }
+  return found;
+}
+
+/**
  * Extracts text/reasoning deltas across OpenAI, Anthropic, Gemini, ST, and LCA proxy SSE payloads.
  */
 export function extractSsePayloadDelta(obj) {
   if (!obj || typeof obj !== 'object') {
-    return { content: '', reasoning: '', done: false, error: null, abortedBySentinel: false };
+    return { content: '', reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage: null };
   }
+  const usage = extractUsageFromSsePayload(obj);
 
   // LCA custom proxy normalized format
   if (obj.type === 'delta') {
-    return { content: String(obj.delta || ''), reasoning: '', done: false, error: null, abortedBySentinel: false };
+    return { content: String(obj.delta || ''), reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
   }
   if (obj.type === 'reasoning') {
-    return { content: '', reasoning: String(obj.delta || ''), done: false, error: null, abortedBySentinel: false };
+    return { content: '', reasoning: String(obj.delta || ''), done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
+  }
+  if (obj.type === 'usage') {
+    return { content: '', reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
   }
   if (obj.type === 'done') {
-    return { content: '', reasoning: '', done: true, error: null, abortedBySentinel: Boolean(obj.abortedBySentinel) };
+    return { content: '', reasoning: '', done: true, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: Boolean(obj.abortedBySentinel), usage };
   }
   if (obj.type === 'error') {
-    return { content: '', reasoning: '', done: true, error: String(obj.error || '上游错误'), abortedBySentinel: false };
+    return {
+      content: '',
+      reasoning: '',
+      done: true,
+      error: String(obj.error || '上游错误'),
+      errorCode: obj.code ? String(obj.code) : null,
+      suggestedReasoningEffort: obj.suggestedReasoningEffort ? String(obj.suggestedReasoningEffort) : null,
+      abortedBySentinel: false,
+      usage,
+    };
   }
 
   // OpenAI / OpenRouter / DeepSeek / Custom / ST normalized SSE
@@ -112,16 +149,16 @@ export function extractSsePayloadDelta(obj) {
     const reasoning = typeof delta.reasoning_content === 'string'
       ? delta.reasoning_content
       : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
-    return { content, reasoning, done: false, error: null, abortedBySentinel: false };
+    return { content, reasoning, done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
   }
 
   // Anthropic SSE
   if (obj.type === 'content_block_delta' && obj.delta) {
     if (obj.delta.type === 'text_delta') {
-      return { content: String(obj.delta.text || ''), reasoning: '', done: false, error: null, abortedBySentinel: false };
+      return { content: String(obj.delta.text || ''), reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
     }
     if (obj.delta.type === 'thinking_delta') {
-      return { content: '', reasoning: String(obj.delta.thinking || ''), done: false, error: null, abortedBySentinel: false };
+      return { content: '', reasoning: String(obj.delta.thinking || ''), done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
     }
   }
   if (Array.isArray(obj.content)) {
@@ -130,7 +167,7 @@ export function extractSsePayloadDelta(obj) {
       .map((part) => part.text)
       .join('');
     if (text) {
-      return { content: text, reasoning: '', done: false, error: null, abortedBySentinel: false };
+      return { content: text, reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
     }
   }
 
@@ -145,25 +182,35 @@ export function extractSsePayloadDelta(obj) {
         if (part.thought) reasoning += part.text;
         else content += part.text;
       }
-      return { content, reasoning, done: false, error: null, abortedBySentinel: false };
+      return { content, reasoning, done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
     }
   }
 
   if (obj.error) {
     const msg = typeof obj.error === 'string' ? obj.error : (obj.error.message || JSON.stringify(obj.error));
-    return { content: '', reasoning: '', done: true, error: msg, abortedBySentinel: false };
+    return { content: '', reasoning: '', done: true, error: msg, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
   }
 
-  return { content: '', reasoning: '', done: false, error: null, abortedBySentinel: false };
+  return { content: '', reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
+}
+
+function makeUpstreamError(message, { code = null, suggestedReasoningEffort = null, status = null } = {}) {
+  const err = new Error(message);
+  if (code) err.code = code;
+  if (suggestedReasoningEffort) err.suggestedReasoningEffort = suggestedReasoningEffort;
+  if (status) err.status = status;
+  return err;
 }
 
 /**
- * Consumes an HTTP Response (SSE or JSON fallback) with real-time sentinel abort protection.
+ * Consumes an HTTP Response (SSE or JSON fallback) with real-time sentinel abort protection
+ * and multi-vendor upstream token usage extraction.
  */
 async function consumeStreamResponse(response, internalController, { onDelta, onReasoning, onSseFrameSample }) {
   const scanner = createSentinelScanner(PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL);
   let fullReasoning = '';
   let abortedBySentinel = false;
+  let capturedUsage = null;
   let sampledFrames = 0;
 
   const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
@@ -176,8 +223,14 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       onSseFrameSample(buildSseSkeleton(json));
     }
     const extracted = extractSsePayloadDelta(json);
+    if (extracted.usage) {
+      capturedUsage = mergeTokenUsage(capturedUsage, extracted.usage);
+    }
     if (extracted.error) {
-      throw new Error(extracted.error);
+      throw makeUpstreamError(extracted.error, {
+        code: extracted.errorCode,
+        suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+      });
     }
     if (extracted.reasoning) {
       fullReasoning += extracted.reasoning;
@@ -193,6 +246,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       text,
       reasoning: fullReasoning,
       abortedBySentinel: fin.hitSentinel,
+      usage: capturedUsage,
     };
   }
 
@@ -203,7 +257,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
     if (pushRes.newDelta || fin.tailDelta) {
       onDelta?.(pushRes.newDelta + fin.tailDelta, fin.fullText);
     }
-    return { text: fin.fullText, reasoning: '', abortedBySentinel: fin.hitSentinel };
+    return { text: fin.fullText, reasoning: '', abortedBySentinel: fin.hitSentinel, usage: null };
   }
 
   const reader = response.body.getReader();
@@ -237,8 +291,14 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
     }
 
     const extracted = extractSsePayloadDelta(parsed);
+    if (extracted.usage) {
+      capturedUsage = mergeTokenUsage(capturedUsage, extracted.usage);
+    }
     if (extracted.error) {
-      throw new Error(extracted.error);
+      throw makeUpstreamError(extracted.error, {
+        code: extracted.errorCode,
+        suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+      });
     }
     if (extracted.reasoning) {
       fullReasoning += extracted.reasoning;
@@ -323,8 +383,14 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
         onSseFrameSample(buildSseSkeleton(fallbackJson));
       }
       const extracted = extractSsePayloadDelta(fallbackJson);
+      if (extracted.usage) {
+        capturedUsage = mergeTokenUsage(capturedUsage, extracted.usage);
+      }
       if (extracted.error) {
-        throw new Error(extracted.error);
+        throw makeUpstreamError(extracted.error, {
+          code: extracted.errorCode,
+          suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+        });
       }
       if (extracted.reasoning) {
         fullReasoning += extracted.reasoning;
@@ -347,6 +413,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
     text: finished.fullText,
     reasoning: fullReasoning,
     abortedBySentinel: abortedBySentinel || finished.hitSentinel,
+    usage: capturedUsage,
   };
 }
 
@@ -372,6 +439,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
     channel = CHANNEL_MODES.ST,
     profile = null,
     stParams = null,
+    stModelOverride = '',
     messages = [],
     onDelta,
     onReasoning,
@@ -392,6 +460,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
       const sseFrames = [];
       let respStatus = null;
       let respContentType = '';
+      let requestedReasoningEffort = '';
 
       const internalController = new AbortController();
       const onExternalAbort = () => {
@@ -410,6 +479,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
           const explicitParams = pickExplicitLlmParams(
             profile.params && typeof profile.params === 'object' ? profile.params : profile,
           );
+          requestedReasoningEffort = explicitParams.reasoningEffort || '';
           const customBody = {
             baseUrl: profile.baseUrl,
             apiKey: profile.apiKey || '',
@@ -426,7 +496,12 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
         } else {
           // ST-compatible channel: strictly NO dryRun, NO type:'quiet', NO body.tools,
           // and NO default inference overrides unless explicitly set by user.
-          const payload = buildStGeneratePayload(messages, stParams || {});
+          const stOverrides = {
+            ...(stParams || {}),
+            ...(stModelOverride ? { stModelOverride } : {}),
+          };
+          requestedReasoningEffort = pickExplicitLlmParams(stOverrides).reasoningEffort || '';
+          const payload = buildStGeneratePayload(messages, stOverrides);
           response = await doFetch(endpoint, {
             method: 'POST',
             headers: getRequestHeadersSafe(),
@@ -440,7 +515,20 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
 
         if (!response.ok) {
           const errText = await response.text().catch(() => '');
-          throw new Error(`模型接口返回 HTTP ${response.status}${errText ? `：${errText.slice(0, 300)}` : ''}`);
+          const xhighCheck = formatXhighUnsupportedHint(
+            response.status,
+            errText,
+            requestedReasoningEffort,
+          );
+          const baseMsg = `模型接口返回 HTTP ${response.status}${errText ? `：${errText.slice(0, 300)}` : ''}`;
+          throw makeUpstreamError(
+            xhighCheck.isXhighUnsupported ? `${baseMsg}\n${xhighCheck.hint}` : baseMsg,
+            {
+              status: response.status,
+              code: xhighCheck.isXhighUnsupported ? 'REASONING_XHIGH_UNSUPPORTED' : null,
+              suggestedReasoningEffort: xhighCheck.isXhighUnsupported ? 'high' : null,
+            },
+          );
         }
 
         const result = await consumeStreamResponse(response, internalController, {
@@ -457,6 +545,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
           durationMs: Date.now() - startedAt,
           ok: true,
           abortedBySentinel: result.abortedBySentinel,
+          usage: result.usage || null,
           sseFrames,
         });
 
