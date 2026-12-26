@@ -1667,13 +1667,23 @@ test('SIMULATION 6: P0 Chat/IDE refresh & bidirectional settings sync, onOpenSet
   ideView.refresh();
   assert.equal(pane.querySelector('.lca-compact-trigger-label').textContent, 'claude-sonnet-4-5');
 
-  // 2. Switching thinking effort inside IDE's embedded ChatView notifies parent via onSettingsChanged!
+  // 2. Switching thinking effort & 3rd-tier READ_ONLY permission inside IDE's embedded ChatView notifies parent via onSettingsChanged!
   const thinkingTrigger = pane.querySelector('.lca-thinking-trigger');
   await thinkingTrigger.click();
   const highOpt = pane.querySelectorAll('.lca-popover-item').find((b) => b.textContent.includes('high（高）'));
   assert.ok(highOpt);
   await highOpt.click();
   assert.equal(settingsChangedCount, 1, 'IDE embedded ChatView must propagate onSettingsChanged to workbench');
+
+  const permTrigger = pane.querySelectorAll('.lca-mini-icon-btn').find((b) => String(b.title || b.getAttribute('title') || '').includes('读写权限'));
+  assert.ok(permTrigger);
+  await permTrigger.click();
+  const roOpt = pane.querySelectorAll('.lca-popover-item').find((b) => b.textContent.includes('纯只读问答（完全禁写）'));
+  assert.ok(roOpt, 'Permission popover must expose 3rd tier read_only mode');
+  await roOpt.click();
+  assert.equal(getSettings().permissionMode, 'read_only');
+  assert.ok(permTrigger.title.includes('纯只读问答'));
+  assert.equal(settingsChangedCount, 2);
 
   // 3. Switch back to ST channel -> open model picker -> click '前往 API 方案管理...' -> passes 'api' subpage!
   updateSettings({ channel: CHANNEL_MODES.ST });

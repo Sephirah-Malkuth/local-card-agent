@@ -825,6 +825,11 @@ export function createHomeView(container, {
           title: '严格确认模式',
           desc: '每次写文件、改文件或执行校验均弹窗手动批准',
         },
+        {
+          value: PERMISSION_MODES.READ_ONLY,
+          title: '纯只读问答（完全禁写）',
+          desc: '仅可只读检索源码与上下文，屏蔽 write / edit / 校验工具',
+        },
       ];
       for (const pm of perms) {
         const active = curPerm === pm.value;
@@ -959,7 +964,9 @@ export function createHomeView(container, {
     const scheme = getActiveApiSchemeSummary();
     const effort = getActiveReasoningEffort();
     const effortLabel = getReasoningShortLabel(effort);
-    const isStrict = settings.permissionMode === PERMISSION_MODES.STRICT;
+    const permMode = settings.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+    const isStrict = permMode === PERMISSION_MODES.STRICT;
+    const isReadOnly = permMode === PERMISSION_MODES.READ_ONLY;
 
     const innerLimit = el('div', { className: 'lca-composer-inner-limit' });
     const popoverNode = buildComposerPopover();
@@ -1069,14 +1076,16 @@ export function createHomeView(container, {
 
     const shieldBtn = el('button', {
       type: 'button',
-      className: `lca-mini-icon-btn ${isStrict ? 'is-warn' : ''} ${openComposerPopover === 'permission' ? 'is-active' : ''}`,
-      title: isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）',
+      className: `lca-mini-icon-btn ${isStrict ? 'is-warn' : ''} ${isReadOnly || openComposerPopover === 'permission' ? 'is-active' : ''}`,
+      title: isReadOnly
+        ? '读写权限：纯只读问答（完全禁写，点击切换）'
+        : (isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）'),
       onClick: (e) => {
         e.stopPropagation();
         openComposerPopover = openComposerPopover === 'permission' ? '' : 'permission';
         renderComposer();
       },
-    }, [createIcon(isStrict ? 'shieldAlert' : 'shieldCheck')]);
+    }, [createIcon(isReadOnly ? 'shieldLock' : (isStrict ? 'shieldAlert' : 'shieldCheck'))]);
 
     const sendBtn = el('button', {
       type: 'button',

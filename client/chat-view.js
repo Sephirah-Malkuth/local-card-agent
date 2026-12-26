@@ -500,10 +500,17 @@ export function createChatView(container, {
     thinkingBtn.classList.toggle('is-explicit', Boolean(effort));
     thinkingBtn.title = `思考档位：${opt?.label || effort || 'AUTO'}（AUTO 默认不传入思考参数）`;
 
-    const isStrict = getSettings()?.permissionMode === PERMISSION_MODES.STRICT;
-    permBtn.innerHTML = isStrict ? ICON_MARKUP.shieldAlert : ICON_MARKUP.shieldCheck;
+    const permMode = getSettings()?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+    const isStrict = permMode === PERMISSION_MODES.STRICT;
+    const isReadOnly = permMode === PERMISSION_MODES.READ_ONLY;
+    permBtn.innerHTML = isReadOnly
+      ? ICON_MARKUP.shieldLock
+      : (isStrict ? ICON_MARKUP.shieldAlert : ICON_MARKUP.shieldCheck);
     permBtn.classList.toggle('is-warn', isStrict);
-    permBtn.title = isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）';
+    permBtn.classList.toggle('is-active', isReadOnly || (atPopoverOpen && atPopoverMode === 'permission'));
+    permBtn.title = isReadOnly
+      ? '读写权限：纯只读问答（完全禁写，点击切换）'
+      : (isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）');
 
     syncContextRing();
   }
@@ -615,6 +622,7 @@ export function createChatView(container, {
     atPopoverMode = 'root';
     atPopover.style.display = 'none';
     ctxBtn.classList.remove('is-active');
+    permBtn.classList.toggle('is-active', getSettings()?.permissionMode === PERMISSION_MODES.READ_ONLY);
   }
 
   async function openAtFilePicker() {
@@ -1175,6 +1183,7 @@ export function createChatView(container, {
     atPopoverMode = 'permission';
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
+    permBtn.classList.add('is-active');
 
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
@@ -1192,6 +1201,11 @@ export function createChatView(container, {
         value: PERMISSION_MODES.STRICT,
         title: '严格确认模式',
         desc: '每次写文件、改文件或执行校验均弹窗批准',
+      },
+      {
+        value: PERMISSION_MODES.READ_ONLY,
+        title: '纯只读问答（完全禁写）',
+        desc: '仅可只读检索源码与上下文，屏蔽 write / edit / 校验工具',
       },
     ];
     for (const pm of perms) {

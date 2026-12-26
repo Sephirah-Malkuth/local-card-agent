@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑，以及第 5 节全部 P0 与 P1 缺口（多模态图片消息与沙箱资产/封面直传、酒馆通道模型拉取与局部覆写、思考档位 `xhigh` 跨厂商映射与 400 降级提示、上游真实 `usage` 采集与自动模型窗口上限）均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **64 / 64 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑，以及第 5 节全部 P0 / P1 / P2-7 代码项（多模态图片消息与沙箱资产/封面直传、酒馆通道模型拉取与局部覆写、思考档位 `xhigh` 跨厂商映射与 400 降级提示、上游真实 `usage` 采集与自动模型窗口上限、第 3 档 `read_only` 纯只读问答权限）均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **65 / 65 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
 
 ---
 
@@ -74,7 +74,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（POST JSON / GET Query、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘、自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（64 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、P0/P1 协议与端到端数字模拟/故障注入套件 |
+| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（65 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、P0/P1/P2-7 协议与端到端数字模拟/故障注入套件 |
 
 ---
 
@@ -142,9 +142,8 @@
 ---
 
 ### P2 · 可选增强与真机终验
-7. **底栏「读写权限盾形图标」→ 可选第三档「纯只读问答（`read_only`）」**
-   - **现状**：已真实接入 `PERMISSION_MODES.WORKSPACE_AUTO`（工作区自动放行 + 酒馆回写强确认）与 `PERMISSION_MODES.STRICT`（写/改/校验弹窗确认）。
-   - **待补齐（可选）**：如需「纯只读问答、完全禁写」第 3 档，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `resolveEnabledTools` / `client/agent-runner.js` 屏蔽 `write_file` / `edit_file` / `run_tw_card`。
+7. **✅ 底栏「读写权限盾形图标」→ 第三档「纯只读问答（`read_only`）」**
+   - [x] 已在 [shared/constants.js](./shared/constants.js) 扩展 `PERMISSION_MODES.READ_ONLY` 与 `MUTATING_TOOL_NAMES`，并在 `resolveEnabledTools`、[client/prompt-assembler.js](./client/prompt-assembler.js) 与 [client/agent-runner.js](./client/agent-runner.js)（含主/子代理与运行时纵深拦截）全面屏蔽 `write_file` / `edit_file` / `run_tw_card`；[client/home-view.js](./client/home-view.js)、[client/chat-view.js](./client/chat-view.js) 与 [client/settings-panel.js](./client/settings-panel.js) 均已接入 3 档切换与独立单色锁盾图标 `shieldLock`。
 
 8. **全端真机样式与交互终验**
    - [ ] 在真实手机（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏复核软键盘抬升时双层输入盒贴合度、浅色/深色主题下与 ST 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行显示效果。

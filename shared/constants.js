@@ -105,11 +105,27 @@ export const PHASE1_DEFAULT_TOOLS = Object.freeze([
   TOOL_NAMES.INSPECT_ST_CONTEXT,
 ]);
 
+export const MUTATING_TOOL_NAMES = Object.freeze([
+  TOOL_NAMES.WRITE_FILE,
+  TOOL_NAMES.EDIT_FILE,
+  TOOL_NAMES.RUN_TW_CARD,
+]);
+
+export const PERMISSION_MODES = Object.freeze({
+  WORKSPACE_AUTO: 'workspace_auto',
+  STRICT: 'strict',
+  READ_ONLY: 'read_only',
+});
+
 export function resolveEnabledTools({
   allowSubagent = false,
   enableWebSearch = false,
+  permissionMode = PERMISSION_MODES.WORKSPACE_AUTO,
 } = {}) {
-  const list = [...PHASE1_DEFAULT_TOOLS];
+  const isReadOnly = permissionMode === PERMISSION_MODES.READ_ONLY;
+  const list = isReadOnly
+    ? PHASE1_DEFAULT_TOOLS.filter((name) => !MUTATING_TOOL_NAMES.includes(name))
+    : [...PHASE1_DEFAULT_TOOLS];
   if (allowSubagent) {
     list.push(TOOL_NAMES.SPAWN_SUBAGENT);
   }
@@ -118,11 +134,6 @@ export function resolveEnabledTools({
   }
   return list;
 }
-
-export const PERMISSION_MODES = Object.freeze({
-  WORKSPACE_AUTO: 'workspace_auto',
-  STRICT: 'strict',
-});
 
 export const WINDOW_MODES = Object.freeze({
   FULLSCREEN: 'fullscreen',

@@ -202,6 +202,9 @@ export function getSettings() {
   target.contextWindowTokens = Number.isFinite(ctxWin) && ctxWin >= 4096
     ? Math.floor(ctxWin)
     : DEFAULT_CONTEXT_WINDOW_TOKENS;
+  target.permissionMode = Object.values(PERMISSION_MODES).includes(target.permissionMode)
+    ? target.permissionMode
+    : PERMISSION_MODES.WORKSPACE_AUTO;
   target.subagent = normalizeSubagentConfig(target.subagent);
   target.webSearch = normalizeWebSearchConfig(target.webSearch);
   target.homeSessionsCollapsed = Boolean(target.homeSessionsCollapsed);
@@ -281,6 +284,11 @@ export function updateSettings(patch) {
   }
   if (Object.prototype.hasOwnProperty.call(safePatch, 'contextWindowAuto')) {
     safePatch.contextWindowAuto = Boolean(safePatch.contextWindowAuto);
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'permissionMode')) {
+    safePatch.permissionMode = Object.values(PERMISSION_MODES).includes(safePatch.permissionMode)
+      ? safePatch.permissionMode
+      : PERMISSION_MODES.WORKSPACE_AUTO;
   }
   Object.assign(settings, safePatch);
   saveSettings();

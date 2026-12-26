@@ -1,5 +1,6 @@
 import {
   DEFAULT_LIMITS,
+  PERMISSION_MODES,
   PHASE1_DEFAULT_TOOLS,
   isValidImageDataUrl,
   normalizeMessageContentForUpstream,
@@ -12,6 +13,7 @@ function buildBaseSystemPrompt({
   enabledTools,
   subagentPool = [],
   isSubagent = false,
+  permissionMode = PERMISSION_MODES.WORKSPACE_AUTO,
 }) {
   const twNote = twInstalled
     ? '当前用户工作区已安装官方 TavernWeave（`scope: tw` 只读），编写正式角色卡时可查阅其中的 `.agents/skills/` 与 `AGENTS.md`。'
@@ -21,11 +23,16 @@ function buildBaseSystemPrompt({
     ? '你是「本地Agent写卡器」派发的受控单层辅助子代理（嵌套深度 = 1，禁止再次派发子代理）。请专注高效地完成主代理委派的具体子任务，并输出清晰、可直接汇总的结果。'
     : '你是运行在 SillyTavern 内部的「本地Agent写卡器」专业助手，负责协助用户规划、编写、修改与排查 SillyTavern 角色卡源码与前端文件。';
 
+  const isReadOnly = permissionMode === PERMISSION_MODES.READ_ONLY;
+  const permissionLine = isReadOnly
+    ? `- 当前处于「纯只读问答（read_only）」权限模式：工作区 \`${workspaceId}\` 下完全禁写，已屏蔽 write_file / edit_file / run_tw_card，仅可只读检索源码、查看上下文并输出分析或代码片段建议。`
+    : `- 当前活动工作区 ID：\`${workspaceId}\`（所有写入/编辑仅限当前卡工作区内，严禁触碰 .sessions / .backups / .checkpoints / .baseline / .meta.json 内部目录与元数据）。`;
+
   return [
     roleHeader,
     '',
     '## 工作区与安全边界',
-    `- 当前活动工作区 ID：\`${workspaceId}\`（所有写入/编辑仅限当前卡工作区内，严禁触碰 .sessions / .backups / .checkpoints / .baseline / .meta.json 内部目录与元数据）。`,
+    permissionLine,
     `- ${twNote}`,
     '- 无通用 Shell（bash）权限；请只使用下方白名单工具完成文件检索、读写、编辑与上下文查看。',
     '- 回复简洁清晰，默认使用中文；修改文件前先读清楚相关上下文，完成后明确汇报改动路径与结果。',
@@ -54,6 +61,7 @@ export function assembleAgentMessages({
   enabledTools = PHASE1_DEFAULT_TOOLS,
   subagentPool = [],
   isSubagent = false,
+  permissionMode = PERMISSION_MODES.WORKSPACE_AUTO,
   presetEntries = [],
   selectedPresetPromptIds = [],
   extensionPrompts = [],
@@ -115,6 +123,7 @@ export function assembleAgentMessages({
       enabledTools,
       subagentPool,
       isSubagent,
+      permissionMode,
     }),
   };
 

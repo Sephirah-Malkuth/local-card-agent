@@ -29,12 +29,14 @@ import { estimateContextUsage } from '../client/context-meter.js';
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
 import {
   CHANNEL_MODES,
+  MUTATING_TOOL_NAMES,
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
   STORAGE_KEYS,
   THEME_MODES,
   TOOL_NAMES,
   inferModelContextWindow,
+  resolveEnabledTools,
 } from '../shared/constants.js';
 import { createMinimalPngBuffer } from '../server/png-card.mjs';
 
@@ -1009,5 +1011,152 @@ test('AgentRunner preserves live multimodal image across session media externali
   assert.equal(usageCallbackCount, 1);
   assert.equal(session.lastUsage.totalTokens, 2250);
   assert.ok(persistedLastUsages.some((u) => u.totalTokens === 2250));
+});
+
+test('P2-7 read_only permission tier strips mutating tools from prompt/parser, blocks write/edit/run_tw_card in main & subagent, and persists cleanly', async (t) => {
+  const prevST = globalThis.SillyTavern;
+  const prevLS = globalThis.localStorage;
+  const lsMap = new Map();
+  const extSettingsObj = {};
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      extensionSettings: extSettingsObj,
+      saveSettingsDebounced: () => {},
+      chatCompletionSettings: { chat_completion_source: 'openai', openai_model: 'gpt-4o' },
+    }),
+  };
+  t.after(() => {
+    if (prevST === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = prevST;
+    if (prevLS === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLS;
+  });
+
+  // 1. resolveEnabledTools hides write_file / edit_file / run_tw_card under READ_ONLY
+  const roTools = resolveEnabledTools({
+    allowSubagent: true,
+    enableWebSearch: true,
+    permissionMode: PERMISSION_MODES.READ_ONLY,
+  });
+  for (const mut of MUTATING_TOOL_NAMES) {
+    assert.ok(!roTools.includes(mut), `READ_ONLY must exclude mutating tool ${mut}`);
+  }
+  assert.ok(roTools.includes(TOOL_NAMES.LIST_FILES));
+  assert.ok(roTools.includes(TOOL_NAMES.READ_FILE));
+  assert.ok(roTools.includes(TOOL_NAMES.SEARCH_FILES));
+  assert.ok(roTools.includes(TOOL_NAMES.INSPECT_ST_CONTEXT));
+  assert.ok(roTools.includes(TOOL_NAMES.SPAWN_SUBAGENT));
+  assert.ok(roTools.includes(TOOL_NAMES.WEB_SEARCH));
+
+  // 2. Storage persists and round-trips READ_ONLY via config export/import
+  updateSettings({ permissionMode: PERMISSION_MODES.READ_ONLY });
+  assert.equal(getSettings().permissionMode, PERMISSION_MODES.READ_ONLY);
+  const bundle = exportLocalConfigBundle({ includeSecrets: false });
+  updateSettings({ permissionMode: PERMISSION_MODES.WORKSPACE_AUTO });
+  importLocalConfigBundle(bundle);
+  assert.equal(getSettings().permissionMode, PERMISSION_MODES.READ_ONLY);
+
+  // 3. System prompt clearly declares READ_ONLY boundary and excludes write/edit/run_tw_card schemas
+  const msgs = assembleAgentMessages({
+    workspaceId: '_sandbox',
+    enabledTools: roTools,
+    permissionMode: PERMISSION_MODES.READ_ONLY,
+    sessionMessages: [{ role: 'user', content: '分析一下卡片结构' }],
+  });
+  const sysPrompt = msgs.find((m) => m.role === 'system').content;
+  assert.ok(sysPrompt.includes('纯只读问答（read_only）'));
+  assert.ok(!sysPrompt.includes('- `write_file`'));
+  assert.ok(!sysPrompt.includes('- `edit_file`'));
+  assert.ok(!sysPrompt.includes('- `run_tw_card`'));
+
+  // 4. AgentRunner in READ_ONLY allows read_file + subagent read, while blocking any hallucinated write_file in both main & subagent!
+  const executedTools = [];
+  let turnIdx = 0;
+  const turns = [
+    // Turn 1: main agent tries read_file + hallucinated write_file (write_file rejected by allowedTools parser!)
+    [
+      PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+      'name: read_file',
+      'path: src/description.md',
+      PROTOCOL_MARKERS.TOOL_CALL_END,
+      PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+      'name: write_file',
+      'path: src/description.md',
+      '<<<LCA_ARG:content>>>',
+      'SHOULD_NOT_WRITE',
+      '<<<LCA_END_ARG:content>>>',
+      PROTOCOL_MARKERS.TOOL_CALL_END,
+      PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
+    ].join('\n'),
+    // Turn 2: main agent spawns a subagent
+    [
+      PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+      'name: spawn_subagent',
+      '<<<LCA_ARG:task>>>',
+      '检查设定',
+      '<<<LCA_END_ARG:task>>>',
+      PROTOCOL_MARKERS.TOOL_CALL_END,
+      PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
+    ].join('\n'),
+    // Turn 3 (subagent): tries hallucinated edit_file -> rejected by subagent allowedTools!
+    [
+      PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+      'name: edit_file',
+      'path: src/description.md',
+      '<<<LCA_ARG:old_text>>>',
+      'a',
+      '<<<LCA_END_ARG:old_text>>>',
+      '<<<LCA_ARG:new_text>>>',
+      'b',
+      '<<<LCA_END_ARG:new_text>>>',
+      PROTOCOL_MARKERS.TOOL_CALL_END,
+      PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
+    ].join('\n'),
+    // Turn 4 (subagent retry after format/permission feedback): completes read-only summary
+    '只读检查完毕，未做任何写入。',
+    // Turn 5 (main final)
+    '已完成纯只读问答分析。',
+  ];
+
+  const runner = createAgentRunner({
+    apiClient: {
+      persistSessionStep: async (_ws, _sid, patch) => ({ session: patch }),
+      executeTool: async (_ws, name, args) => {
+        executedTools.push({ name, args });
+        return { ok: true, output: { path: args.path, content: 'Bio text', start_line: 1, end_line: 1, total_lines: 1 }, durationMs: 2 };
+      },
+    },
+    llmDispatcher: {
+      runCompletion: async () => {
+        const text = turns[turnIdx++];
+        return { text, reasoning: '', abortedBySentinel: text.includes(PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL) };
+      },
+    },
+    getSettings: () => ({
+      channel: CHANNEL_MODES.ST,
+      maxSteps: 10,
+      permissionMode: PERMISSION_MODES.READ_ONLY,
+      selectedPresetPromptIds: [],
+      selectedExtensionPromptKeys: [],
+      activeWorkspaceId: '_sandbox',
+    }),
+    getActiveCustomProfile: () => null,
+    getHealthSnapshot: () => ({ twWorkspace: { installed: false } }),
+    listPresetEntriesFn: () => [],
+    inspectStContextFn: () => ({ available: true }),
+  });
+
+  const session = { id: 's_ro_1', workspaceId: '_sandbox', title: '只读问答', messages: [], stepCount: 0, touchedFiles: [] };
+  await runner.sendUserMessage(session, { text: '只读分析一下角色描述' });
+
+  assert.equal(session.status, 'completed');
+  assert.deepEqual(executedTools.map((x) => x.name), [TOOL_NAMES.READ_FILE]);
+  assert.ok(!executedTools.some((x) => MUTATING_TOOL_NAMES.includes(x.name)), 'Zero mutating tools may execute in READ_ONLY mode');
 });
 

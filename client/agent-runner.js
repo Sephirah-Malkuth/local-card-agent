@@ -3,6 +3,7 @@ import {
   DEFAULT_LIMITS,
   DEFAULT_WORKSPACE_ID,
   LCA_MEDIA_REF_PREFIX,
+  MUTATING_TOOL_NAMES,
   PERMISSION_MODES,
   SUBAGENT_MODES,
   TOOL_NAMES,
@@ -30,11 +31,7 @@ import {
   getWebSearchApiKey,
 } from './storage.js';
 
-const MUTATING_TOOLS = new Set([
-  TOOL_NAMES.WRITE_FILE,
-  TOOL_NAMES.EDIT_FILE,
-  TOOL_NAMES.RUN_TW_CARD,
-]);
+const MUTATING_TOOLS = new Set(MUTATING_TOOL_NAMES);
 
 /**
  * Resolves the target LLM dispatch config for a sub-agent according to the 3-mode policy:
@@ -165,7 +162,11 @@ export function createAgentRunner({
     const enableWebSearch = Boolean(
       settings?.webSearch?.enabled && String(settings.webSearch.endpointUrl || '').trim(),
     );
-    return resolveEnabledTools({ allowSubagent, enableWebSearch });
+    return resolveEnabledTools({
+      allowSubagent,
+      enableWebSearch,
+      permissionMode: settings?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO,
+    });
   }
 
   async function runSubagentTask({
@@ -223,6 +224,7 @@ export function createAgentRunner({
           twInstalled,
           enabledTools: childTools,
           isSubagent: true,
+          permissionMode: settings.permissionMode,
           presetEntries: listPresetEntriesFn(),
           selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
           extensionPrompts: [],
@@ -332,6 +334,25 @@ export function createAgentRunner({
     signal,
   }) {
     const startedAt = Date.now();
+
+    if (permissionMode === PERMISSION_MODES.READ_ONLY && MUTATING_TOOLS.has(call.name)) {
+      const durationMs = Date.now() - startedAt;
+      const errMsg = `当前处于「纯只读问答」权限模式，已禁止执行写/改/校验工具 ${call.name}。`;
+      diagnostics?.recordTool({
+        name: call.name,
+        ok: false,
+        durationMs,
+        code: 'READ_ONLY_BLOCKED',
+        error: errMsg,
+      });
+      return {
+        id: call.id,
+        name: call.name,
+        ok: false,
+        error: errMsg,
+        durationMs,
+      };
+    }
 
     if (permissionMode === PERMISSION_MODES.STRICT && MUTATING_TOOLS.has(call.name) && onConfirmTool) {
       const approved = await onConfirmTool(call);
@@ -656,6 +677,7 @@ export function createAgentRunner({
           twInstalled,
           enabledTools: allowedTools,
           subagentPool,
+          permissionMode: settings.permissionMode,
           presetEntries: listPresetEntriesFn(),
           selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
           extensionPrompts: [],

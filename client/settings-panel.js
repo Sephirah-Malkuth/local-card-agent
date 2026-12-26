@@ -408,9 +408,11 @@ export function renderSettingsPanel(container, {
         id: 'agent',
         icon: 'sliders',
         title: 'Agent 读写权限与限额',
-        desc: settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认',
+        desc: settings.permissionMode === PERMISSION_MODES.READ_ONLY
+          ? '纯只读问答（完全禁写）'
+          : (settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认'),
         badge: `${settings.maxSteps} 步 · 并发 ${settings.customConcurrency}`,
-        badgeCls: '',
+        badgeCls: settings.permissionMode === PERMISSION_MODES.READ_ONLY ? 'is-accent' : '',
       },
       {
         id: 'storage',
@@ -1408,6 +1410,7 @@ export function renderSettingsPanel(container, {
     }, [
       el('option', { value: PERMISSION_MODES.WORKSPACE_AUTO, textContent: '工作区自动放行 + 酒馆回写强确认（推荐，默认）' }),
       el('option', { value: PERMISSION_MODES.STRICT, textContent: '严格模式（每次写/改文件或跑校验均弹窗确认）' }),
+      el('option', { value: PERMISSION_MODES.READ_ONLY, textContent: '纯只读问答（完全禁写，屏蔽 write_file / edit_file / run_tw_card）' }),
     ]);
     permSelect.value = settings.permissionMode;
 
