@@ -112,35 +112,52 @@
 
 ## 5. 待修正与后续增强清单（供下一会话逐项补齐）
 
-> 本轮仅完成前端 Antigravity 视觉体系重塑及现有后端能力对接；以下在 UI 交互中已预留入口或涉及后端/协议深水区扩展的能力，统一沉淀于此供新会话按优先级补齐：
+> 本轮已完成前端 Antigravity 极简浅色/深色双主题重塑及现有后端能力对接；经逐项代码核对，以下 **前端已露出入口但存在接口/状态联动缺口（P0）** 或 **底层协议/后端路由尚未实现（P1 / P2）** 的事项统一沉淀于此，供新会话按优先级逐项修复并补齐自动化测试：
 
-1. **上传附件 · 图片多模态与二进制资产落盘（`+` 号上传附件扩展）**
-   - **当前状态**：`+` 号「上传本地附件」已可即刻读取 `.txt / .md / .json / .html / .css / .js / .yaml / .csv` 等文本源码（前 24KB 截断 + Token 估算）并作为只读上下文块随消息发送；遇到图片或二进制文件会温和提示暂未接入。
-   - **待补齐项**：
-     - [ ] **多模态图片消息支持（PNG/JPG/WebP）**：改造 `client/prompt-assembler.js`、`client/st-bridge.js`（`buildStGeneratePayload`）、`server/llm-proxy.mjs` 与 `server/session-store.mjs`，使其在仅文本时保持 `content: string` 兼容，在携带图片附件时支持标准多模态 `content: [{ type: 'text' }, { type: 'image_url' }]` 数组结构、前端压缩限流与会话媒体引用存储；
-     - [ ] **工作区附件 / 角色卡封面直传接口**：在 `server/routes/cards.mjs` 新增受沙箱路径与大小限制的上传路由（例如将 PNG/JPG 直接设为角色卡封面或保存到当前卡工作区指定目录），避免大体积 Base64 塞爆 LLM 上下文。
+### P0 · 前端联动与接口接线缺口（建议优先修）
+1. **顶栏切 API 方案 ↔ Chat / IDE 底栏未实时同步（接口位置缺失）**
+   - **现状定位**：
+     - [client/workbench.js](./client/workbench.js) 在 `showView('chat')` 时未将 `activeViewInstance = chatViewInstance`，且 `client/chat-view.js` 与 `client/ide-view.js` 的返回对象均未暴露 `refresh()` 方法；
+     - `createIdeView`（[client/ide-view.js](./client/ide-view.js)）未把 `onSettingsChanged` 透传给内嵌的 `createChatView`；
+     - 导致处于**纯对话**或**IDE 视图**时，若点击顶栏切换 API 方案，底栏的 `✦ <模型名>`、`AUTO` 思考档位与环状上下文视图不会立即刷新；在 IDE 右栏切换模型/思考/权限时也不会回刷顶栏。
+   - **修正目标**：补齐 `chatView.refresh()`、`ideView.refresh()`、`activeViewInstance = chatViewInstance` 绑定，以及 `workbench.js → ide-view.js → chat-view.js` 的 `onSettingsChanged` 双向联动；同时让 `chat-view.js` 的 `onOpenSettings` 支持透传子页参数（如 `onOpenSettings('api')` 直达 API 方案页）。
 
-2. **思考档位 `xhigh` 跨上游厂商适配与降级保护**
-   - **当前状态**：底栏与设置已完整提供 **5 档思考等级**（`AUTO` 默认不传字段 + `low` / `medium` / `high` / `xhigh`），选 `AUTO` 时不写入请求体，选其余 4 档时统一透传 `reasoning_effort`。
-   - **待补齐项**：
-     - [ ] **多厂商协议映射**：在 `client/st-bridge.js` 与 `server/llm-proxy.mjs` 中针对不同上游模型家族补齐思考参数映射与兼容性验证（如 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens`、Gemini `thinkingConfig` / `thinkingLevel`），以及针对不识别 `xhigh` 返回 HTTP 400 的旧反代提供自动降级至 `high` 或清晰报错提示；
-     - [ ] **SillyTavern 1.19+ 兼容态 `xhigh` 透传实测**：在真机/云酒馆实测 `chat_completion_source` 为 `openai` / `claude` / `makersuite` / `custom` 时 ST 后端是否原样保留 `reasoning_effort: 'xhigh'`。
+2. **仅上传附件（未填正文）时无法点击发送**
+   - **现状定位**：[client/chat-view.js](./client/chat-view.js) 的 `handleSendOrStop()` 仍判断 `if (!text) return;`，当用户通过 `+` 上传本地文本附件或挂 `@` 芯片后未额外输入文字时，点击发送箭头无响应。
+   - **修正目标**：改为 `if (!text && attachments.length === 0) return;`（仅附附件时自动补简短默认引导语或允许纯附件上下文发送）。
 
-3. **底栏模型选择器 · 酒馆通道内直接拉取与覆写模型**
-   - **当前状态**：顶栏胶囊已固定负责 **API 通道 / 方案切换**（`酒馆通道` / 各自定义独立方案），底部输入栏已改为专属**模型选择器**（避免两处重复切 API 方案）：切到**自定义独立 API 方案**时，点击底部模型按钮可直接调用 `/llm/models` 拉取并点选切换当前模型；切到**酒馆通道**时展示当前读取到的酒馆模型（`getActiveStModelName()`）。
-   - **待补齐项**：
-     - [ ] **酒馆通道模型列表读取与局部覆写**：补充读取 SillyTavern 当前后端已拉取的模型列表（如安全读取 ST 选项或同源模型查询），并在 `storage.js` / `buildStGeneratePayload` 增加可选 `stModelOverride`（留空则跟随酒馆当前模型、绝不篡改酒馆全局设置），实现「酒馆通道」下也能在底栏一键拉取并切换模型。
+---
 
-4. **环状上下文查看器 · 上游真实 `usage` 精确 Token 回传与按模型自动上限**
-   - **当前状态**：首页与对话底栏已接入**环状上下文与总 Token 查看器**（`client/context-meter.js`），可实时按「系统规则 + 工具协议 / 已选预设破限 / 当前会话历史 / 草稿与附件」分类估算总 Token 与占比，并支持手动切换参考窗口上限（`32K / 64K / 128K / 200K / 1M`）。
-   - **待补齐项**：
-     - [ ] **上游精确 `usage` 采集**：在 `server/llm-proxy.mjs`（按需附带 `stream_options: { include_usage: true }` 并解析 SSE 末尾 `usage` 事件）与 `client/llm-dispatcher.js` 中记录真实的 `prompt_tokens` / `completion_tokens` / `total_tokens` 落盘到会话元数据，优先显示上游真实值、无 `usage` 时平滑降级为本地字符估算；
-     - [ ] **按模型 ID 自动匹配上下文上限 & 一键上下文压缩**：根据当前模型自动推断常见上下文窗口（如 128K / 200K / 1M），并在高占比预警时提供一键会话摘要压缩入口。
+### P1 · 前端已设入口、后端/协议尚未实现的功能
+3. **`+` 号「上传本地附件」→ 图片多模态消息 & 工作区二进制/封面直传**
+   - **现状**：[client/attachment-upload.js](./client/attachment-upload.js) 已支持读取 `.txt / .md / .json / .html / .css / .js / .yaml / .csv` 文本源码（前 24KB 截断 + Token 估算）；选择 PNG/JPG/WebP 等图片或二进制文件会拦截提示。
+   - **待补齐**：
+     - [ ] **多模态图片消息支持（PNG/JPG/WebP）**：改造 `client/prompt-assembler.js`、`client/st-bridge.js`（`buildStGeneratePayload`）、`server/llm-proxy.mjs` 与 `server/session-store.mjs`，无图时保持 `content: string` 兼容，带图时支持标准多模态 `content: [{ type: 'text' }, { type: 'image_url' }]` 数组结构、前端压图限流与会话媒体引用存储；
+     - [ ] **工作区资产 / 角色卡封面直传路由**：在 `server/routes/cards.mjs` 新增受沙箱路径与体积限制的上传接口（如直接替换当前卡封面 PNG 或保存资产到指定目录），避免大 Base64 塞爆上下文。
 
-5. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
-   - **当前状态**：底栏盾形图标已真实接入代码现有两档 `PERMISSION_MODES`：`workspace_auto`（工作区自动放行 + 酒馆回写强确认）与 `strict`（每次写/改文件与校验弹窗确认）。
-   - **待补齐项（可选）**：
-     - [ ] 若需要「只读咨询、完全禁止改卡」档位，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `client/agent-runner.js` 与 `shared/constants.js`（`resolveEnabledTools`）中过滤掉 `write_file` / `edit_file` / `run_tw_card`。
+4. **底栏「模型选择器」→ 酒馆通道（ST）内直接拉取模型列表与局部覆写**
+   - **现状**：顶栏胶囊负责切换 **API 方案/通道**，底栏 `✦ <模型名> ∨` 在**自定义独立 API 方案**下已可直接调 `POST /llm/models` 拉取并点选切换模型；在**酒馆通道**下目前仅只读显示 `getActiveStModelName()`。
+   - **待补齐**：
+     - [ ] **酒馆通道模型列表读取与局部覆写**：在 `client/st-bridge.js` 增加安全读取 ST 当前渠道已拉取模型列表的适配（只读 ST 选项或同源查询，零篡改 ST 全局配置），并在 `client/storage.js` + `buildStGeneratePayload` 新增可选 `stModelOverride`（留空跟随酒馆当前模型、非空仅作用于本插件请求），实现酒馆通道下也可在底栏直接下拉换模型。
 
-6. **全端真机样式微调（首次实机打开后复核）**
-   - [ ] 在真实手机端（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏实测软键盘抬升时底部双层输入盒贴合度、浅色/深色模式下与 SillyTavern 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行溢出情况。
+5. **底栏「思考档位」→ `xhigh` 跨厂商参数映射、自定义通道 Claude 4.7+ 守卫与 400 自动降级**
+   - **现状**：底栏与设置已完整提供 5 档（`AUTO` 默认不传字段 + `low` / `medium` / `high` / `xhigh`），4 个显式档位统一透传 `reasoning_effort`。
+   - **待补齐**：
+     - [ ] **多厂商思考参数适配**：在 `client/st-bridge.js` 与 `server/llm-proxy.mjs` 针对 OpenAI（`reasoning_effort`）、Anthropic（`thinking.budget_tokens`）、Gemini（`thinkingConfig` / `thinkingLevel`）补齐参数映射，并在代理端同步补齐 Claude 4.7+ 采样参数守卫；
+     - [ ] **`xhigh` 兼容性与降级**：针对不识别 `xhigh` 返回 HTTP 400 的旧反代提供自动降级提示或清晰报错，并在真机核验 ST 1.19+ 兼容态透传行为。
+
+6. **底栏「环状上下文查看器」→ 上游真实 `usage` 精确回传与自动窗口上限**
+   - **现状**：[client/context-meter.js](./client/context-meter.js) 已支持四类实时字符估算（约 3 字符 ≈ 1 tok）+ 手动选择参考上限（`32K / 64K / 128K / 200K / 1M`）。
+   - **待补齐**：
+     - [ ] **上游真实 `usage` 采集**：在 `server/llm-proxy.mjs`（安全尝试 `stream_options: { include_usage: true }` 并解析 SSE 末尾 `usage`）与 `client/llm-dispatcher.js`（解析 OpenAI `usage` / Anthropic `usage` / Gemini `usageMetadata`）捕获真实 `prompt_tokens` / `completion_tokens` / `total_tokens`，落盘到会话元数据并优先展示真实值（无 `usage` 时平滑回退估算）；
+     - [ ] **按模型 ID 自动匹配窗口上限 & 高占比一键压缩**：内置常见模型默认上下文窗口映射，并在占比 ≥ 80% 时提供一键会话摘要压缩入口。
+
+---
+
+### P2 · 可选增强与真机终验
+7. **底栏「读写权限盾形图标」→ 可选第三档「纯只读问答（`read_only`）」**
+   - **现状**：已真实接入 `PERMISSION_MODES.WORKSPACE_AUTO`（工作区自动放行 + 酒馆回写强确认）与 `PERMISSION_MODES.STRICT`（写/改/校验弹窗确认）。
+   - **待补齐（可选）**：如需「纯只读问答、完全禁写」第 3 档，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `resolveEnabledTools` / `client/agent-runner.js` 屏蔽 `write_file` / `edit_file` / `run_tw_card`。
+
+8. **全端真机样式与交互终验**
+   - [ ] 在真实手机（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏复核软键盘抬升时双层输入盒贴合度、浅色/深色主题下与 ST 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行显示效果。
