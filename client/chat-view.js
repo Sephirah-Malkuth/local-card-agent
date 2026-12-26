@@ -18,8 +18,12 @@ import {
   readMvuVariablesSnapshot,
 } from './st-bridge.js';
 import {
+  getActiveApiSchemeSummary,
+  getActiveCustomProfile,
   getActiveReasoningEffort,
+  setActiveCustomProfileModel,
   setActiveReasoningEffort,
+  updateProfileFetchedModels,
   updateSettings,
 } from './storage.js';
 
@@ -226,7 +230,11 @@ export function createChatView(container, {
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let atPopoverOpen = false;
-  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'thinking' | 'permission'
+  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'model' | 'thinking' | 'permission'
+  let modelSearchQuery = '';
+  let fetchingModels = false;
+  let fetchModelsError = '';
+  let activeModelsFetchCtrl = null;
   let liveStreamMsgEl = null;
   let liveStreamBubbleEl = null;
   let liveStepsContainer = null;
@@ -366,6 +374,13 @@ export function createChatView(container, {
   atBtn.setAttribute('aria-label', '添加附件或 @ 引用');
   atBtn.innerHTML = ICON_MARKUP.plus;
 
+  const modelBtn = document.createElement('button');
+  modelBtn.type = 'button';
+  modelBtn.className = 'lca-compact-trigger';
+  const modelLabelSpan = document.createElement('span');
+  modelLabelSpan.className = 'lca-compact-trigger-label';
+  modelBtn.append(createIcon('spark'), modelLabelSpan, createIcon('chevronDown'));
+
   const thinkingBtn = document.createElement('button');
   thinkingBtn.type = 'button';
   thinkingBtn.className = 'lca-thinking-trigger';
@@ -383,7 +398,7 @@ export function createChatView(container, {
   sendBtn.title = '点击发送（键盘回车仅换行）';
   sendBtn.innerHTML = ICON_MARKUP.arrowUp;
 
-  composerLeft.append(atBtn, thinkingBtn);
+  composerLeft.append(atBtn, modelBtn, thinkingBtn);
   composerRight.append(permBtn, sendBtn);
   composerBar.append(composerLeft, composerRight);
   composer.append(textarea, composerBar);
@@ -408,6 +423,11 @@ export function createChatView(container, {
   }
 
   function syncComposerControls() {
+    const scheme = getActiveApiSchemeSummary();
+    const modelDisplay = scheme.model && scheme.model !== '未填模型' ? scheme.model : '选择模型';
+    modelLabelSpan.textContent = modelDisplay;
+    modelBtn.title = `当前模型：${modelDisplay}（点击拉取并选择模型）`;
+
     const effort = getActiveReasoningEffort();
     const opt = REASONING_EFFORT_OPTIONS.find((o) => o.value === (effort || ''));
     thinkingLabelSpan.textContent = opt?.shortLabel || (effort || 'AUTO');
@@ -698,6 +718,181 @@ export function createChatView(container, {
     });
     renderAttachments();
     textarea.focus();
+  }
+
+  async function fetchModelsForChatPicker() {
+    const prof = getActiveCustomProfile();
+    if (!prof?.baseUrl || !apiClient?.fetchCustomModels || fetchingModels) return;
+    fetchingModels = true;
+    fetchModelsError = '';
+    activeModelsFetchCtrl?.abort();
+    activeModelsFetchCtrl = new AbortController();
+    openModelPickerPopover(false);
+    try {
+      const res = await apiClient.fetchCustomModels(
+        { baseUrl: prof.baseUrl, apiKey: prof.apiKey || '' },
+        activeModelsFetchCtrl.signal,
+      );
+      if (destroyed) return;
+      const ids = (res?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
+      updateProfileFetchedModels(prof.id, ids);
+      if (ids.length === 0) fetchModelsError = '上游返回了空模型列表，可在设置中手动输入。';
+    } catch (err) {
+      if (destroyed || err?.name === 'AbortError') return;
+      fetchModelsError = err?.message || '拉取模型列表失败';
+    } finally {
+      activeModelsFetchCtrl = null;
+      fetchingModels = false;
+      if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
+        openModelPickerPopover(false);
+      }
+    }
+  }
+
+  function openModelPickerPopover(autoFetchIfEmpty = true) {
+    atPopoverOpen = true;
+    atPopoverMode = 'model';
+    atPopover.style.display = 'block';
+    atPopover.innerHTML = '';
+
+    const scheme = getActiveApiSchemeSummary();
+    const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
+
+    const head = document.createElement('div');
+    head.className = 'lca-popover-head';
+    const title = document.createElement('span');
+    title.textContent = scheme.isCustom ? `选择模型 · ${scheme.name}` : '当前模型 · 酒馆通道';
+    head.appendChild(title);
+
+    if (scheme.isCustom) {
+      const pullBtn = document.createElement('button');
+      pullBtn.type = 'button';
+      pullBtn.className = 'lca-btn is-sm';
+      pullBtn.disabled = fetchingModels;
+      pullBtn.textContent = fetchingModels ? '拉取中...' : '拉取模型';
+      pullBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        fetchModelsForChatPicker();
+      });
+      head.appendChild(pullBtn);
+    }
+    atPopover.appendChild(head);
+
+    if (!scheme.isCustom) {
+      const note = document.createElement('div');
+      note.style.padding = '6px 8px 8px';
+      note.style.fontSize = '12px';
+      note.style.color = 'var(--lca-text-muted)';
+      note.style.lineHeight = '1.55';
+      const curLine = document.createElement('div');
+      curLine.style.color = 'var(--lca-text)';
+      curLine.style.fontWeight = '500';
+      curLine.style.marginBottom = '4px';
+      curLine.textContent = `当前跟随酒馆模型：${scheme.model || '未检测到'}`;
+      const subLine = document.createElement('div');
+      subLine.textContent = '顶栏为「酒馆通道」时默认跟随酒馆当前模型；酒馆通道内直接拉取/覆写模型已记入修正清单。切至自定义方案后可在此直接拉取并点选模型。';
+      note.append(curLine, subLine);
+      atPopover.appendChild(note);
+
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = 'lca-popover-item';
+      goBtn.textContent = '前往 API 方案管理...';
+      goBtn.addEventListener('click', () => {
+        closeAtPopover();
+        onOpenSettings?.();
+      });
+      atPopover.appendChild(goBtn);
+      return;
+    }
+
+    if (!customProf?.baseUrl) {
+      const warn = document.createElement('div');
+      warn.className = 'lca-callout is-warn';
+      warn.textContent = '当前自定义方案尚未填写 Base URL，请先在设置中配置。';
+      atPopover.appendChild(warn);
+      return;
+    }
+
+    if (fetchModelsError) {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'lca-callout is-danger';
+      errDiv.textContent = fetchModelsError;
+      atPopover.appendChild(errDiv);
+    }
+
+    const cached = Array.isArray(customProf.fetchedModelsCache) ? customProf.fetchedModelsCache : [];
+    const listWrap = document.createElement('div');
+    listWrap.style.maxHeight = '180px';
+    listWrap.style.overflowY = 'auto';
+
+    const renderList = () => {
+      listWrap.innerHTML = '';
+      if (fetchingModels && cached.length === 0) {
+        const loadingDiv = document.createElement('div');
+        loadingDiv.className = 'lca-muted';
+        loadingDiv.style.padding = '8px';
+        loadingDiv.textContent = '正在拉取上游 /models 列表...';
+        listWrap.appendChild(loadingDiv);
+        return;
+      }
+      const q = modelSearchQuery.trim().toLowerCase();
+      const filtered = q ? cached.filter((id) => id.toLowerCase().includes(q)) : cached;
+      if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'lca-muted';
+        empty.style.padding = '8px';
+        empty.textContent = cached.length === 0 ? '暂无缓存模型，点击「拉取模型」获取最新列表。' : '未匹配到模型。';
+        listWrap.appendChild(empty);
+        return;
+      }
+      for (const id of filtered.slice(0, 80)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lca-popover-item';
+        const isCur = id === customProf.model;
+        const lbl = document.createElement('span');
+        lbl.style.fontFamily = 'var(--lca-mono)';
+        lbl.style.fontSize = '12px';
+        lbl.style.fontWeight = isCur ? '500' : '400';
+        lbl.style.overflow = 'hidden';
+        lbl.style.textOverflow = 'ellipsis';
+        lbl.style.whiteSpace = 'nowrap';
+        lbl.textContent = id;
+        btn.appendChild(lbl);
+        if (isCur) {
+          const dot = document.createElement('span');
+          dot.className = 'lca-halo-dot';
+          btn.appendChild(dot);
+        }
+        btn.addEventListener('click', () => {
+          setActiveCustomProfileModel(id);
+          closeAtPopover();
+          syncComposerControls();
+          onSettingsChanged?.();
+        });
+        listWrap.appendChild(btn);
+      }
+    };
+
+    const searchInp = document.createElement('input');
+    searchInp.className = 'lca-input';
+    searchInp.style.height = '32px';
+    searchInp.style.margin = '4px 0 6px';
+    searchInp.style.fontSize = '12.5px';
+    searchInp.placeholder = '筛选模型名称...';
+    searchInp.value = modelSearchQuery;
+    searchInp.addEventListener('input', (e) => {
+      modelSearchQuery = e.target.value;
+      renderList();
+    });
+
+    renderList();
+    atPopover.append(searchInp, listWrap);
+
+    if (autoFetchIfEmpty && cached.length === 0 && !fetchingModels) {
+      fetchModelsForChatPicker();
+    }
   }
 
   function openThinkingPopover() {
@@ -1339,6 +1534,16 @@ export function createChatView(container, {
     else openAtRootMenu();
   });
 
+  modelBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (atPopoverOpen && atPopoverMode === 'model') closeAtPopover();
+    else {
+      modelSearchQuery = '';
+      fetchModelsError = '';
+      openModelPickerPopover(true);
+    }
+  });
+
   thinkingBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (atPopoverOpen && atPopoverMode === 'thinking') closeAtPopover();
@@ -1458,6 +1663,8 @@ export function createChatView(container, {
     },
     destroy() {
       destroyed = true;
+      activeModelsFetchCtrl?.abort('VIEW_UNMOUNTED');
+      activeModelsFetchCtrl = null;
       cancelPendingConfirmModal?.();
       cancelPendingConfirmModal = null;
       document.removeEventListener('click', onDocClickOutside);

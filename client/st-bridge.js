@@ -81,6 +81,14 @@ export function getChatCompletionSettings() {
   return null;
 }
 
+export function getActiveStModelName() {
+  const oai = getChatCompletionSettings();
+  if (!oai) return '';
+  const source = String(oai.chat_completion_source || 'openai');
+  const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
+  return String(oai[modelKey] || oai.model || '').trim();
+}
+
 export function getActivePresetName() {
   const ctx = getContextSafe();
   try {

@@ -124,7 +124,7 @@ export function createWorkbench() {
   const envPillBtn = document.createElement('button');
   envPillBtn.type = 'button';
   envPillBtn.className = 'lca-env-pill';
-  envPillBtn.title = '切换 API 通道方案 / 查看后端连接状态';
+  envPillBtn.title = '切换 API 通道 / 方案（模型请在底部输入栏选择）';
   const envCloudIcon = createIcon('cloud');
   const envPillText = document.createElement('span');
   envPillText.className = 'lca-env-pill-text';
@@ -240,8 +240,8 @@ export function createWorkbench() {
     head.className = 'lca-popover-head';
     const statusLabel = document.createElement('span');
     statusLabel.textContent = health?.ok
-      ? `后端正常 · ${health.userHandle || 'user'}`
-      : (healthError ? '后端未连接' : '正在检测后端...');
+      ? `API 方案 · 后端正常 (${health.userHandle || 'user'})`
+      : (healthError ? 'API 方案 · 后端未连接' : 'API 方案 · 检测中...');
     const statusDot = document.createElement('span');
     statusDot.className = `lca-halo-dot ${health?.ok ? 'is-ok' : (healthError ? 'is-err' : '')}`;
     head.append(statusLabel, statusDot);
@@ -250,7 +250,7 @@ export function createWorkbench() {
     const schemes = [
       {
         id: 'st',
-        name: '酒馆同款',
+        name: '酒馆通道',
         sub: '复用 SillyTavern Chat Completion',
         active: settings.channel !== CHANNEL_MODES.CUSTOM,
         onSelect: () => {
@@ -463,7 +463,7 @@ export function createWorkbench() {
   function refreshHeaderMeta() {
     const settings = getSettings();
     const scheme = getActiveApiSchemeSummary();
-    envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆同款';
+    envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆通道';
     modeBtn.title = `窗口形态：${WINDOW_LABELS[settings.windowMode] || '全屏'}（点击切换）`;
     settingsBtn.classList.toggle('is-active', activeView === 'settings');
 

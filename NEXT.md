@@ -126,10 +126,15 @@
      - [ ] **多厂商协议映射**：在 `client/st-bridge.js` 与 `server/llm-proxy.mjs` 中针对不同上游模型家族补齐思考参数映射与兼容性验证（如 OpenAI `reasoning_effort`、Anthropic `thinking.budget_tokens`、Gemini `thinkingConfig` / `thinkingLevel`），以及针对不识别 `xhigh` 返回 HTTP 400 的旧反代提供自动降级至 `high` 或清晰报错提示；
      - [ ] **SillyTavern 1.19+ 兼容态 `xhigh` 透传实测**：在真机/云酒馆实测 `chat_completion_source` 为 `openai` / `claude` / `makersuite` / `custom` 时 ST 后端是否原样保留 `reasoning_effort: 'xhigh'`。
 
-3. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
+3. **底栏模型选择器 · 酒馆通道内直接拉取与覆写模型**
+   - **当前状态**：顶栏胶囊已固定负责 **API 通道 / 方案切换**（`酒馆通道` / 各自定义独立方案），底部输入栏已改为专属**模型选择器**（避免两处重复切 API 方案）：切到**自定义独立 API 方案**时，点击底部模型按钮可直接调用 `/llm/models` 拉取并点选切换当前模型；切到**酒馆通道**时展示当前读取到的酒馆模型（`getActiveStModelName()`）。
+   - **待补齐项**：
+     - [ ] **酒馆通道模型列表读取与局部覆写**：补充读取 SillyTavern 当前后端已拉取的模型列表（如安全读取 ST 选项或同源模型查询），并在 `storage.js` / `buildStGeneratePayload` 增加可选 `stModelOverride`（留空则跟随酒馆当前模型、绝不篡改酒馆全局设置），实现「酒馆通道」下也能在底栏一键拉取并切换模型。
+
+4. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
    - **当前状态**：底栏盾形图标已真实接入代码现有两档 `PERMISSION_MODES`：`workspace_auto`（工作区自动放行 + 酒馆回写强确认）与 `strict`（每次写/改文件与校验弹窗确认）。
    - **待补齐项（可选）**：
      - [ ] 若需要「只读咨询、完全禁止改卡」档位，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `client/agent-runner.js` 与 `shared/constants.js`（`resolveEnabledTools`）中过滤掉 `write_file` / `edit_file` / `run_tw_card`。
 
-4. **全端真机样式微调（首次实机打开后复核）**
+5. **全端真机样式微调（首次实机打开后复核）**
    - [ ] 在真实手机端（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏实测软键盘抬升时底部双层输入盒贴合度、浅色/深色模式下与 SillyTavern 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行溢出情况。

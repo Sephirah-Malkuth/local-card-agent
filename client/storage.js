@@ -12,7 +12,12 @@ import {
   normalizeLlmParams,
   pickExplicitLlmParams,
 } from '../shared/constants.js';
-import { getChatCompletionSettings, getContextSafe, getLibsSafe } from './st-bridge.js';
+import {
+  getActiveStModelName,
+  getChatCompletionSettings,
+  getContextSafe,
+  getLibsSafe,
+} from './st-bridge.js';
 
 const MAX_CACHED_MODELS = 200;
 
@@ -389,17 +394,32 @@ export function getActiveApiSchemeSummary() {
   }
   const oai = getChatCompletionSettings();
   const source = oai?.chat_completion_source || 'openai';
+  const stModel = getActiveStModelName() || source;
   const explicitCount = Object.keys(pickExplicitLlmParams(settings.stParams)).length;
   return {
     channel: CHANNEL_MODES.ST,
     isCustom: false,
     profileId: 'st',
-    label: '酒馆同款',
-    name: '复用酒馆同款 API',
-    model: source,
+    label: '酒馆通道',
+    name: '酒馆通道',
+    source,
+    model: stModel,
     hasKey: true,
     explicitParamCount: explicitCount,
   };
+}
+
+export function setActiveCustomProfileModel(modelId) {
+  const clean = String(modelId || '').trim();
+  if (!clean) return false;
+  const settings = getSettings();
+  const prof = settings.customProfiles.find((p) => p.id === settings.activeCustomProfileId)
+    || settings.customProfiles[0]
+    || null;
+  if (!prof) return false;
+  prof.model = clean;
+  saveSettings();
+  return true;
 }
 
 export function getActiveReasoningEffort() {
