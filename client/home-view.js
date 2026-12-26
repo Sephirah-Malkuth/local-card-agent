@@ -4,6 +4,12 @@ import {
   REASONING_EFFORT_OPTIONS,
 } from '../shared/constants.js';
 import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
+import {
+  buildContextRingSvgMarkup,
+  estimateContextUsage,
+  formatTokenCount,
+  renderContextPopoverContent,
+} from './context-meter.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
 import {
   getActiveApiSchemeSummary,
@@ -92,7 +98,7 @@ export function createHomeView(container, {
   let expandedGroups = new Set();
   let homeDraft = '';
   let draftAttachments = [];
-  let openComposerPopover = ''; // '' | 'plus' | 'model' | 'thinking' | 'permission'
+  let openComposerPopover = ''; // '' | 'plus' | 'model' | 'thinking' | 'context' | 'permission'
   let modelSearchQuery = '';
   let fetchingModels = false;
   let fetchModelsError = '';
@@ -679,6 +685,22 @@ export function createHomeView(container, {
       return pop;
     }
 
+    if (openComposerPopover === 'context') {
+      const usage = estimateContextUsage({
+        sessionMessages: [],
+        draftText: homeDraft,
+        attachments: draftAttachments,
+        settings,
+      });
+      renderContextPopoverContent(pop, usage, {
+        onWindowChanged: () => {
+          onSettingsChanged?.();
+          renderComposer();
+        },
+      });
+      return pop;
+    }
+
     if (openComposerPopover === 'permission') {
       const curPerm = settings.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
       pop.appendChild(el('div', { className: 'lca-popover-head' }, [
@@ -894,6 +916,25 @@ export function createHomeView(container, {
       createIcon('chevronDown'),
     ]);
 
+    const ctxUsage = estimateContextUsage({
+      sessionMessages: [],
+      draftText: homeDraft,
+      attachments: draftAttachments,
+      settings,
+    });
+    const ctxBtn = el('button', {
+      type: 'button',
+      className: `lca-ctx-ring-btn ${openComposerPopover === 'context' ? 'is-active' : ''}`,
+      title: `上下文与总 Token：约 ${ctxUsage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(ctxUsage.limitTokens)} tok（${ctxUsage.percent.toFixed(1)}%）`,
+      'aria-label': '查看上下文与总 Token',
+      onClick: (e) => {
+        e.stopPropagation();
+        openComposerPopover = openComposerPopover === 'context' ? '' : 'context';
+        renderComposer();
+      },
+    });
+    ctxBtn.innerHTML = buildContextRingSvgMarkup(ctxUsage.ratio, ctxUsage.level);
+
     const shieldBtn = el('button', {
       type: 'button',
       className: `lca-mini-icon-btn ${isStrict ? 'is-warn' : ''} ${openComposerPopover === 'permission' ? 'is-active' : ''}`,
@@ -917,7 +958,7 @@ export function createHomeView(container, {
 
     const toolbar = el('div', { className: 'lca-composer-toolbar' }, [
       el('div', { className: 'lca-composer-left' }, [plusBtn, modelBtn, thinkingBtn]),
-      el('div', { className: 'lca-composer-right' }, [shieldBtn, sendBtn]),
+      el('div', { className: 'lca-composer-right' }, [ctxBtn, shieldBtn, sendBtn]),
     ]);
 
     const box = el('div', { className: 'lca-double-composer-outer' }, [

@@ -18,6 +18,7 @@ import {
   upsertCustomProfile,
 } from '../client/storage.js';
 import { readLocalFileAsAttachment } from '../client/attachment-upload.js';
+import { estimateContextUsage } from '../client/context-meter.js';
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
 import {
   CHANNEL_MODES,
@@ -554,5 +555,25 @@ test('UI redesign storage & helpers: light default theme, 5-tier AUTO..xhigh rea
   });
   assert.equal(rejectedImg.ok, false);
   assert.equal(rejectedImg.unsupportedBinary, true);
+
+  // 4. Context ring token usage estimator + window cap persistence
+  updateSettings({ contextWindowTokens: 200_000, selectedPresetPromptIds: ['jb1'] });
+  const usage = estimateContextUsage({
+    sessionMessages: [
+      { role: 'user', content: 'A'.repeat(3000) },
+      { role: 'assistant', content: 'B'.repeat(6000) },
+    ],
+    draftText: 'C'.repeat(300),
+    attachments: [{ path: 'lore.md', tokens: 200 }],
+    presetEntries: [{ identifier: 'jb1', content: 'P'.repeat(900) }],
+  });
+  assert.equal(usage.limitTokens, 200_000);
+  assert.equal(usage.presetCount, 1);
+  assert.equal(usage.presetTokens, 300);
+  assert.equal(usage.attachmentCount, 1);
+  assert.equal(usage.attachmentTokens, 200);
+  assert.equal(usage.messageCount, 2);
+  assert.ok(usage.totalTokens > 4000);
+  assert.equal(usage.level, 'normal');
 });
 

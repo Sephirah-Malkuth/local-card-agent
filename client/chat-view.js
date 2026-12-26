@@ -10,6 +10,12 @@ import {
   parseAssistantTurn,
 } from '../shared/tool-protocol.js';
 import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
+import {
+  buildContextRingSvgMarkup,
+  estimateContextUsage,
+  formatTokenCount,
+  renderContextPopoverContent,
+} from './context-meter.js';
 import { createChatChangeSummaryCard } from './diff-view.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
 import {
@@ -230,7 +236,7 @@ export function createChatView(container, {
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let atPopoverOpen = false;
-  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'model' | 'thinking' | 'permission'
+  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'model' | 'thinking' | 'context' | 'permission'
   let modelSearchQuery = '';
   let fetchingModels = false;
   let fetchModelsError = '';
@@ -387,6 +393,11 @@ export function createChatView(container, {
   const thinkingLabelSpan = document.createElement('span');
   thinkingBtn.append(thinkingLabelSpan, createIcon('chevronDown'));
 
+  const ctxBtn = document.createElement('button');
+  ctxBtn.type = 'button';
+  ctxBtn.className = 'lca-ctx-ring-btn';
+  ctxBtn.setAttribute('aria-label', '查看上下文与总 Token');
+
   const permBtn = document.createElement('button');
   permBtn.type = 'button';
   permBtn.className = 'lca-mini-icon-btn';
@@ -399,7 +410,7 @@ export function createChatView(container, {
   sendBtn.innerHTML = ICON_MARKUP.arrowUp;
 
   composerLeft.append(atBtn, modelBtn, thinkingBtn);
-  composerRight.append(permBtn, sendBtn);
+  composerRight.append(ctxBtn, permBtn, sendBtn);
   composerBar.append(composerLeft, composerRight);
   composer.append(textarea, composerBar);
   composerOuter.appendChild(composer);
@@ -438,6 +449,34 @@ export function createChatView(container, {
     permBtn.innerHTML = isStrict ? ICON_MARKUP.shieldAlert : ICON_MARKUP.shieldCheck;
     permBtn.classList.toggle('is-warn', isStrict);
     permBtn.title = isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）';
+
+    syncContextRing();
+  }
+
+  function syncContextRing() {
+    const usage = estimateContextUsage({
+      sessionMessages: activeSession?.messages || [],
+      draftText: textarea.value || '',
+      attachments,
+      settings: getSettings(),
+    });
+    ctxBtn.innerHTML = buildContextRingSvgMarkup(usage.ratio, usage.level);
+    ctxBtn.title = `上下文与总 Token：约 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
+    ctxBtn.classList.toggle('is-active', atPopoverOpen && atPopoverMode === 'context');
+    return usage;
+  }
+
+  function openContextPopover() {
+    atPopoverOpen = true;
+    atPopoverMode = 'context';
+    atPopover.style.display = 'block';
+    const usage = syncContextRing();
+    renderContextPopoverContent(atPopover, usage, {
+      onWindowChanged: () => {
+        onSettingsChanged?.();
+        openContextPopover();
+      },
+    });
   }
 
   function isNearBottom() {
@@ -481,6 +520,7 @@ export function createChatView(container, {
     attachChipsEl.innerHTML = '';
     if (attachments.length === 0) {
       attachChipsEl.style.display = 'none';
+      syncContextRing();
       return;
     }
     attachChipsEl.style.display = 'flex';
@@ -501,12 +541,14 @@ export function createChatView(container, {
       chip.append(label, rmBtn);
       attachChipsEl.appendChild(chip);
     }
+    syncContextRing();
   }
 
   function closeAtPopover() {
     atPopoverOpen = false;
     atPopoverMode = 'root';
     atPopover.style.display = 'none';
+    ctxBtn.classList.remove('is-active');
   }
 
   async function openAtFilePicker() {
@@ -1550,6 +1592,12 @@ export function createChatView(container, {
     else openThinkingPopover();
   });
 
+  ctxBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (atPopoverOpen && atPopoverMode === 'context') closeAtPopover();
+    else openContextPopover();
+  });
+
   permBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     if (atPopoverOpen && atPopoverMode === 'permission') closeAtPopover();
@@ -1558,6 +1606,7 @@ export function createChatView(container, {
 
   textarea.addEventListener('input', () => {
     autoResizeTextarea();
+    syncContextRing();
     if (textarea.value.endsWith('@') && !atPopoverOpen) {
       openAtRootMenu();
     }

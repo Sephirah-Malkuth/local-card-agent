@@ -136,6 +136,16 @@ export const THEME_MODES = Object.freeze({
   DARK: 'dark',
 });
 
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+
+export const CONTEXT_WINDOW_PRESETS = Object.freeze([
+  { value: 32_000, label: '32K' },
+  { value: 64_000, label: '64K' },
+  { value: 128_000, label: '128K' },
+  { value: 200_000, label: '200K' },
+  { value: 1_000_000, label: '1M' },
+]);
+
 export const SUBAGENT_MODES = Object.freeze({
   FOLLOW_MAIN: 'follow_main',
   FIXED_PROFILE: 'fixed_profile',

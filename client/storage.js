@@ -1,5 +1,6 @@
 import {
   CHANNEL_MODES,
+  DEFAULT_CONTEXT_WINDOW_TOKENS,
   DEFAULT_LIMITS,
   DEFAULT_LLM_PARAMS,
   DEFAULT_WORKSPACE_ID,
@@ -37,6 +38,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   windowMode: WINDOW_MODES.FULLSCREEN,
   workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT,
   theme: THEME_MODES.LIGHT,
+  contextWindowTokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
   permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
   maxSteps: DEFAULT_LIMITS.MAX_AGENT_STEPS,
   customConcurrency: DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
@@ -190,6 +192,10 @@ export function getSettings() {
   target.theme = Object.values(THEME_MODES).includes(target.theme)
     ? target.theme
     : THEME_MODES.LIGHT;
+  const ctxWin = Number(target.contextWindowTokens);
+  target.contextWindowTokens = Number.isFinite(ctxWin) && ctxWin >= 4096
+    ? Math.floor(ctxWin)
+    : DEFAULT_CONTEXT_WINDOW_TOKENS;
   target.subagent = normalizeSubagentConfig(target.subagent);
   target.webSearch = normalizeWebSearchConfig(target.webSearch);
   target.homeSessionsCollapsed = Boolean(target.homeSessionsCollapsed);
@@ -252,6 +258,12 @@ export function updateSettings(patch) {
     safePatch.theme = Object.values(THEME_MODES).includes(safePatch.theme)
       ? safePatch.theme
       : THEME_MODES.LIGHT;
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'contextWindowTokens')) {
+    const n = Number(safePatch.contextWindowTokens);
+    safePatch.contextWindowTokens = Number.isFinite(n) && n >= 4096
+      ? Math.floor(n)
+      : DEFAULT_CONTEXT_WINDOW_TOKENS;
   }
   Object.assign(settings, safePatch);
   saveSettings();
@@ -584,6 +596,9 @@ export function importLocalConfigBundle(jsonText) {
     theme: Object.values(THEME_MODES).includes(incoming.theme)
       ? incoming.theme
       : THEME_MODES.LIGHT,
+    contextWindowTokens: Number.isFinite(Number(incoming.contextWindowTokens)) && Number(incoming.contextWindowTokens) >= 4096
+      ? Math.floor(Number(incoming.contextWindowTokens))
+      : DEFAULT_CONTEXT_WINDOW_TOKENS,
     permissionMode: Object.values(PERMISSION_MODES).includes(incoming.permissionMode)
       ? incoming.permissionMode
       : PERMISSION_MODES.WORKSPACE_AUTO,

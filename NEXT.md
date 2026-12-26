@@ -48,7 +48,7 @@
 | 路径 | 职责 |
 | :--- | :--- |
 | `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.0` + 生命周期钩子）、单例入口、Antigravity 极简浅色/深色隔离样式（`.lca-shell` 作用域、零模糊） |
-| `client/icons.js` / `client/attachment-upload.js` | 统一 `1.5px` 单色细线内联 SVG 图标集（零 Emoji）与本地文本附件读取/截断估算器 |
+| `client/icons.js` / `client/attachment-upload.js` / `client/context-meter.js` | 统一 `1.5px` 单色细线内联 SVG 图标集、本地文本附件读取估算器与底栏环状上下文/总 Token 查看器 |
 | `shared/constants.js` | 全局配额（检查点 10、大文件 Diff 50KB/1500 行 ±5 折叠、子代理深度 1、搜索 8000 字截断）、工具开关解析 `resolveEnabledTools`、空默认推理参数工具 |
 | `shared/tool-protocol.js` | 防碰撞纯文本工具协议、跨 chunk `createSentinelScanner`、支持 `spawn_subagent`（含模型池提示）与按需暴露的 `web_search` |
 | `client/st-bridge.js` | ST 1.19 能力探测、预设条目读取、`buildStGeneratePayload`、只读 `readMvuVariablesSnapshot`、原地热回写免 F5 缓存刷新 `refreshStCachesAfterApply` |
@@ -131,10 +131,16 @@
    - **待补齐项**：
      - [ ] **酒馆通道模型列表读取与局部覆写**：补充读取 SillyTavern 当前后端已拉取的模型列表（如安全读取 ST 选项或同源模型查询），并在 `storage.js` / `buildStGeneratePayload` 增加可选 `stModelOverride`（留空则跟随酒馆当前模型、绝不篡改酒馆全局设置），实现「酒馆通道」下也能在底栏一键拉取并切换模型。
 
-4. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
+4. **环状上下文查看器 · 上游真实 `usage` 精确 Token 回传与按模型自动上限**
+   - **当前状态**：首页与对话底栏已接入**环状上下文与总 Token 查看器**（`client/context-meter.js`），可实时按「系统规则 + 工具协议 / 已选预设破限 / 当前会话历史 / 草稿与附件」分类估算总 Token 与占比，并支持手动切换参考窗口上限（`32K / 64K / 128K / 200K / 1M`）。
+   - **待补齐项**：
+     - [ ] **上游精确 `usage` 采集**：在 `server/llm-proxy.mjs`（按需附带 `stream_options: { include_usage: true }` 并解析 SSE 末尾 `usage` 事件）与 `client/llm-dispatcher.js` 中记录真实的 `prompt_tokens` / `completion_tokens` / `total_tokens` 落盘到会话元数据，优先显示上游真实值、无 `usage` 时平滑降级为本地字符估算；
+     - [ ] **按模型 ID 自动匹配上下文上限 & 一键上下文压缩**：根据当前模型自动推断常见上下文窗口（如 128K / 200K / 1M），并在高占比预警时提供一键会话摘要压缩入口。
+
+5. **读写权限盾形快捷切换 · 可选扩展第三档「纯只读问答」**
    - **当前状态**：底栏盾形图标已真实接入代码现有两档 `PERMISSION_MODES`：`workspace_auto`（工作区自动放行 + 酒馆回写强确认）与 `strict`（每次写/改文件与校验弹窗确认）。
    - **待补齐项（可选）**：
      - [ ] 若需要「只读咨询、完全禁止改卡」档位，可在 `shared/constants.js` 扩展 `PERMISSION_MODES.READ_ONLY` 并在 `client/agent-runner.js` 与 `shared/constants.js`（`resolveEnabledTools`）中过滤掉 `write_file` / `edit_file` / `run_tw_card`。
 
-5. **全端真机样式微调（首次实机打开后复核）**
+6. **全端真机样式微调（首次实机打开后复核）**
    - [ ] 在真实手机端（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏实测软键盘抬升时底部双层输入盒贴合度、浅色/深色模式下与 SillyTavern 原生抽屉/弹窗 `z-index` 层级及极窄屏底栏单行溢出情况。
