@@ -90,3 +90,72 @@ export const CHANNEL_MODES = Object.freeze({
   ST: 'st',
   CUSTOM: 'custom',
 });
+
+export const DEFAULT_LLM_PARAMS = Object.freeze({
+  temperature: null,
+  topP: null,
+  maxTokens: null,
+  presencePenalty: null,
+  frequencyPenalty: null,
+  reasoningEffort: '',
+});
+
+export const REASONING_EFFORT_OPTIONS = Object.freeze([
+  { value: '', label: '留空（默认不发送）' },
+  { value: 'low', label: 'low（低）' },
+  { value: 'medium', label: 'medium（中）' },
+  { value: 'high', label: 'high（高）' },
+]);
+
+function parseOptionalFiniteNumber(raw, { positiveInt = false } = {}) {
+  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
+    return null;
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  if (positiveInt) {
+    const floored = Math.floor(num);
+    return floored > 0 ? floored : null;
+  }
+  return num;
+}
+
+export function normalizeLlmParams(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const effortRaw = src.reasoningEffort ?? src.reasoning_effort ?? '';
+  const reasoningEffort = typeof effortRaw === 'string' ? effortRaw.trim() : '';
+  return {
+    temperature: parseOptionalFiniteNumber(src.temperature),
+    topP: parseOptionalFiniteNumber(src.topP ?? src.top_p),
+    maxTokens: parseOptionalFiniteNumber(src.maxTokens ?? src.max_tokens, { positiveInt: true }),
+    presencePenalty: parseOptionalFiniteNumber(src.presencePenalty ?? src.presence_penalty),
+    frequencyPenalty: parseOptionalFiniteNumber(src.frequencyPenalty ?? src.frequency_penalty),
+    reasoningEffort,
+  };
+}
+
+export function pickExplicitLlmParams(raw) {
+  const norm = normalizeLlmParams(raw);
+  const out = {};
+  if (norm.temperature !== null) out.temperature = norm.temperature;
+  if (norm.topP !== null) out.topP = norm.topP;
+  if (norm.maxTokens !== null) out.maxTokens = norm.maxTokens;
+  if (norm.presencePenalty !== null) out.presencePenalty = norm.presencePenalty;
+  if (norm.frequencyPenalty !== null) out.frequencyPenalty = norm.frequencyPenalty;
+  if (norm.reasoningEffort !== '') out.reasoningEffort = norm.reasoningEffort;
+  return out;
+}
+
+export function toUpstreamLlmParams(raw, { disableSampling = false, omitTopP = false } = {}) {
+  const norm = normalizeLlmParams(raw);
+  const out = {};
+  if (!disableSampling) {
+    if (norm.temperature !== null) out.temperature = norm.temperature;
+    if (!omitTopP && norm.topP !== null) out.top_p = norm.topP;
+  }
+  if (norm.maxTokens !== null) out.max_tokens = norm.maxTokens;
+  if (norm.presencePenalty !== null) out.presence_penalty = norm.presencePenalty;
+  if (norm.frequencyPenalty !== null) out.frequency_penalty = norm.frequencyPenalty;
+  if (norm.reasoningEffort !== '') out.reasoning_effort = norm.reasoningEffort;
+  return out;
+}

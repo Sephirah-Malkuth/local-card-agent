@@ -185,6 +185,7 @@ export function createAgentRunner({
         const completion = await llmDispatcher.runCompletion({
           channel,
           profile: customProfile,
+          stParams: settings.stParams,
           messages,
           signal,
           onDelta: (delta, cleanSoFar) => {

@@ -7,6 +7,7 @@ import {
   atomicWriteFile,
   ensureWorkspaceDirs,
   validateSessionId,
+  validateWorkspaceId,
 } from './user-workspace.mjs';
 
 function makeSessionId() {
@@ -41,36 +42,77 @@ async function sessionFilePath(userCtx, workspaceId, sessionId) {
   };
 }
 
-export async function listSessions(userCtx, workspaceId = DEFAULT_WORKSPACE_ID) {
-  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
-  const names = await fs.readdir(dirs.sessionsDir);
+function buildSessionSummary(data, fallbackWorkspaceId) {
+  return {
+    id: data.id,
+    workspaceId: data.workspaceId || fallbackWorkspaceId,
+    title: data.title || '未命名会话',
+    status: data.status || 'idle',
+    archived: Boolean(data.archived),
+    stepCount: Number(data.stepCount) || 0,
+    messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
+    touchedFiles: Array.isArray(data.touchedFiles) ? data.touchedFiles : [],
+    canResume: Boolean(data.resumeState?.canResume),
+    createdAt: data.createdAt || 0,
+    updatedAt: data.updatedAt || 0,
+  };
+}
+
+async function readSessionsFromDir(sessionsDir, workspaceId, { includeArchived = false } = {}) {
+  const names = await fs.readdir(sessionsDir).catch((err) => {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  });
   const summaries = [];
 
   for (const name of names) {
     if (!name.endsWith('.json') || name.includes('.tmp.')) continue;
-    const fullPath = path.join(dirs.sessionsDir, name);
+    const fullPath = path.join(sessionsDir, name);
     try {
       const raw = await fs.readFile(fullPath, 'utf8');
       const data = JSON.parse(raw);
-      summaries.push({
-        id: data.id,
-        workspaceId: data.workspaceId || dirs.workspaceId,
-        title: data.title || '未命名会话',
-        status: data.status || 'idle',
-        stepCount: Number(data.stepCount) || 0,
-        messageCount: Array.isArray(data.messages) ? data.messages.length : 0,
-        touchedFiles: Array.isArray(data.touchedFiles) ? data.touchedFiles : [],
-        canResume: Boolean(data.resumeState?.canResume),
-        createdAt: data.createdAt || 0,
-        updatedAt: data.updatedAt || 0,
-      });
+      const summary = buildSessionSummary(data, workspaceId);
+      if (!includeArchived && summary.archived) continue;
+      summaries.push(summary);
     } catch {
       // Skip corrupted session file without breaking listing
     }
   }
+  return summaries;
+}
 
+export async function listSessions(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, options = {}) {
+  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
+  const summaries = await readSessionsFromDir(dirs.sessionsDir, dirs.workspaceId, {
+    includeArchived: Boolean(options.includeArchived),
+  });
   summaries.sort((a, b) => b.updatedAt - a.updatedAt);
   return summaries;
+}
+
+export async function listAllRecentSessions(userCtx, { includeArchived = false, limit = 50 } = {}) {
+  const entries = await fs.readdir(userCtx.cardsRoot, { withFileTypes: true }).catch((err) => {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  });
+
+  const allSummaries = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    let safeWsId;
+    try {
+      safeWsId = validateWorkspaceId(entry.name);
+    } catch {
+      continue;
+    }
+    const sessionsDir = path.join(userCtx.cardsRoot, safeWsId, '.sessions');
+    const items = await readSessionsFromDir(sessionsDir, safeWsId, { includeArchived });
+    allSummaries.push(...items);
+  }
+
+  allSummaries.sort((a, b) => b.updatedAt - a.updatedAt);
+  const maxItems = Math.max(1, Math.min(200, Number(limit) || 50));
+  return allSummaries.slice(0, maxItems);
 }
 
 export async function createSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, options = {}) {
@@ -83,6 +125,7 @@ export async function createSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
     workspaceId: dirs.workspaceId,
     title: String(options.title || '写卡对话').slice(0, 80),
     status: 'idle',
+    archived: false,
     stepCount: 0,
     messages: [],
     steps: [],
@@ -99,13 +142,54 @@ export async function getSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, se
   const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(raw);
+    const data = JSON.parse(raw);
+    if (typeof data.archived !== 'boolean') {
+      data.archived = false;
+    }
+    return data;
   } catch (error) {
     if (error?.code === 'ENOENT') {
       throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
     }
     throw error;
   }
+}
+
+export async function updateSessionMeta(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch = {}) {
+  const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  let session;
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    session = JSON.parse(raw);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+    }
+    throw error;
+  }
+
+  let changed = false;
+  if (typeof patch.title === 'string') {
+    const trimmed = patch.title.trim();
+    if (!trimmed) {
+      throw new WorkspaceError('会话标题不能为空', 400, 'INVALID_TITLE');
+    }
+    session.title = trimmed.slice(0, 80);
+    changed = true;
+  }
+  if (typeof patch.archived === 'boolean') {
+    session.archived = patch.archived;
+    changed = true;
+  }
+  if (typeof session.archived !== 'boolean') {
+    session.archived = false;
+  }
+
+  if (changed) {
+    session.updatedAt = Date.now();
+    await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+  }
+  return session;
 }
 
 export async function persistSessionStep(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch = {}) {
@@ -123,6 +207,11 @@ export async function persistSessionStep(userCtx, workspaceId = DEFAULT_WORKSPAC
 
   if (typeof patch.title === 'string' && patch.title.trim()) {
     session.title = patch.title.trim().slice(0, 80);
+  }
+  if (typeof patch.archived === 'boolean') {
+    session.archived = patch.archived;
+  } else if (typeof session.archived !== 'boolean') {
+    session.archived = false;
   }
   if (typeof patch.status === 'string') {
     session.status = patch.status;

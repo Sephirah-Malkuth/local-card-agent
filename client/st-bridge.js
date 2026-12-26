@@ -1,3 +1,5 @@
+import { toUpstreamLlmParams } from '../shared/constants.js';
+
 /**
  * Defensive capability-probing adapter for SillyTavern 1.19+ frontend APIs.
  * Redlines:
@@ -201,6 +203,9 @@ export function listExtensionPrompts() {
  * Builds an ST-compatible `/api/backends/chat-completions/generate` payload
  * from the active ST Chat Completion settings.
  * Strictly omits `dryRun`, `type: 'quiet'`, `tools`, and `response_format`.
+ * Strictly omits optional inference parameters (`temperature`, `top_p`, `max_tokens`,
+ * `presence_penalty`, `frequency_penalty`, `reasoning_effort`) unless explicitly provided
+ * as non-empty overrides by the user.
  */
 export function buildStGeneratePayload(messages, overrides = {}) {
   const mainApi = getMainApi();
@@ -219,8 +224,12 @@ export function buildStGeneratePayload(messages, overrides = {}) {
   const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
   const model = String(oai[modelKey] || oai.model || '').trim();
 
-  const maxTokensRaw = Number(overrides.maxTokens ?? oai.openai_max_tokens);
-  const maxTokens = Number.isFinite(maxTokensRaw) && maxTokensRaw > 0 ? Math.floor(maxTokensRaw) : 4096;
+  // Respect Anthropic Opus 4.7+ / Fable / Mythos sampling restriction (D3 §4.2)
+  const disableSampling = source === 'claude' && CLAUDE_NO_SAMPLING_RE.test(model);
+  const explicitParams = toUpstreamLlmParams(overrides, {
+    disableSampling,
+    omitTopP: source === 'claude',
+  });
 
   const payload = {
     messages: messages.map((m) => ({
@@ -229,22 +238,9 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     })),
     model,
     chat_completion_source: source,
-    max_tokens: maxTokens,
     stream: true,
+    ...explicitParams,
   };
-
-  // Respect Anthropic Opus 4.7+ / Fable / Mythos sampling restriction (D3 §4.2)
-  const disableSampling = source === 'claude' && CLAUDE_NO_SAMPLING_RE.test(model);
-  if (!disableSampling) {
-    const temp = Number(oai.temp_openai);
-    if (Number.isFinite(temp)) {
-      payload.temperature = temp;
-    }
-    const topP = Number(oai.top_p_openai);
-    if (Number.isFinite(topP) && source !== 'claude') {
-      payload.top_p = topP;
-    }
-  }
 
   if (source === 'custom' && typeof oai.custom_url === 'string' && oai.custom_url.trim()) {
     payload.custom_url = oai.custom_url.trim();
@@ -277,9 +273,6 @@ export function buildStGeneratePayload(messages, overrides = {}) {
   }
   if (typeof oai.show_thoughts === 'boolean') {
     payload.show_thoughts = oai.show_thoughts;
-  }
-  if (typeof oai.reasoning_effort === 'string' && oai.reasoning_effort) {
-    payload.reasoning_effort = oai.reasoning_effort;
   }
 
   return payload;

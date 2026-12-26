@@ -1,4 +1,4 @@
-import { PLUGIN_ID, PLUGIN_VERSION } from '../shared/constants.js';
+import { PLUGIN_ID, PLUGIN_VERSION, pickExplicitLlmParams } from '../shared/constants.js';
 import { getSettings } from './storage.js';
 import {
   getActivePresetName,
@@ -313,9 +313,10 @@ export function createDiagnosticsCollector() {
           ? {
               model: activeCustom.model || null,
               origin: sanitizeUrlToOrigin(activeCustom.baseUrl),
-              maxTokens: activeCustom.maxTokens || null,
+              explicitParamKeys: Object.keys(pickExplicitLlmParams(activeCustom.params)),
             }
           : null,
+        stExplicitParamKeys: Object.keys(pickExplicitLlmParams(settings.stParams)),
         selectedPresetPromptCount: checkedPresetEntries.length,
         selectedPresetEntriesMeta: checkedPresetEntries,
         selectedExtensionPromptMeta: checkedExtPrompts,

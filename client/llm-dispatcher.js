@@ -2,6 +2,7 @@ import {
   API_BASE,
   CHANNEL_MODES,
   DEFAULT_LIMITS,
+  pickExplicitLlmParams,
 } from '../shared/constants.js';
 import { PROTOCOL_MARKERS, createSentinelScanner } from '../shared/tool-protocol.js';
 import { buildSseSkeleton } from './diagnostics.js';
@@ -287,6 +288,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
   async function runCompletion({
     channel = CHANNEL_MODES.ST,
     profile = null,
+    stParams = null,
     messages = [],
     onDelta,
     onReasoning,
@@ -322,23 +324,26 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
           if (!profile || !profile.baseUrl || !profile.model) {
             throw new Error('请先在设置面板中配置完整的自定义 API（Base URL 与模型名）。');
           }
+          const explicitParams = pickExplicitLlmParams(
+            profile.params && typeof profile.params === 'object' ? profile.params : profile,
+          );
+          const customBody = {
+            baseUrl: profile.baseUrl,
+            apiKey: profile.apiKey || '',
+            model: profile.model,
+            messages,
+            ...explicitParams,
+          };
           response = await doFetch(endpoint, {
             method: 'POST',
             headers: getRequestHeadersSafe(),
-            body: JSON.stringify({
-              baseUrl: profile.baseUrl,
-              apiKey: profile.apiKey || '',
-              model: profile.model,
-              messages,
-              temperature: profile.temperature,
-              topP: profile.topP,
-              maxTokens: profile.maxTokens,
-            }),
+            body: JSON.stringify(customBody),
             signal: internalController.signal,
           });
         } else {
-          // ST-compatible channel: strictly NO dryRun, NO type:'quiet', NO body.tools
-          const payload = buildStGeneratePayload(messages);
+          // ST-compatible channel: strictly NO dryRun, NO type:'quiet', NO body.tools,
+          // and NO default inference overrides unless explicitly set by user.
+          const payload = buildStGeneratePayload(messages, stParams || {});
           response = await doFetch(endpoint, {
             method: 'POST',
             headers: getRequestHeadersSafe(),

@@ -3,16 +3,31 @@ import {
   createSession,
   deleteSession,
   getSession,
+  listAllRecentSessions,
   listSessions,
   persistSessionStep,
+  updateSessionMeta,
 } from '../session-store.mjs';
+
+function parseBoolQuery(val) {
+  const s = String(val ?? '').trim().toLowerCase();
+  return s === '1' || s === 'true' || s === 'yes';
+}
 
 export function registerSessionRoutes(router) {
   router.get('/sessions', async (req, res, next) => {
     try {
+      const scope = String(req.query?.scope || '').trim().toLowerCase();
+      const includeArchived = parseBoolQuery(req.query?.includeArchived);
+      if (scope === 'all') {
+        const limit = Number(req.query?.limit) || 50;
+        const sessions = await listAllRecentSessions(req.lcaUser, { includeArchived, limit });
+        res.json({ ok: true, scope: 'all', includeArchived, sessions });
+        return;
+      }
       const workspaceId = req.query?.workspaceId || DEFAULT_WORKSPACE_ID;
-      const sessions = await listSessions(req.lcaUser, workspaceId);
-      res.json({ ok: true, workspaceId, sessions });
+      const sessions = await listSessions(req.lcaUser, workspaceId, { includeArchived });
+      res.json({ ok: true, workspaceId, includeArchived, sessions });
     } catch (error) {
       next(error);
     }
@@ -39,6 +54,26 @@ export function registerSessionRoutes(router) {
       next(error);
     }
   });
+
+  const handleMetaUpdate = async (req, res, next) => {
+    try {
+      const workspaceId = req.body?.workspaceId || req.query?.workspaceId || DEFAULT_WORKSPACE_ID;
+      const session = await updateSessionMeta(
+        req.lcaUser,
+        workspaceId,
+        req.params.sessionId,
+        req.body || {},
+      );
+      res.json({ ok: true, session });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  if (typeof router.patch === 'function') {
+    router.patch('/sessions/:sessionId', handleMetaUpdate);
+  }
+  router.post('/sessions/:sessionId/meta', handleMetaUpdate);
 
   router.post('/sessions/:sessionId/step', async (req, res, next) => {
     try {

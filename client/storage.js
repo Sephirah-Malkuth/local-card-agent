@@ -1,18 +1,24 @@
 import {
   CHANNEL_MODES,
   DEFAULT_LIMITS,
+  DEFAULT_LLM_PARAMS,
   DEFAULT_WORKSPACE_ID,
   PERMISSION_MODES,
   STORAGE_KEYS,
   WINDOW_MODES,
+  normalizeLlmParams,
+  pickExplicitLlmParams,
 } from '../shared/constants.js';
-import { getContextSafe, getLibsSafe } from './st-bridge.js';
+import { getChatCompletionSettings, getContextSafe, getLibsSafe } from './st-bridge.js';
+
+const MAX_CACHED_MODELS = 200;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   onboardingCompleted: false,
   channel: CHANNEL_MODES.ST,
+  stParams: { ...DEFAULT_LLM_PARAMS },
   activeCustomProfileId: '',
-  customProfiles: [], // [{ id, name, baseUrl, model, temperature, topP, maxTokens }] — NEVER stores apiKey!
+  customProfiles: [], // [{ id, name, baseUrl, model, fetchedModelsCache, params }] — NEVER stores apiKey!
   selectedPresetPromptIds: [],
   selectedExtensionPromptKeys: [],
   entries: {
@@ -26,6 +32,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   customConcurrency: DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
   activeWorkspaceId: DEFAULT_WORKSPACE_ID,
   activeSessionId: '',
+  homeSessionsCollapsed: false,
+  showArchivedSessions: false,
+  sidebarCollapsed: false,
 });
 
 const DEFAULT_ORB_PLACEMENT = Object.freeze({
@@ -48,6 +57,36 @@ function getLocalStorageSafe() {
   } catch {
     return null;
   }
+}
+
+function sanitizeFetchedModelsCache(models) {
+  if (!Array.isArray(models)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of models) {
+    const id = typeof item === 'string'
+      ? item.trim()
+      : (item && typeof item === 'object' ? String(item.id || '').trim() : '');
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_CACHED_MODELS) break;
+  }
+  return out;
+}
+
+function normalizeCustomProfileMeta(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const id = String(src.id || '').trim() || `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const rawParams = src.params && typeof src.params === 'object' ? src.params : src;
+  return {
+    id,
+    name: String(src.name || '自定义方案').trim().slice(0, 60) || '自定义方案',
+    baseUrl: String(src.baseUrl || '').trim(),
+    model: String(src.model || '').trim(),
+    fetchedModelsCache: sanitizeFetchedModelsCache(src.fetchedModelsCache),
+    params: normalizeLlmParams(rawParams),
+  };
 }
 
 /**
@@ -82,14 +121,17 @@ export function getSettings() {
   } else {
     target.entries = { ...defaults.entries, ...target.entries };
   }
+
+  target.stParams = normalizeLlmParams(target.stParams);
+  target.homeSessionsCollapsed = Boolean(target.homeSessionsCollapsed);
+  target.showArchivedSessions = Boolean(target.showArchivedSessions);
+  target.sidebarCollapsed = Boolean(target.sidebarCollapsed);
+
   if (!Array.isArray(target.customProfiles)) {
     target.customProfiles = [];
   } else {
-    // Hard invariant: strip any apiKey field before saving to ST extensionSettings
-    target.customProfiles = target.customProfiles.map((p) => {
-      const { apiKey: _stripped, ...rest } = p || {};
-      return rest;
-    });
+    // Hard invariant: strip any apiKey field & normalize params before saving to ST extensionSettings
+    target.customProfiles = target.customProfiles.map((p) => normalizeCustomProfileMeta(p));
   }
   if (!Array.isArray(target.selectedPresetPromptIds)) {
     target.selectedPresetPromptIds = [];
@@ -121,7 +163,14 @@ export function saveSettings() {
 
 export function updateSettings(patch) {
   const settings = getSettings();
-  Object.assign(settings, patch);
+  const safePatch = { ...(patch || {}) };
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'stParams')) {
+    safePatch.stParams = normalizeLlmParams(safePatch.stParams);
+  }
+  if (Array.isArray(safePatch.customProfiles)) {
+    safePatch.customProfiles = safePatch.customProfiles.map((p) => normalizeCustomProfileMeta(p));
+  }
+  Object.assign(settings, safePatch);
   saveSettings();
   return settings;
 }
@@ -190,27 +239,56 @@ export function getActiveCustomProfile() {
   if (!profile) return null;
   return {
     ...profile,
+    params: normalizeLlmParams(profile.params),
     apiKey: getProfileApiKey(profile.id),
+  };
+}
+
+export function getActiveApiSchemeSummary() {
+  const settings = getSettings();
+  if (settings.channel === CHANNEL_MODES.CUSTOM) {
+    const prof = getActiveCustomProfile();
+    const explicitCount = prof ? Object.keys(pickExplicitLlmParams(prof.params)).length : 0;
+    return {
+      channel: CHANNEL_MODES.CUSTOM,
+      isCustom: true,
+      profileId: prof?.id || '',
+      label: prof ? `独立:${prof.name}` : '自定义API（未配置）',
+      name: prof?.name || '自定义 API',
+      model: prof?.model || '未填模型',
+      hasKey: Boolean(prof?.apiKey),
+      explicitParamCount: explicitCount,
+    };
+  }
+  const oai = getChatCompletionSettings();
+  const source = oai?.chat_completion_source || 'openai';
+  const explicitCount = Object.keys(pickExplicitLlmParams(settings.stParams)).length;
+  return {
+    channel: CHANNEL_MODES.ST,
+    isCustom: false,
+    profileId: 'st',
+    label: '酒馆同款',
+    name: '复用酒馆同款 API',
+    model: source,
+    hasKey: true,
+    explicitParamCount: explicitCount,
   };
 }
 
 export function upsertCustomProfile(profileInput) {
   const settings = getSettings();
   const id = profileInput.id || `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const existing = settings.customProfiles.find((p) => p.id === id) || null;
+  const rawParams = profileInput.params !== undefined ? profileInput.params : profileInput;
   const meta = {
     id,
-    name: String(profileInput.name || '自定义模型').trim().slice(0, 60),
+    name: String(profileInput.name || '自定义方案').trim().slice(0, 60) || '自定义方案',
     baseUrl: String(profileInput.baseUrl || '').trim(),
     model: String(profileInput.model || '').trim(),
-    temperature: profileInput.temperature === '' || profileInput.temperature == null
-      ? null
-      : Number(profileInput.temperature),
-    topP: profileInput.topP === '' || profileInput.topP == null
-      ? null
-      : Number(profileInput.topP),
-    maxTokens: profileInput.maxTokens === '' || profileInput.maxTokens == null
-      ? 4096
-      : Math.max(64, Math.floor(Number(profileInput.maxTokens) || 4096)),
+    fetchedModelsCache: profileInput.fetchedModelsCache !== undefined
+      ? sanitizeFetchedModelsCache(profileInput.fetchedModelsCache)
+      : (existing ? sanitizeFetchedModelsCache(existing.fetchedModelsCache) : []),
+    params: normalizeLlmParams(rawParams),
   };
 
   const idx = settings.customProfiles.findIndex((p) => p.id === id);
@@ -228,6 +306,34 @@ export function upsertCustomProfile(profileInput) {
     setProfileApiKey(id, profileInput.apiKey);
   }
   return meta;
+}
+
+export function duplicateCustomProfile(profileId) {
+  const settings = getSettings();
+  const source = settings.customProfiles.find((p) => p.id === profileId);
+  if (!source) return null;
+  const sourceKey = getProfileApiKey(source.id);
+  const baseName = source.name.replace(/\s*\(副本(?:\s*\d+)?\)$/, '');
+  const copy = upsertCustomProfile({
+    name: `${baseName} (副本)`.slice(0, 60),
+    baseUrl: source.baseUrl,
+    model: source.model,
+    fetchedModelsCache: source.fetchedModelsCache,
+    params: { ...source.params },
+    apiKey: sourceKey,
+  });
+  return copy;
+}
+
+export function updateProfileFetchedModels(profileId, models) {
+  if (!profileId) return [];
+  const settings = getSettings();
+  const target = settings.customProfiles.find((p) => p.id === profileId);
+  const cleaned = sanitizeFetchedModelsCache(models);
+  if (!target) return cleaned;
+  target.fetchedModelsCache = cleaned;
+  saveSettings();
+  return cleaned;
 }
 
 export function removeCustomProfile(profileId) {
@@ -264,11 +370,12 @@ export function importLocalConfigBundle(jsonText) {
   }
   const incoming = parsed.settings;
   const safeProfiles = Array.isArray(incoming.customProfiles)
-    ? incoming.customProfiles.map(({ apiKey: _drop, ...rest }) => rest)
+    ? incoming.customProfiles.map((p) => normalizeCustomProfileMeta(p))
     : [];
 
   updateSettings({
     channel: incoming.channel === CHANNEL_MODES.CUSTOM ? CHANNEL_MODES.CUSTOM : CHANNEL_MODES.ST,
+    stParams: normalizeLlmParams(incoming.stParams),
     activeCustomProfileId: String(incoming.activeCustomProfileId || ''),
     customProfiles: safeProfiles,
     selectedPresetPromptIds: Array.isArray(incoming.selectedPresetPromptIds)
@@ -288,6 +395,16 @@ export function importLocalConfigBundle(jsonText) {
       DEFAULT_LIMITS.MIN_AGENT_STEPS,
       Math.min(DEFAULT_LIMITS.MAX_ALLOWED_AGENT_STEPS, Number(incoming.maxSteps) || DEFAULT_LIMITS.MAX_AGENT_STEPS),
     ),
+    customConcurrency: Math.max(
+      1,
+      Math.min(
+        DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY,
+        Number(incoming.customConcurrency) || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
+      ),
+    ),
+    homeSessionsCollapsed: Boolean(incoming.homeSessionsCollapsed),
+    showArchivedSessions: Boolean(incoming.showArchivedSessions),
+    sidebarCollapsed: Boolean(incoming.sidebarCollapsed),
   });
 
   if (parsed.localSecrets?.apiKeys && typeof parsed.localSecrets.apiKeys === 'object') {

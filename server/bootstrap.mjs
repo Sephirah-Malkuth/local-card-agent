@@ -5,6 +5,7 @@ import { registerHealthRoutes } from './routes/health.mjs';
 import { registerSessionRoutes } from './routes/sessions.mjs';
 import { registerToolRoutes } from './routes/tools.mjs';
 import { registerLlmRoutes } from './routes/llm.mjs';
+import { registerWorkspaceRoutes } from './routes/workspaces.mjs';
 
 function readJsonBodyFallback(req) {
   return new Promise((resolve, reject) => {
@@ -95,6 +96,7 @@ export async function init(router) {
   router.use(requireUserContextMiddleware);
 
   registerHealthRoutes(router);
+  registerWorkspaceRoutes(router);
   registerSessionRoutes(router);
   registerToolRoutes(router);
   registerLlmRoutes(router);

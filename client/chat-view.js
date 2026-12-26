@@ -8,6 +8,7 @@ import {
   parseAssistantTurn,
 } from '../shared/tool-protocol.js';
 import { getLibsSafe } from './st-bridge.js';
+import { updateSettings } from './storage.js';
 
 let showdownConverter = null;
 
@@ -121,9 +122,12 @@ export function createChatView(container, {
   getSettings,
   getHealth,
   onOpenSettings,
+  onBackHome,
+  onSessionArchived,
+  onSessionMutated,
 }) {
-  let sessions = [];
   let activeSession = null;
+  let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let atPopoverOpen = false;
   let atPopoverMode = 'root'; // 'root' | 'files'
@@ -144,22 +148,29 @@ export function createChatView(container, {
   const toolbarLeft = document.createElement('div');
   toolbarLeft.className = 'lca-chat-toolbar-left';
 
-  const sessionSelect = document.createElement('select');
-  sessionSelect.className = 'lca-select lca-session-select';
-  sessionSelect.setAttribute('aria-label', '选择对话会话');
+  const backHomeBtn = document.createElement('button');
+  backHomeBtn.type = 'button';
+  backHomeBtn.className = 'lca-btn is-sm';
+  backHomeBtn.textContent = '‹ 首页';
+  backHomeBtn.title = '返回工作台首页';
+
+  const sessionTitleEl = document.createElement('span');
+  sessionTitleEl.className = 'lca-chat-session-title';
+  sessionTitleEl.textContent = '写卡对话';
 
   const workspacePill = document.createElement('span');
   workspacePill.className = 'lca-pill';
-  workspacePill.textContent = DEFAULT_WORKSPACE_ID;
+  workspacePill.textContent = activeWorkspaceId;
 
-  toolbarLeft.append(sessionSelect, workspacePill);
+  toolbarLeft.append(backHomeBtn, sessionTitleEl, workspacePill);
 
-  const newSessionBtn = document.createElement('button');
-  newSessionBtn.type = 'button';
-  newSessionBtn.className = 'lca-btn is-sm';
-  newSessionBtn.textContent = '+ 新会话';
+  const archiveBtn = document.createElement('button');
+  archiveBtn.type = 'button';
+  archiveBtn.className = 'lca-btn is-sm';
+  archiveBtn.textContent = '归档关闭';
+  archiveBtn.title = '归档并关闭当前会话（可在首页「含已归档」中找回）';
 
-  toolbar.append(toolbarLeft, newSessionBtn);
+  toolbar.append(toolbarLeft, archiveBtn);
 
   const resumeBanner = document.createElement('div');
   resumeBanner.className = 'lca-resume-banner';
@@ -212,7 +223,15 @@ export function createChatView(container, {
   container.append(toolbar, resumeBanner, messagesEl, composerWrap);
 
   function getWorkspaceId() {
-    return getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+    return activeSession?.workspaceId || activeWorkspaceId || getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+  }
+
+  function syncToolbarMeta() {
+    const ws = getWorkspaceId();
+    workspacePill.textContent = ws;
+    sessionTitleEl.textContent = activeSession?.title || '写卡对话';
+    archiveBtn.textContent = activeSession?.archived ? '恢复活跃' : '归档关闭';
+    archiveBtn.disabled = !activeSession || agentRunner.isRunning();
   }
 
   function isNearBottom() {
@@ -236,8 +255,8 @@ export function createChatView(container, {
     sendBtn.classList.toggle('is-stop', running);
     sendBtn.textContent = running ? '停止' : '发送';
     sendBtn.disabled = false;
-    sessionSelect.disabled = running;
-    newSessionBtn.disabled = running;
+    backHomeBtn.disabled = running;
+    syncToolbarMeta();
   }
 
   function updateResumeBanner() {
@@ -669,71 +688,102 @@ export function createChatView(container, {
           throttleTimer = null;
         }
         pendingStreamText = null;
+        syncToolbarMeta();
         renderSessionMessages();
-        refreshSessionList();
+        onSessionMutated?.();
       },
       onAborted: () => {
+        syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice('已停止当前生成，进度已落盘，随时可点击上方【继续执行】续接。');
         updateResumeBanner();
+        onSessionMutated?.();
       },
       onMaxStepsReached: ({ maxSteps }) => {
+        syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice(`已达到单次任务步数上限（${maxSteps} 步），可点击上方【继续执行】推进后续步骤。`);
         updateResumeBanner();
+        onSessionMutated?.();
       },
       onError: (err) => {
+        syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice(`执行出错：${err?.message || err}`, true);
         updateResumeBanner();
+        onSessionMutated?.();
       },
     };
   }
 
-  async function refreshSessionList(selectId = null) {
-    const ws = getWorkspaceId();
-    workspacePill.textContent = ws;
-    try {
-      const resp = await apiClient.listSessions(ws);
-      sessions = resp?.sessions || [];
-    } catch {
-      sessions = [];
-    }
-
-    sessionSelect.innerHTML = '';
-    for (const s of sessions) {
-      const opt = document.createElement('option');
-      opt.value = s.id;
-      opt.textContent = `${s.title} (${s.messageCount || 0})`;
-      sessionSelect.appendChild(opt);
-    }
-
-    const desiredId = selectId || activeSession?.id || sessions[0]?.id;
-    if (desiredId) {
-      sessionSelect.value = desiredId;
-    }
-  }
-
-  async function ensureActiveSession() {
+  async function ensureActiveSession(opts = {}) {
     const health = getHealth?.();
     if (!health?.ok) {
+      syncToolbarMeta();
       return null;
     }
-    const ws = getWorkspaceId();
-    if (activeSession && activeSession.workspaceId === ws) {
+
+    const ws = opts.workspaceId || getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+    activeWorkspaceId = ws;
+
+    if (opts.createNew) {
+      const resp = await apiClient.createSession(ws, opts.title || '写卡对话');
+      activeSession = resp.session;
+      updateSettings({ activeWorkspaceId: ws, activeSessionId: activeSession.id });
+      syncToolbarMeta();
+      renderSessionMessages();
+      updateResumeBanner();
+      onSessionMutated?.();
       return activeSession;
     }
 
-    await refreshSessionList();
-    if (sessions.length > 0) {
-      const resp = await apiClient.getSession(ws, sessions[0].id);
+    if (opts.sessionId) {
+      try {
+        const resp = await apiClient.getSession(ws, opts.sessionId);
+        activeSession = resp.session;
+        updateSettings({ activeWorkspaceId: ws, activeSessionId: activeSession.id });
+        syncToolbarMeta();
+        renderSessionMessages();
+        updateResumeBanner();
+        return activeSession;
+      } catch {
+        // Fallback below if session no longer exists
+      }
+    }
+
+    if (activeSession && activeSession.workspaceId === ws) {
+      syncToolbarMeta();
+      return activeSession;
+    }
+
+    const settings = getSettings();
+    if (settings?.activeSessionId) {
+      try {
+        const resp = await apiClient.getSession(ws, settings.activeSessionId);
+        if (resp?.session && !resp.session.archived) {
+          activeSession = resp.session;
+          syncToolbarMeta();
+          renderSessionMessages();
+          updateResumeBanner();
+          return activeSession;
+        }
+      } catch {
+        // ignore missing saved activeSessionId
+      }
+    }
+
+    const listResp = await apiClient.listSessions(ws, { includeArchived: false }).catch(() => ({ sessions: [] }));
+    const available = listResp?.sessions || [];
+    if (available.length > 0) {
+      const resp = await apiClient.getSession(ws, available[0].id);
       activeSession = resp.session;
     } else {
       const resp = await apiClient.createSession(ws, '写卡对话');
       activeSession = resp.session;
-      await refreshSessionList(activeSession.id);
+      onSessionMutated?.();
     }
-    sessionSelect.value = activeSession.id;
+    updateSettings({ activeWorkspaceId: ws, activeSessionId: activeSession.id });
+    syncToolbarMeta();
     renderSessionMessages();
     updateResumeBanner();
     return activeSession;
@@ -828,38 +878,36 @@ export function createChatView(container, {
     }
   });
 
-  newSessionBtn.addEventListener('click', async () => {
+  backHomeBtn.addEventListener('click', () => {
     if (agentRunner.isRunning()) return;
-    try {
-      const resp = await apiClient.createSession(getWorkspaceId(), '写卡对话');
-      activeSession = resp.session;
-      await refreshSessionList(activeSession.id);
-      renderSessionMessages();
-      updateResumeBanner();
-      textarea.focus();
-    } catch (err) {
-      appendSystemNotice(`创建新会话失败：${err.message}`, true);
-    }
+    onBackHome?.();
   });
 
-  sessionSelect.addEventListener('change', async () => {
-    if (agentRunner.isRunning()) return;
-    const id = sessionSelect.value;
-    if (!id) return;
+  archiveBtn.addEventListener('click', async () => {
+    if (!activeSession || agentRunner.isRunning()) return;
+    const nextArchived = !activeSession.archived;
     try {
-      const resp = await apiClient.getSession(getWorkspaceId(), id);
+      const resp = await apiClient.updateSessionMeta(getWorkspaceId(), activeSession.id, {
+        archived: nextArchived,
+      });
       activeSession = resp.session;
-      renderSessionMessages();
-      updateResumeBanner();
+      onSessionMutated?.();
+      if (nextArchived) {
+        updateSettings({ activeSessionId: '' });
+        onSessionArchived?.(activeSession);
+      } else {
+        syncToolbarMeta();
+        appendSystemNotice('已恢复该会话为活跃状态。');
+      }
     } catch (err) {
-      appendSystemNotice(`切换会话失败：${err.message}`, true);
+      appendSystemNotice(`操作失败：${err.message}`, true);
     }
   });
 
   return {
-    async activate() {
+    async activate(opts = {}) {
       updateSendButtonState();
-      await ensureActiveSession();
+      await ensureActiveSession(opts);
     },
     getActiveSessionMeta() {
       if (!activeSession) return null;

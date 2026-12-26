@@ -175,7 +175,7 @@ export function renderOnboardingView(container, {
         const p1Note = document.createElement('div');
         p1Note.className = 'lca-callout';
         p1Note.textContent =
-          '当前为 Phase 1 骨架与兼容态引擎阶段：你可以直接跳过拉取，先在用户隔离沙箱工作区（_sandbox）完成多轮读写与破限穿透实测；一键拉取官方 TW 与正式卡库将在 Phase 2 接入。';
+          '当前为 Phase 1.5（AGY 首页 + 多方案 API 引擎）阶段：你可以先跳过拉取，在首页与用户隔离工作区中体验会话管理、多方案 API 与破限穿透；一键拉取官方 TW 与正式卡库回写将在 Phase 2 接入。';
         card.appendChild(p1Note);
       }
 
@@ -283,7 +283,7 @@ export function renderOnboardingView(container, {
       const doneBtn = document.createElement('button');
       doneBtn.type = 'button';
       doneBtn.className = 'lca-btn is-primary';
-      doneBtn.textContent = '开始写卡对话';
+      doneBtn.textContent = '进入写卡首页';
       doneBtn.addEventListener('click', () => {
         updateSettings({ onboardingCompleted: true });
         onFinishOnboarding();

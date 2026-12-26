@@ -1,17 +1,20 @@
 import {
-  CHANNEL_MODES,
+  DEFAULT_WORKSPACE_ID,
   PLUGIN_DISPLAY_NAME,
   WINDOW_MODES,
 } from '../shared/constants.js';
 import * as apiClient from './api-client.js';
 import { createAgentRunner } from './agent-runner.js';
+import { createCardLibraryView } from './card-library-view.js';
 import { createChatView } from './chat-view.js';
 import { createDiagnosticsCollector } from './diagnostics.js';
 import { createCommandRegistry, createEntryManager } from './entries.js';
+import { createHomeView } from './home-view.js';
 import { createLlmDispatcher } from './llm-dispatcher.js';
 import { renderOnboardingView } from './onboarding.js';
 import { renderSettingsPanel } from './settings-panel.js';
 import {
+  getActiveApiSchemeSummary,
   getActiveCustomProfile,
   getSettings,
   updateSettings,
@@ -27,12 +30,14 @@ const WINDOW_LABELS = {
 
 export function createWorkbench() {
   let isOpen = false;
-  let activeView = 'chat'; // 'onboarding' | 'chat' | 'settings'
+  let activeView = 'home'; // 'onboarding' | 'home' | 'library' | 'chat' | 'settings'
   let health = null;
   let healthError = '';
+  let activeViewInstance = null;
   let chatViewInstance = null;
   let onboardingInstance = null;
   let lastKnownSessionMeta = null;
+  let sidebarSessions = [];
   const disposers = [];
 
   const diagnostics = createDiagnosticsCollector();
@@ -99,6 +104,18 @@ export function createWorkbench() {
   const headerActions = document.createElement('div');
   headerActions.className = 'lca-header-actions';
 
+  const sidebarToggleBtn = document.createElement('button');
+  sidebarToggleBtn.type = 'button';
+  sidebarToggleBtn.className = 'lca-icon-btn lca-wide-only';
+  sidebarToggleBtn.title = '折叠 / 展开左侧边栏（宽屏）';
+  sidebarToggleBtn.textContent = '侧栏';
+
+  const homeBtn = document.createElement('button');
+  homeBtn.type = 'button';
+  homeBtn.className = 'lca-icon-btn';
+  homeBtn.title = '返回工作台首页';
+  homeBtn.textContent = '首页';
+
   const modeBtn = document.createElement('button');
   modeBtn.type = 'button';
   modeBtn.className = 'lca-icon-btn';
@@ -117,11 +134,25 @@ export function createWorkbench() {
   closeBtn.setAttribute('aria-label', '收起工作台');
   closeBtn.textContent = '✕';
 
-  headerActions.append(modeBtn, settingsBtn, closeBtn);
+  headerActions.append(sidebarToggleBtn, homeBtn, modeBtn, settingsBtn, closeBtn);
   header.append(headerLeft, headerActions);
 
+  // Body layout: optional wide-screen collapsible AGY sidebar + main view pane
   const body = document.createElement('div');
   body.className = 'lca-body';
+
+  const layout = document.createElement('div');
+  layout.className = 'lca-layout';
+
+  const sidebar = document.createElement('aside');
+  sidebar.className = 'lca-sidebar';
+  sidebar.setAttribute('aria-label', '工作台侧栏导航');
+
+  const mainPane = document.createElement('div');
+  mainPane.className = 'lca-main-pane';
+
+  layout.append(sidebar, mainPane);
+  body.appendChild(layout);
 
   shell.append(header, body);
   document.body.append(backdrop, shell);
@@ -135,19 +166,116 @@ export function createWorkbench() {
   const commandRegistry = createCommandRegistry();
   const entries = createEntryManager(commandRegistry, { getSettings });
 
+  function renderSidebar() {
+    const settings = getSettings();
+    const shouldHideSidebar = activeView === 'onboarding' || Boolean(settings.sidebarCollapsed);
+    sidebar.classList.toggle('is-collapsed', shouldHideSidebar);
+    sidebarToggleBtn.classList.toggle('is-active', !shouldHideSidebar);
+    sidebarToggleBtn.style.display = activeView === 'onboarding' ? 'none' : '';
+
+    if (shouldHideSidebar) return;
+
+    sidebar.innerHTML = '';
+
+    const navGroup = document.createElement('div');
+    navGroup.className = 'lca-sidebar-nav';
+
+    const navItems = [
+      { id: 'home', label: '首页总览', onClick: () => showView('home') },
+      { id: 'library', label: '卡库与工作区', onClick: () => showView('library') },
+      { id: 'chat', label: '写卡对话', onClick: () => showView('chat') },
+      { id: 'settings', label: '设置与诊断', onClick: () => showView('settings') },
+    ];
+    for (const item of navItems) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `lca-sidebar-nav-btn ${activeView === item.id ? 'is-active' : ''}`;
+      btn.textContent = item.label;
+      btn.addEventListener('click', item.onClick);
+      navGroup.appendChild(btn);
+    }
+    sidebar.appendChild(navGroup);
+
+    // Collapsible recent sessions block in sidebar
+    const sessionsWrap = document.createElement('div');
+    sessionsWrap.className = 'lca-sidebar-sessions';
+
+    const sessHead = document.createElement('div');
+    sessHead.className = 'lca-sidebar-sessions-head';
+    const sessTitle = document.createElement('span');
+    sessTitle.textContent = `最近会话 (${sidebarSessions.length})`;
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'lca-btn is-sm';
+    newBtn.textContent = '+';
+    newBtn.title = '新建写卡会话';
+    newBtn.disabled = !health?.ok;
+    newBtn.addEventListener('click', () => {
+      const ws = getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+      showView('chat', { workspaceId: ws, createNew: true });
+    });
+    sessHead.append(sessTitle, newBtn);
+    sessionsWrap.appendChild(sessHead);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'lca-sidebar-session-list';
+    if (sidebarSessions.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'lca-muted';
+      empty.style.padding = '6px 8px';
+      empty.textContent = '暂无活跃会话';
+      listEl.appendChild(empty);
+    } else {
+      const activeSessId = settings.activeSessionId;
+      for (const s of sidebarSessions.slice(0, 20)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `lca-sidebar-session-btn ${activeView === 'chat' && s.id === activeSessId ? 'is-active' : ''}`;
+        const t = document.createElement('span');
+        t.className = 'lca-sidebar-session-title';
+        t.textContent = s.title || '未命名会话';
+        const m = document.createElement('span');
+        m.className = 'lca-muted';
+        m.textContent = s.workspaceId;
+        btn.append(t, m);
+        btn.addEventListener('click', () => {
+          showView('chat', { workspaceId: s.workspaceId, sessionId: s.id });
+        });
+        listEl.appendChild(btn);
+      }
+    }
+    sessionsWrap.appendChild(listEl);
+    sidebar.appendChild(sessionsWrap);
+  }
+
+  async function refreshSidebarSessions() {
+    if (!health?.ok) {
+      sidebarSessions = [];
+      renderSidebar();
+      return;
+    }
+    try {
+      const resp = await apiClient.listAllSessions({ includeArchived: false, limit: 25 });
+      sidebarSessions = resp?.sessions || [];
+    } catch {
+      sidebarSessions = [];
+    }
+    renderSidebar();
+  }
+
   function refreshHeaderMeta() {
     const settings = getSettings();
-    const isCustom = settings.channel === CHANNEL_MODES.CUSTOM;
-    const customProf = isCustom ? getActiveCustomProfile() : null;
-    channelBadge.textContent = isCustom
-      ? (customProf?.name ? `独立:${customProf.name}` : '自定义API')
-      : '酒馆同款';
+    const scheme = getActiveApiSchemeSummary();
+    channelBadge.textContent = scheme.label;
     modeBtn.textContent = WINDOW_LABELS[settings.windowMode] || '全屏';
     settingsBtn.classList.toggle('is-active', activeView === 'settings');
+    homeBtn.style.display = activeView === 'home' || activeView === 'onboarding' ? 'none' : '';
 
     brandDot.classList.remove('is-ok', 'is-err');
     if (health?.ok) brandDot.classList.add('is-ok');
     else if (healthError) brandDot.classList.add('is-err');
+
+    renderSidebar();
   }
 
   async function probeHealth() {
@@ -170,17 +298,21 @@ export function createWorkbench() {
       chatViewInstance.destroy();
       chatViewInstance = null;
     }
+    if (activeViewInstance && typeof activeViewInstance.destroy === 'function') {
+      activeViewInstance.destroy();
+    }
+    activeViewInstance = null;
     onboardingInstance = null;
-    body.innerHTML = '';
+    mainPane.innerHTML = '';
   }
 
-  async function showView(viewName) {
+  async function showView(viewName, viewOptions = {}) {
     activeView = viewName;
     unmountActiveView();
     refreshHeaderMeta();
 
     if (viewName === 'onboarding') {
-      onboardingInstance = renderOnboardingView(body, {
+      onboardingInstance = renderOnboardingView(mainPane, {
         health,
         healthError,
         onRecheckHealth: () => probeHealth(),
@@ -194,13 +326,47 @@ export function createWorkbench() {
           }
         },
         onOpenSettings: () => showView('settings'),
-        onFinishOnboarding: () => showView('chat'),
+        onFinishOnboarding: () => showView('home'),
       });
       return;
     }
 
+    if (viewName === 'home') {
+      const homeView = createHomeView(mainPane, {
+        apiClient,
+        getHealth: () => health,
+        onRecheckHealth: () => probeHealth(),
+        onOpenChat: ({ workspaceId, sessionId }) => showView('chat', { workspaceId, sessionId }),
+        onCreateNewChat: (workspaceId) => showView('chat', { workspaceId, createNew: true }),
+        onOpenLibrary: () => showView('library'),
+        onOpenSettings: () => showView('settings'),
+        onSessionMutated: () => refreshSidebarSessions(),
+      });
+      activeViewInstance = homeView;
+      await homeView.activate();
+      refreshSidebarSessions();
+      return;
+    }
+
+    if (viewName === 'library') {
+      const libraryView = createCardLibraryView(mainPane, {
+        apiClient,
+        getHealth: () => health,
+        onBackHome: () => showView('home'),
+        onOpenWorkspaceChat: (workspaceId, opts = {}) => showView('chat', {
+          workspaceId,
+          createNew: Boolean(opts.createNew),
+        }),
+        onWorkspaceChanged: () => refreshHeaderMeta(),
+      });
+      activeViewInstance = libraryView;
+      await libraryView.activate();
+      return;
+    }
+
     if (viewName === 'settings') {
-      renderSettingsPanel(body, {
+      renderSettingsPanel(mainPane, {
+        apiClient,
         health,
         diagnostics,
         buildDiagnosticBundle,
@@ -213,19 +379,26 @@ export function createWorkbench() {
         },
         onResetOrb: () => entries.resetOrb(),
         onReopenOnboarding: () => showView('onboarding'),
-        onBackToChat: () => showView('chat'),
+        onBackHome: () => showView('home'),
       });
       return;
     }
 
-    chatViewInstance = createChatView(body, {
+    chatViewInstance = createChatView(mainPane, {
       apiClient,
       agentRunner,
       getSettings,
       getHealth: () => health,
       onOpenSettings: () => showView('settings'),
+      onBackHome: () => showView('home'),
+      onSessionArchived: () => {
+        refreshSidebarSessions();
+        showView('home');
+      },
+      onSessionMutated: () => refreshSidebarSessions(),
     });
-    await chatViewInstance.activate();
+    await chatViewInstance.activate(viewOptions);
+    refreshSidebarSessions();
   }
 
   async function open(preferredView = null) {
@@ -240,7 +413,7 @@ export function createWorkbench() {
     await probeHealth();
 
     const targetView = preferredView
-      || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'chat');
+      || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'home');
     await showView(targetView);
   }
 
@@ -264,6 +437,15 @@ export function createWorkbench() {
   commandRegistry.register('orb.reset', () => entries.resetOrb());
 
   // Wire header controls
+  const onSidebarToggle = () => {
+    const next = !getSettings().sidebarCollapsed;
+    updateSettings({ sidebarCollapsed: next });
+    renderSidebar();
+  };
+  const onHomeClick = () => {
+    if (agentRunner.isRunning()) return;
+    showView('home');
+  };
   const onModeClick = () => {
     const current = getSettings().windowMode;
     const idx = WINDOW_CYCLE.indexOf(current);
@@ -274,7 +456,8 @@ export function createWorkbench() {
     refreshHeaderMeta();
   };
   const onSettingsClick = () => {
-    if (activeView === 'settings') showView('chat');
+    if (agentRunner.isRunning()) return;
+    if (activeView === 'settings') showView('home');
     else showView('settings');
   };
   const onCloseClick = () => close();
@@ -285,6 +468,8 @@ export function createWorkbench() {
     }
   };
 
+  sidebarToggleBtn.addEventListener('click', onSidebarToggle);
+  homeBtn.addEventListener('click', onHomeClick);
   modeBtn.addEventListener('click', onModeClick);
   settingsBtn.addEventListener('click', onSettingsClick);
   closeBtn.addEventListener('click', onCloseClick);
@@ -292,6 +477,8 @@ export function createWorkbench() {
   document.addEventListener('keydown', onKeyDown);
 
   disposers.push(() => {
+    sidebarToggleBtn.removeEventListener('click', onSidebarToggle);
+    homeBtn.removeEventListener('click', onHomeClick);
     modeBtn.removeEventListener('click', onModeClick);
     settingsBtn.removeEventListener('click', onSettingsClick);
     closeBtn.removeEventListener('click', onCloseClick);

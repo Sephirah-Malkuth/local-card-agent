@@ -844,6 +844,545 @@
   box-shadow: var(--lca-shadow);
 }
 
+/* ── Phase 1.5: AGY Layout (Optional Wide-Screen Collapsible Sidebar + Main Pane) ── */
+.lca-layout {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.lca-main-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.lca-wide-only {
+  display: none;
+}
+
+.lca-sidebar {
+  display: none;
+}
+
+@media (min-width: 860px) {
+  .lca-wide-only {
+    display: inline-flex;
+  }
+
+  .lca-sidebar {
+    flex: 0 0 232px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--lca-surface);
+    border-right: 1px solid var(--lca-border);
+    padding: 10px;
+    overflow: hidden;
+  }
+
+  .lca-sidebar.is-collapsed {
+    display: none;
+  }
+}
+
+.lca-sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lca-sidebar-nav-btn {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.lca-sidebar-nav-btn:hover {
+  background: var(--lca-surface-elevated);
+  color: var(--lca-text);
+}
+
+.lca-sidebar-nav-btn.is-active {
+  background: var(--lca-accent-soft);
+  border-color: rgba(108, 140, 255, 0.35);
+  color: var(--lca-text);
+}
+
+.lca-sidebar-sessions {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--lca-border);
+  padding-top: 8px;
+}
+
+.lca-sidebar-sessions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lca-text-muted);
+  padding: 0 4px 6px 4px;
+}
+
+.lca-sidebar-session-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lca-sidebar-session-btn {
+  width: 100%;
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lca-sidebar-session-btn:hover {
+  background: var(--lca-surface-elevated);
+}
+
+.lca-sidebar-session-btn.is-active {
+  background: var(--lca-surface-elevated);
+  border-color: var(--lca-border-strong);
+}
+
+.lca-sidebar-session-title {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Phase 1.5: AGY Default Home View & Collapsible Session Management ── */
+.lca-home-hero {
+  background: linear-gradient(180deg, rgba(108, 140, 255, 0.08) 0%, var(--lca-surface) 100%);
+}
+
+.lca-home-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lca-home-cta-row .lca-btn {
+  flex: 1 1 140px;
+}
+
+.lca-home-resume-strip {
+  width: 100%;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid var(--lca-border-strong);
+  background: var(--lca-bg);
+  color: var(--lca-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+}
+
+.lca-home-resume-strip:hover {
+  border-color: var(--lca-accent);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-home-resume-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lca-home-resume-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-module-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.lca-module-card {
+  text-align: left;
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-md);
+  padding: 12px;
+  color: var(--lca-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 78px;
+}
+
+.lca-module-card:hover {
+  border-color: var(--lca-accent);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-module-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lca-module-card-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.lca-module-card-sub {
+  font-size: 11px;
+  color: var(--lca-text-muted);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.lca-sessions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lca-collapse-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 2px;
+  border: none;
+  background: transparent;
+  color: var(--lca-text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lca-collapse-arrow {
+  color: var(--lca-accent);
+  font-size: 13px;
+  width: 14px;
+  text-align: center;
+}
+
+.lca-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.lca-session-item {
+  background: var(--lca-bg);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  padding: 10px;
+}
+
+.lca-session-item.is-selected {
+  border-color: rgba(108, 140, 255, 0.55);
+  background: rgba(108, 140, 255, 0.06);
+}
+
+.lca-session-item.is-archived {
+  opacity: 0.78;
+}
+
+.lca-session-main {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--lca-text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lca-session-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lca-session-title {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-session-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lca-session-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--lca-border);
+}
+
+.lca-empty-inline {
+  padding: 12px 6px;
+  text-align: center;
+  color: var(--lca-text-muted);
+  font-size: 12px;
+}
+
+.lca-chat-session-title {
+  font-size: 13px;
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Phase 1.5: Layered Settings Menus & Collapsible Parameter Drawers ── */
+.lca-subpage-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-subpage-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 15px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.lca-menu-item {
+  width: 100%;
+  text-align: left;
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-md);
+  padding: 12px;
+  color: var(--lca-text);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.lca-menu-item:hover {
+  border-color: var(--lca-accent);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-menu-item-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lca-menu-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lca-menu-item-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.lca-menu-item-desc {
+  font-size: 12px;
+  color: var(--lca-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-menu-chevron {
+  flex: 0 0 auto;
+  font-size: 18px;
+  color: var(--lca-text-muted);
+  line-height: 1;
+}
+
+.lca-scheme-card.is-active {
+  border-color: rgba(108, 140, 255, 0.5);
+}
+
+.lca-fold {
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  background: var(--lca-bg);
+  margin-top: 8px;
+  overflow: hidden;
+}
+
+.lca-fold-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lca-text);
+  user-select: none;
+}
+
+.lca-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.lca-fold[open] > .lca-fold-summary {
+  border-bottom: 1px solid var(--lca-border);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-fold-body {
+  padding: 10px 12px;
+}
+
+.lca-param-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.lca-input-with-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lca-input-with-btn .lca-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lca-model-picker {
+  border: 1px solid var(--lca-border-strong);
+  border-radius: var(--lca-radius-sm);
+  background: var(--lca-bg);
+  padding: 8px;
+  margin-bottom: 10px;
+}
+
+.lca-model-list {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.lca-model-option {
+  width: 100%;
+  text-align: left;
+  padding: 7px 9px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text);
+  font-size: 12px;
+  font-family: var(--lca-mono);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lca-model-option:hover {
+  background: var(--lca-surface-elevated);
+}
+
+.lca-model-option.is-selected {
+  background: var(--lca-accent-soft);
+  border-color: rgba(108, 140, 255, 0.45);
+}
+
+.lca-model-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .lca-orb,
   .lca-shell,

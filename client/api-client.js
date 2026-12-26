@@ -34,9 +34,27 @@ export function getHealth(signal) {
   return requestJson('GET', '/health', undefined, signal);
 }
 
-export function listSessions(workspaceId = DEFAULT_WORKSPACE_ID) {
-  const qs = encodeURIComponent(workspaceId);
-  return requestJson('GET', `/sessions?workspaceId=${qs}`);
+export function listWorkspaces() {
+  return requestJson('GET', '/workspaces');
+}
+
+export function createWorkspace(workspaceId) {
+  return requestJson('POST', '/workspaces', { workspaceId });
+}
+
+export function listSessions(workspaceId = DEFAULT_WORKSPACE_ID, { includeArchived = false } = {}) {
+  const params = new URLSearchParams({ workspaceId });
+  if (includeArchived) params.set('includeArchived', '1');
+  return requestJson('GET', `/sessions?${params.toString()}`);
+}
+
+export function listAllSessions({ includeArchived = false, limit = 50 } = {}) {
+  const params = new URLSearchParams({
+    scope: 'all',
+    limit: String(limit),
+  });
+  if (includeArchived) params.set('includeArchived', '1');
+  return requestJson('GET', `/sessions?${params.toString()}`);
 }
 
 export function createSession(workspaceId = DEFAULT_WORKSPACE_ID, title = '写卡对话') {
@@ -46,6 +64,13 @@ export function createSession(workspaceId = DEFAULT_WORKSPACE_ID, title = '写�
 export function getSession(workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {
   const qs = encodeURIComponent(workspaceId);
   return requestJson('GET', `/sessions/${encodeURIComponent(sessionId)}?workspaceId=${qs}`);
+}
+
+export function updateSessionMeta(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch = {}) {
+  return requestJson('POST', `/sessions/${encodeURIComponent(sessionId)}/meta`, {
+    workspaceId,
+    ...patch,
+  });
 }
 
 export function persistSessionStep(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch) {
@@ -62,4 +87,8 @@ export function deleteSession(workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {
 
 export function executeTool(workspaceId = DEFAULT_WORKSPACE_ID, name, args = {}, signal = undefined) {
   return requestJson('POST', '/tools/execute', { workspaceId, name, args }, signal);
+}
+
+export function fetchCustomModels({ baseUrl, apiKey = '' }, signal = undefined) {
+  return requestJson('POST', '/llm/models', { baseUrl, apiKey }, signal);
 }

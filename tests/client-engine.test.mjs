@@ -4,10 +4,15 @@ import assert from 'node:assert/strict';
 import { assembleAgentMessages } from '../client/prompt-assembler.js';
 import { createConcurrencyLimiter, createLlmDispatcher } from '../client/llm-dispatcher.js';
 import { createAgentRunner } from '../client/agent-runner.js';
+import { buildStGeneratePayload } from '../client/st-bridge.js';
 import {
+  duplicateCustomProfile,
   exportLocalConfigBundle,
   getActiveCustomProfile,
+  getProfileApiKey,
   getSettings,
+  importLocalConfigBundle,
+  updateSettings,
   upsertCustomProfile,
 } from '../client/storage.js';
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
@@ -317,5 +322,155 @@ test('storage keeps custom API keys strictly in browser localStorage and NEVER i
   const fullExport = exportLocalConfigBundle({ includeSecrets: true });
   assert.ok(fullExport.includes('sk-browser-only-secret-42'));
   assert.equal(saved.name, 'Test Custom');
+
+  // 4. Phase 1.5: All optional inference params default to EMPTY (null / ''), including maxTokens!
+  assert.deepEqual(saved.params, {
+    temperature: null,
+    topP: null,
+    maxTokens: null,
+    presencePenalty: null,
+    frequencyPenalty: null,
+    reasoningEffort: '',
+  });
+
+  // 5. Duplicate profile clones meta + browser localStorage key without leaking key to extensionSettings
+  const dup = duplicateCustomProfile(saved.id);
+  assert.ok(dup && dup.id !== saved.id);
+  assert.equal(dup.name, 'Test Custom (副本)');
+  assert.equal(getProfileApiKey(dup.id), 'sk-browser-only-secret-42');
+  assert.ok(!JSON.stringify(extSettingsObj).includes('sk-browser-only-secret-42'));
+
+  // 6. UI collapse state & stParams persist and import cleanly while stripping rogue apiKey
+  updateSettings({
+    homeSessionsCollapsed: true,
+    showArchivedSessions: true,
+    sidebarCollapsed: true,
+    stParams: { temperature: 0.6, reasoningEffort: 'high' },
+  });
+  assert.equal(getSettings().homeSessionsCollapsed, true);
+  assert.equal(getSettings().stParams.temperature, 0.6);
+  assert.equal(getSettings().stParams.maxTokens, null);
+
+  const tamperedBundle = JSON.stringify({
+    schema: 'local-card-agent-config',
+    version: 1,
+    settings: {
+      channel: 'custom',
+      customProfiles: [
+        { id: 'p_import', name: 'Imported', baseUrl: 'https://x.test/v1', model: 'm1', apiKey: 'sk-rogue-should-drop' },
+      ],
+      homeSessionsCollapsed: true,
+    },
+  });
+  importLocalConfigBundle(tamperedBundle);
+  assert.ok(!JSON.stringify(extSettingsObj).includes('sk-rogue-should-drop'));
+  assert.equal(getSettings().customProfiles[0].params.maxTokens, null);
+});
+
+test('ST compatible & Custom API dispatchers strictly omit empty inference params and preserve Claude 4.7+ guard', async (t) => {
+  const prevST = globalThis.SillyTavern;
+  t.after(() => {
+    if (prevST === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = prevST;
+  });
+
+  // 1. ST channel with default empty overrides omits ALL 6 inference params even when ST oai_settings has values
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      getRequestHeaders: () => ({}),
+      chatCompletionSettings: {
+        chat_completion_source: 'openai',
+        openai_model: 'gpt-5',
+        temp_openai: 0.8,
+        top_p_openai: 0.95,
+        openai_max_tokens: 4096,
+        reasoning_effort: 'high',
+      },
+    }),
+  };
+
+  const stDefaultPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }]);
+  for (const k of ['temperature', 'top_p', 'max_tokens', 'presence_penalty', 'frequency_penalty', 'reasoning_effort', 'dryRun', 'type', 'tools', 'response_format']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(stDefaultPayload, k), false, `ST default payload must omit ${k}`);
+  }
+
+  // 2. ST channel with explicit overrides forwards valid fields
+  const stExplicitPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    temperature: 0.4,
+    topP: 0.85,
+    maxTokens: 1200,
+    presencePenalty: 0.1,
+    frequencyPenalty: 0.2,
+    reasoningEffort: 'low',
+  });
+  assert.equal(stExplicitPayload.temperature, 0.4);
+  assert.equal(stExplicitPayload.top_p, 0.85);
+  assert.equal(stExplicitPayload.max_tokens, 1200);
+  assert.equal(stExplicitPayload.presence_penalty, 0.1);
+  assert.equal(stExplicitPayload.frequency_penalty, 0.2);
+  assert.equal(stExplicitPayload.reasoning_effort, 'low');
+
+  // 3. Claude 4.7+ sampling guard strips temperature/top_p even when explicitly supplied
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      getRequestHeaders: () => ({}),
+      chatCompletionSettings: {
+        chat_completion_source: 'claude',
+        claude_model: 'claude-opus-4-7',
+      },
+    }),
+  };
+  const claudePayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    temperature: 0.7,
+    topP: 0.9,
+    maxTokens: 2048,
+    reasoningEffort: 'medium',
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(claudePayload, 'temperature'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(claudePayload, 'top_p'), false);
+  assert.equal(claudePayload.max_tokens, 2048);
+  assert.equal(claudePayload.reasoning_effort, 'medium');
+
+  // 4. Custom API dispatcher sends NO empty param keys to /llm/stream and sends explicit ones when filled
+  const customCaptured = [];
+  const mockFetch = async (_url, init) => {
+    customCaptured.push(JSON.parse(init.body));
+    return makeSseResponse([
+      `data: ${JSON.stringify({ type: 'delta', delta: 'ok' })}\n\n`,
+      `data: ${JSON.stringify({ type: 'done', abortedBySentinel: false })}\n\n`,
+    ]);
+  };
+  const dispatcher = createLlmDispatcher({ fetchImpl: mockFetch });
+
+  await dispatcher.runCompletion({
+    channel: CHANNEL_MODES.CUSTOM,
+    profile: {
+      baseUrl: 'https://api.example.com/v1',
+      model: 'test-m',
+      apiKey: 'sk-123',
+      params: { temperature: null, topP: null, maxTokens: null, presencePenalty: null, frequencyPenalty: null, reasoningEffort: '' },
+    },
+    messages: [{ role: 'user', content: 'hello' }],
+  });
+  for (const k of ['temperature', 'topP', 'maxTokens', 'presencePenalty', 'frequencyPenalty', 'reasoningEffort']) {
+    assert.equal(Object.prototype.hasOwnProperty.call(customCaptured[0], k), false, `Custom empty body must omit ${k}`);
+  }
+
+  await dispatcher.runCompletion({
+    channel: CHANNEL_MODES.CUSTOM,
+    profile: {
+      baseUrl: 'https://api.example.com/v1',
+      model: 'test-m',
+      apiKey: 'sk-123',
+      params: { temperature: 0.3, topP: null, maxTokens: 2048, presencePenalty: null, frequencyPenalty: null, reasoningEffort: 'high' },
+    },
+    messages: [{ role: 'user', content: 'hello' }],
+  });
+  assert.equal(customCaptured[1].temperature, 0.3);
+  assert.equal(customCaptured[1].maxTokens, 2048);
+  assert.equal(customCaptured[1].reasoningEffort, 'high');
+  assert.equal(Object.prototype.hasOwnProperty.call(customCaptured[1], 'topP'), false);
 });
 

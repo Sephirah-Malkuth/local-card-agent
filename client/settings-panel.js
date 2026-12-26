@@ -1,12 +1,18 @@
 import {
   CHANNEL_MODES,
   DEFAULT_LIMITS,
+  DEFAULT_LLM_PARAMS,
   PERMISSION_MODES,
+  REASONING_EFFORT_OPTIONS,
   WINDOW_MODES,
+  normalizeLlmParams,
+  pickExplicitLlmParams,
 } from '../shared/constants.js';
 import {
   cleanAllLocalExtensionData,
+  duplicateCustomProfile,
   exportLocalConfigBundle,
+  getActiveApiSchemeSummary,
   getProfileApiKey,
   getSettings,
   importLocalConfigBundle,
@@ -22,6 +28,12 @@ import {
   listPresetPromptEntries,
 } from './st-bridge.js';
 
+const WINDOW_MODE_NAMES = {
+  [WINDOW_MODES.FULLSCREEN]: '全屏',
+  [WINDOW_MODES.DRAWER]: '抽屉',
+  [WINDOW_MODES.FLOATING]: '浮窗',
+};
+
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -29,6 +41,7 @@ function el(tag, attrs = {}, children = []) {
     else if (k === 'textContent') node.textContent = v;
     else if (k === 'checked') node.checked = Boolean(v);
     else if (k === 'disabled') node.disabled = Boolean(v);
+    else if (k === 'open') node.open = Boolean(v);
     else if (k === 'value') node.value = v;
     else if (k === 'style' && typeof v === 'object') Object.assign(node.style, v);
     else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
@@ -41,234 +54,831 @@ function el(tag, attrs = {}, children = []) {
   return node;
 }
 
+function maskOrigin(url) {
+  try {
+    const u = new URL(String(url || '').trim());
+    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return String(url || '').trim();
+  }
+}
+
+function paramInputVal(v) {
+  return v === null || v === undefined ? '' : String(v);
+}
+
+/**
+ * Reusable Level-3 collapsible `<details>` block for optional LLM inference parameters.
+ * Strict redline: all 6 params default to empty; empty fields are NEVER sent in requests.
+ */
+function buildParamsFoldSection({
+  title = '高级生成参数（默认全留空，不覆盖上游）',
+  draftParams,
+  onClearAll,
+  onSaveInline = null,
+}) {
+  const explicitCount = Object.keys(pickExplicitLlmParams(draftParams)).length;
+  const details = el('details', { className: 'lca-fold' });
+
+  const summaryBadge = el('span', {
+    className: `lca-pill ${explicitCount > 0 ? 'is-accent' : ''}`,
+    textContent: explicitCount > 0 ? `已设 ${explicitCount} 项` : '全部留空',
+  });
+  details.appendChild(el('summary', { className: 'lca-fold-summary' }, [
+    el('span', { textContent: title }),
+    summaryBadge,
+  ]));
+
+  const body = el('div', { className: 'lca-fold-body' });
+  body.appendChild(el('div', {
+    className: 'lca-muted',
+    style: { marginBottom: '10px' },
+    textContent: '以下参数默认全部留空。留空字段绝不会写入请求体，完全交由上游与模型默认策略决定，避免与推理模型冲突。',
+  }));
+
+  const grid = el('div', { className: 'lca-param-grid' });
+
+  const numSpecs = [
+    ['temperature', 'Temperature', '0', '2', '0.05'],
+    ['topP', 'Top P (top_p)', '0', '1', '0.05'],
+    ['maxTokens', 'Max Tokens', '1', '131072', '1'],
+    ['presencePenalty', 'Presence Penalty', '-2', '2', '0.1'],
+    ['frequencyPenalty', 'Frequency Penalty', '-2', '2', '0.1'],
+  ];
+
+  const syncBadge = () => {
+    const cnt = Object.keys(pickExplicitLlmParams(draftParams)).length;
+    summaryBadge.textContent = cnt > 0 ? `已设 ${cnt} 项` : '全部留空';
+    summaryBadge.className = `lca-pill ${cnt > 0 ? 'is-accent' : ''}`;
+  };
+
+  for (const [key, labelText, min, max, step] of numSpecs) {
+    const input = el('input', {
+      className: 'lca-input',
+      type: 'number',
+      min,
+      max,
+      step,
+      placeholder: '留空（不发送）',
+      value: paramInputVal(draftParams[key]),
+      onInput: (e) => {
+        draftParams[key] = e.target.value;
+        syncBadge();
+      },
+    });
+    grid.appendChild(el('div', { className: 'lca-field' }, [
+      el('label', { textContent: labelText }),
+      input,
+    ]));
+  }
+
+  const effortSelect = el('select', {
+    className: 'lca-select',
+    onChange: (e) => {
+      draftParams.reasoningEffort = e.target.value;
+      syncBadge();
+    },
+  }, REASONING_EFFORT_OPTIONS.map((opt) => el('option', {
+    value: opt.value,
+    textContent: opt.label,
+  })));
+  effortSelect.value = draftParams.reasoningEffort || '';
+
+  grid.appendChild(el('div', { className: 'lca-field' }, [
+    el('label', { textContent: 'Reasoning Effort' }),
+    effortSelect,
+  ]));
+
+  body.appendChild(grid);
+
+  const actionRow = el('div', { className: 'lca-row', style: { marginTop: '6px' } });
+  if (onSaveInline) {
+    actionRow.appendChild(el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm is-primary',
+      textContent: '保存参数',
+      onClick: () => onSaveInline(normalizeLlmParams(draftParams)),
+    }));
+  }
+  actionRow.appendChild(el('button', {
+    type: 'button',
+    className: 'lca-btn is-sm',
+    textContent: '一键全部清空恢复默认',
+    onClick: () => {
+      Object.assign(draftParams, { ...DEFAULT_LLM_PARAMS });
+      onClearAll?.();
+    },
+  }));
+  body.appendChild(actionRow);
+
+  details.appendChild(body);
+  return details;
+}
+
+/**
+ * Layered Mobile-First Settings Panel:
+ * - Level 1 ('root'): Compact grouped navigation list with live summaries
+ * - Level 2: 'api' | 'presets' | 'ui' | 'agent' | 'storage' | 'uninstall'
+ * - Level 3: 'api-editor' (multi-profile editor + fetch /models picker) & collapsible `<details>` advanced params
+ */
 export function renderSettingsPanel(container, {
+  apiClient = null,
   health = null,
   diagnostics = null,
   buildDiagnosticBundle = null,
   onSettingsChanged,
   onResetOrb,
   onReopenOnboarding,
+  onBackHome,
   onBackToChat,
 }) {
-  let editingProfileId = null;
+  let subPage = 'root'; // 'root' | 'api' | 'api-editor' | 'presets' | 'ui' | 'agent' | 'storage' | 'uninstall'
   let statusBanner = '';
+  let statusIsError = false;
   let includeParseSnippet = false;
+  let presetFilter = '';
+  let confirmDeleteProfileId = '';
+  let armedBrowserClean = false;
 
-  function notifyChange(msg = '') {
+  // Draft state for Level 3 API Scheme Editor
+  let editorDraft = null;
+  let fetchedModels = [];
+  let modelSearch = '';
+  let fetchingModels = false;
+  let fetchModelsMsg = '';
+  let fetchModelsErr = false;
+  let showApiKeyPlain = false;
+
+  // Draft state for ST built-in optional params
+  let stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+
+  const handleBackExit = () => {
+    if (onBackHome) onBackHome();
+    else onBackToChat?.();
+  };
+
+  function notifyChange(msg = '', isError = false) {
     statusBanner = msg;
+    statusIsError = isError;
     onSettingsChanged?.();
     render();
   }
 
-  function render() {
-    const settings = getSettings();
-    const presetEntries = listPresetPromptEntries();
-    const extPrompts = listExtensionPrompts();
-    const activePresetName = getActivePresetName();
-    const mainApi = getMainApi();
-    const oai = getChatCompletionSettings();
+  function navigateTo(nextPage) {
+    subPage = nextPage;
+    statusBanner = '';
+    statusIsError = false;
+    confirmDeleteProfileId = '';
+    armedBrowserClean = false;
+    if (nextPage === 'api') {
+      stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+    }
+    render();
+  }
 
-    container.innerHTML = '';
-    const scroll = el('div', { className: 'lca-scroll' });
+  function openProfileEditor(profile = null) {
+    editorDraft = {
+      id: profile?.id || '',
+      name: profile?.name || '',
+      baseUrl: profile?.baseUrl || '',
+      model: profile?.model || '',
+      apiKey: profile?.id ? getProfileApiKey(profile.id) : '',
+      params: { ...normalizeLlmParams(profile?.params) },
+    };
+    fetchedModels = Array.isArray(profile?.fetchedModelsCache)
+      ? profile.fetchedModelsCache.map((id) => ({ id, label: id }))
+      : [];
+    modelSearch = '';
+    fetchingModels = false;
+    fetchModelsMsg = fetchedModels.length > 0 ? `已载入上次缓存的 ${fetchedModels.length} 个模型，可点击重新拉取。` : '';
+    fetchModelsErr = false;
+    showApiKeyPlain = false;
+    navigateTo('api-editor');
+  }
 
-    // Top action row
-    scroll.appendChild(
-      el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '12px' } }, [
-        el('strong', { textContent: '插件设置（低频配置均在此维护，对话输入栏保持极简）' }),
+  function makeSubHeader(title, { backLabel = '‹ 返回设置', onBack = () => navigateTo('root'), rightBadge = null } = {}) {
+    return el('div', { className: 'lca-subpage-bar' }, [
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        textContent: backLabel,
+        onClick: onBack,
+      }),
+      el('strong', { className: 'lca-subpage-title', textContent: title }),
+      rightBadge,
+    ]);
+  }
+
+  function renderRootMenu(scroll, settings) {
+    const scheme = getActiveApiSchemeSummary();
+    const counts = diagnostics?.getCounts?.() || { requests: 0, tools: 0, errors: 0 };
+    const totalDiag = counts.requests + counts.tools + counts.errors;
+
+    scroll.appendChild(makeSubHeader('插件设置', {
+      backLabel: '‹ 返回首页',
+      onBack: handleBackExit,
+      rightBadge: el('span', { className: 'lca-pill', textContent: '层级收纳' }),
+    }));
+
+    if (statusBanner) {
+      scroll.appendChild(el('div', {
+        className: `lca-callout ${statusIsError ? 'is-danger' : 'is-info'}`,
+        textContent: statusBanner,
+      }));
+    }
+
+    const enabledEntries = [
+      settings.entries.orb ? '悬浮球' : null,
+      settings.entries.topbar ? '顶栏' : null,
+      settings.entries.extensionMenu ? '扩展菜单' : null,
+    ].filter(Boolean).join('/');
+
+    const menuItems = [
+      {
+        id: 'api',
+        title: 'API 与模型方案',
+        desc: scheme.isCustom
+          ? `自定义：${scheme.name} · ${scheme.model}${scheme.explicitParamCount > 0 ? ` · ${scheme.explicitParamCount} 项参数` : ''}`
+          : `酒馆同款 (${scheme.model})${scheme.explicitParamCount > 0 ? ` · ${scheme.explicitParamCount} 项覆盖` : ' · 参数默认留空'}`,
+        badge: `${settings.customProfiles.length + 1} 方案`,
+        badgeCls: scheme.isCustom ? 'is-ok' : 'is-accent',
+      },
+      {
+        id: 'presets',
+        title: '预设破限与扩展注入',
+        desc: '仅勾选破限条目，勿勾选写作/RP 条目',
+        badge: `破限 ${settings.selectedPresetPromptIds.length} · 扩展 ${settings.selectedExtensionPromptKeys.length}`,
+        badgeCls: settings.selectedPresetPromptIds.length > 0 ? 'is-ok' : '',
+      },
+      {
+        id: 'ui',
+        title: '入口、窗口与交互',
+        desc: `当前入口：${enabledEntries || '无'}`,
+        badge: WINDOW_MODE_NAMES[settings.windowMode] || '全屏',
+        badgeCls: '',
+      },
+      {
+        id: 'agent',
+        title: 'Agent 权限与运行限额',
+        desc: settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认',
+        badge: `${settings.maxSteps} 步 · 并发 ${settings.customConcurrency}`,
+        badgeCls: '',
+      },
+      {
+        id: 'storage',
+        title: '存储位置、备份与排错诊断',
+        desc: '方案 1A 固定只读路径 · 双导出彻底分家',
+        badge: `诊断 ${totalDiag} 条`,
+        badgeCls: 'is-accent',
+      },
+      {
+        id: 'uninstall',
+        title: '彻底卸载与缓存擦除',
+        desc: '一键防误伤卸载脚本 · 擦除本机浏览器 Key 与缓存',
+        badge: '安全清理',
+        badgeCls: 'is-danger',
+      },
+    ];
+
+    const list = el('div', { className: 'lca-menu-list' });
+    for (const item of menuItems) {
+      list.appendChild(el('button', {
+        type: 'button',
+        className: 'lca-menu-item',
+        onClick: () => navigateTo(item.id),
+      }, [
+        el('div', { className: 'lca-menu-item-body' }, [
+          el('div', { className: 'lca-menu-item-top' }, [
+            el('span', { className: 'lca-menu-item-title', textContent: item.title }),
+            el('span', { className: `lca-pill ${item.badgeCls}`, textContent: item.badge }),
+          ]),
+          el('div', { className: 'lca-menu-item-desc', textContent: item.desc }),
+        ]),
+        el('span', { className: 'lca-menu-chevron', textContent: '›' }),
+      ]));
+    }
+    scroll.appendChild(list);
+
+    scroll.appendChild(el('div', { className: 'lca-card', style: { marginTop: '12px' } }, [
+      el('div', { className: 'lca-row', style: { justifyContent: 'space-between' } }, [
+        el('span', { className: 'lca-muted', textContent: '零遥测、零上传、Key 仅存浏览器本地' }),
         el('button', {
           type: 'button',
-          className: 'lca-btn is-sm is-primary',
-          textContent: '返回对话',
-          onClick: () => onBackToChat?.(),
+          className: 'lca-btn is-sm',
+          textContent: '重看 3 步引导',
+          onClick: () => onReopenOnboarding?.(),
         }),
       ]),
-    );
+    ]));
+  }
+
+  function renderApiSubPage(scroll, settings) {
+    const mainApi = getMainApi();
+    const oai = getChatCompletionSettings();
+    const activePresetName = getActivePresetName();
+    const isStActive = settings.channel !== CHANNEL_MODES.CUSTOM;
+
+    scroll.appendChild(makeSubHeader('API 与模型方案', {
+      rightBadge: el('span', {
+        className: `lca-pill ${isStActive ? 'is-accent' : 'is-ok'}`,
+        textContent: isStActive ? '酒馆同款' : '自定义独立',
+      }),
+    }));
+
+    if (statusBanner) {
+      scroll.appendChild(el('div', {
+        className: `lca-callout ${statusIsError ? 'is-danger' : 'is-info'}`,
+        textContent: statusBanner,
+      }));
+    }
+
+    // Built-in Scheme: Reuse SillyTavern API
+    const stSource = oai?.chat_completion_source || '未检测到';
+    const stOk = !mainApi || mainApi === 'openai';
+    const stCard = el('div', { className: `lca-card lca-scheme-card ${isStActive ? 'is-active' : ''}` });
+    stCard.appendChild(el('div', { className: 'lca-card-title' }, [
+      el('span', { textContent: '内置方案 · 复用酒馆同款 API' }),
+      isStActive
+        ? el('span', { className: 'lca-pill is-accent', textContent: '当前启用' })
+        : el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            textContent: '切换启用',
+            onClick: () => {
+              updateSettings({ channel: CHANNEL_MODES.ST });
+              notifyChange('已切换至「复用酒馆同款 API」。');
+            },
+          }),
+    ]));
+
+    stCard.appendChild(el('div', {
+      className: `lca-callout ${stOk ? 'is-info' : 'is-warn'}`,
+      textContent: stOk
+        ? `当前来源：${stSource}｜预设：${activePresetName || '未命名'}。经浏览器直发同源接口，天然穿透静态破限与已装破限插件，100% 不碰主聊天。`
+        : `注意：当前酒馆主 API 为 "${mainApi}"（非 Chat Completion）。请切回 Chat Completion，或启用下方自定义独立 API 方案。`,
+    }));
+
+    // Level 3 collapsible optional params for ST scheme
+    stCard.appendChild(buildParamsFoldSection({
+      title: '高级生成参数（默认全留空，不覆盖酒馆/上游）',
+      draftParams: stParamsDraft,
+      onSaveInline: (normalized) => {
+        stParamsDraft = { ...normalized };
+        updateSettings({ stParams: normalized });
+        notifyChange('已保存「复用酒馆同款」的可选生成参数（留空项绝不发送）。');
+      },
+      onClearAll: () => {
+        stParamsDraft = { ...DEFAULT_LLM_PARAMS };
+        updateSettings({ stParams: { ...DEFAULT_LLM_PARAMS } });
+        notifyChange('已清空全部可选生成参数，恢复全默认不覆盖。');
+      },
+    }));
+    scroll.appendChild(stCard);
+
+    // Custom Independent API Schemes Card
+    const customCard = el('div', { className: 'lca-card' });
+    customCard.appendChild(el('div', { className: 'lca-card-title' }, [
+      el('span', { textContent: `自定义独立 API 方案 (${settings.customProfiles.length})` }),
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm is-primary',
+        textContent: '+ 新建方案',
+        onClick: () => openProfileEditor(null),
+      }),
+    ]));
+
+    customCard.appendChild(el('div', {
+      className: 'lca-muted',
+      style: { marginBottom: '10px' },
+      textContent: '所有 API Key 仅存当前浏览器 localStorage，服务端零落盘、零日志；拉取模型与推理请求仅在单次请求内存中透传、用完即弃。',
+    }));
+
+    if (settings.customProfiles.length === 0) {
+      customCard.appendChild(el('div', {
+        className: 'lca-empty-inline',
+        textContent: '尚未保存自定义 API 方案，点击右上角「+ 新建方案」即可添加（支持一键拉取上游模型列表）。',
+      }));
+    } else {
+      const listEl = el('div', { className: 'lca-session-list' });
+      for (const prof of settings.customProfiles) {
+        const isActive = !isStActive && prof.id === settings.activeCustomProfileId;
+        const hasKey = Boolean(getProfileApiKey(prof.id));
+        const paramCnt = Object.keys(pickExplicitLlmParams(prof.params)).length;
+        const isConfirmDel = confirmDeleteProfileId === prof.id;
+
+        listEl.appendChild(el('div', { className: `lca-session-item ${isActive ? 'is-selected' : ''}` }, [
+          el('div', { className: 'lca-session-title-row' }, [
+            el('span', { className: 'lca-session-title', textContent: prof.name }),
+            el('div', { className: 'lca-row', style: { gap: '4px' } }, [
+              isActive ? el('span', { className: 'lca-pill is-ok', textContent: '当前启用' }) : null,
+              el('span', { className: `lca-pill ${hasKey ? 'is-ok' : 'is-warn'}`, textContent: hasKey ? '本机有 Key' : '无 Key' }),
+            ]),
+          ]),
+          el('div', { className: 'lca-row', style: { margin: '4px 0 8px 0', gap: '6px' } }, [
+            el('span', { className: 'lca-pill', textContent: prof.model || '未填模型' }),
+            paramCnt > 0 ? el('span', { className: 'lca-pill is-accent', textContent: `参数 ${paramCnt} 项` }) : el('span', { className: 'lca-pill', textContent: '参数全默认' }),
+            el('span', { className: 'lca-muted', textContent: maskOrigin(prof.baseUrl) }),
+          ]),
+          el('div', { className: 'lca-row' }, [
+            !isActive
+              ? el('button', {
+                  type: 'button',
+                  className: 'lca-btn is-sm is-primary',
+                  textContent: '启用',
+                  onClick: () => {
+                    updateSettings({
+                      channel: CHANNEL_MODES.CUSTOM,
+                      activeCustomProfileId: prof.id,
+                    });
+                    notifyChange(`已切换启用方案「${prof.name}」。`);
+                  },
+                })
+              : null,
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: '编辑',
+              onClick: () => openProfileEditor(prof),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: '复制',
+              onClick: () => {
+                const copy = duplicateCustomProfile(prof.id);
+                if (copy) {
+                  notifyChange(`已复制方案为「${copy.name}」（本机 Key 已一并复制）。`);
+                }
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: `lca-btn is-sm ${isConfirmDel ? 'is-danger' : ''}`,
+              textContent: isConfirmDel ? '确认删除' : '删除',
+              onClick: () => {
+                if (!isConfirmDel) {
+                  confirmDeleteProfileId = prof.id;
+                  render();
+                  return;
+                }
+                const wasActive = !isStActive && settings.activeCustomProfileId === prof.id;
+                removeCustomProfile(prof.id);
+                confirmDeleteProfileId = '';
+                if (wasActive && getSettings().customProfiles.length === 0) {
+                  updateSettings({ channel: CHANNEL_MODES.ST });
+                }
+                notifyChange(`已删除方案「${prof.name}」及对应本机 Key。`);
+              },
+            }),
+          ]),
+        ]));
+      }
+      customCard.appendChild(listEl);
+    }
+
+    scroll.appendChild(customCard);
+  }
+
+  function renderApiEditorSubPage(scroll) {
+    if (!editorDraft) {
+      navigateTo('api');
+      return;
+    }
+
+    const isEditing = Boolean(editorDraft.id);
+    scroll.appendChild(makeSubHeader(isEditing ? `编辑方案 · ${editorDraft.name}` : '新建自定义 API 方案', {
+      backLabel: '‹ 返回方案列表',
+      onBack: () => navigateTo('api'),
+      rightBadge: el('span', { className: 'lca-pill', textContent: 'OpenAI 兼容' }),
+    }));
+
+    if (statusBanner) {
+      scroll.appendChild(el('div', {
+        className: `lca-callout ${statusIsError ? 'is-danger' : 'is-info'}`,
+        textContent: statusBanner,
+      }));
+    }
+
+    const card = el('div', { className: 'lca-card' });
+
+    const nameInput = el('input', {
+      className: 'lca-input',
+      placeholder: '如：DeepSeek / Claude 反代 / OpenRouter',
+      value: editorDraft.name,
+      onInput: (e) => { editorDraft.name = e.target.value; },
+    });
+
+    const urlInput = el('input', {
+      className: 'lca-input',
+      placeholder: 'https://api.example.com/v1',
+      value: editorDraft.baseUrl,
+      onInput: (e) => { editorDraft.baseUrl = e.target.value; },
+    });
+
+    const keyInput = el('input', {
+      className: 'lca-input',
+      type: showApiKeyPlain ? 'text' : 'password',
+      autocomplete: 'off',
+      placeholder: 'sk-...（仅存本机浏览器 localStorage，零服务端落盘）',
+      value: editorDraft.apiKey,
+      onInput: (e) => { editorDraft.apiKey = e.target.value; },
+    });
+
+    const modelInput = el('input', {
+      className: 'lca-input',
+      placeholder: '手填模型名，或点击下方「拉取模型列表」点选',
+      value: editorDraft.model,
+      onInput: (e) => { editorDraft.model = e.target.value; },
+    });
+
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('label', { textContent: '方案名称' }),
+      nameInput,
+    ]));
+
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('label', { textContent: 'Base URL（支持根地址、/v1 或 /v1/chat/completions）' }),
+      urlInput,
+    ]));
+
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('label', { textContent: 'API Key（仅保存在当前浏览器 localStorage）' }),
+      el('div', { className: 'lca-input-with-btn' }, [
+        keyInput,
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: showApiKeyPlain ? '隐藏' : '显示',
+          onClick: () => {
+            showApiKeyPlain = !showApiKeyPlain;
+            render();
+          },
+        }),
+      ]),
+    ]));
+
+    // Model field + Fetch Models button + Searchable picker
+    const fetchBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      disabled: fetchingModels || !apiClient?.fetchCustomModels,
+      textContent: fetchingModels ? '拉取中...' : '一键拉取模型列表',
+      onClick: async () => {
+        const baseUrl = editorDraft.baseUrl.trim();
+        if (!baseUrl) {
+          fetchModelsMsg = '请先填写 Base URL 再拉取模型列表。';
+          fetchModelsErr = true;
+          render();
+          return;
+        }
+        fetchingModels = true;
+        fetchModelsMsg = '';
+        fetchModelsErr = false;
+        render();
+        try {
+          const resp = await apiClient.fetchCustomModels({
+            baseUrl,
+            apiKey: editorDraft.apiKey,
+          });
+          fetchedModels = Array.isArray(resp?.models) ? resp.models : [];
+          if (fetchedModels.length === 0) {
+            fetchModelsMsg = '上游未返回任何模型条目，请直接在上方手动输入模型名。';
+            fetchModelsErr = true;
+          } else {
+            fetchModelsMsg = `已拉取 ${fetchedModels.length} 个模型，可在下方搜索点击填入（上方输入框仍支持手填）。`;
+            fetchModelsErr = false;
+          }
+        } catch (err) {
+          fetchModelsMsg = `${err?.message || '拉取模型列表失败'}（可继续在上方手动输入模型名）`;
+          fetchModelsErr = true;
+        } finally {
+          fetchingModels = false;
+          render();
+        }
+      },
+    });
+
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '4px' } }, [
+        el('label', { style: { marginBottom: '0' }, textContent: '模型名 (model)' }),
+        fetchBtn,
+      ]),
+      modelInput,
+    ]));
+
+    if (fetchModelsMsg) {
+      card.appendChild(el('div', {
+        className: `lca-callout ${fetchModelsErr ? 'is-warn' : 'is-info'}`,
+        textContent: fetchModelsMsg,
+      }));
+    }
+
+    if (fetchedModels.length > 0) {
+      const pickerBox = el('div', { className: 'lca-model-picker' });
+      const searchInput = el('input', {
+        className: 'lca-input',
+        placeholder: `搜索筛选模型（共 ${fetchedModels.length} 个）...`,
+        value: modelSearch,
+        onInput: (e) => {
+          modelSearch = e.target.value;
+          renderModelListOnly(modelListEl);
+        },
+      });
+      const modelListEl = el('div', { className: 'lca-model-list' });
+
+      const renderModelListOnly = (targetEl) => {
+        targetEl.innerHTML = '';
+        const q = modelSearch.trim().toLowerCase();
+        const matched = q
+          ? fetchedModels.filter((m) => m.id.toLowerCase().includes(q) || (m.label || '').toLowerCase().includes(q))
+          : fetchedModels;
+
+        if (matched.length === 0) {
+          targetEl.appendChild(el('div', { className: 'lca-muted', style: { padding: '8px' }, textContent: '无匹配模型，可直接在上框手动填写。' }));
+          return;
+        }
+
+        for (const m of matched.slice(0, 120)) {
+          const selected = editorDraft.model.trim() === m.id;
+          targetEl.appendChild(el('button', {
+            type: 'button',
+            className: `lca-model-option ${selected ? 'is-selected' : ''}`,
+            onClick: () => {
+              editorDraft.model = m.id;
+              modelInput.value = m.id;
+              if (!editorDraft.name.trim()) {
+                editorDraft.name = m.id.slice(0, 40);
+                nameInput.value = editorDraft.name;
+              }
+              renderModelListOnly(targetEl);
+            },
+          }, [
+            el('span', { className: 'lca-model-id', textContent: m.label || m.id }),
+            selected ? el('span', { className: 'lca-pill is-ok', textContent: '已选' }) : null,
+          ]));
+        }
+      };
+
+      renderModelListOnly(modelListEl);
+      pickerBox.append(searchInput, modelListEl);
+      card.appendChild(pickerBox);
+    }
+
+    // Level 3 collapsible advanced inference params (default all empty!)
+    card.appendChild(buildParamsFoldSection({
+      title: '高级生成参数（默认全留空，不覆盖上游）',
+      draftParams: editorDraft.params,
+      onClearAll: () => {
+        editorDraft.params = { ...DEFAULT_LLM_PARAMS };
+        render();
+      },
+    }));
+
+    const saveProfile = ({ activate }) => {
+      const baseUrl = editorDraft.baseUrl.trim();
+      const model = editorDraft.model.trim();
+      if (!baseUrl || !model) {
+        statusBanner = '请至少填写 Base URL 和模型名。';
+        statusIsError = true;
+        render();
+        return;
+      }
+      const saved = upsertCustomProfile({
+        id: editorDraft.id || undefined,
+        name: editorDraft.name.trim() || model.slice(0, 40),
+        baseUrl,
+        model,
+        apiKey: editorDraft.apiKey,
+        fetchedModelsCache: fetchedModels.map((m) => m.id),
+        params: normalizeLlmParams(editorDraft.params),
+      });
+      if (activate) {
+        updateSettings({
+          channel: CHANNEL_MODES.CUSTOM,
+          activeCustomProfileId: saved.id,
+        });
+      }
+      editorDraft = null;
+      subPage = 'api';
+      notifyChange(
+        activate
+          ? `已保存并启用「${saved.name}」（API Key 仅存于本机浏览器）。`
+          : `已保存方案「${saved.name}」（API Key 仅存于本机浏览器）。`,
+      );
+    };
+
+    card.appendChild(el('div', { className: 'lca-row', style: { marginTop: '12px' } }, [
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm is-primary',
+        textContent: '保存并启用',
+        onClick: () => saveProfile({ activate: true }),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        textContent: '仅保存',
+        onClick: () => saveProfile({ activate: false }),
+      }),
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        textContent: '取消',
+        onClick: () => {
+          editorDraft = null;
+          navigateTo('api');
+        },
+      }),
+    ]));
+
+    scroll.appendChild(card);
+  }
+
+  function renderPresetsSubPage(scroll, settings) {
+    const presetEntries = listPresetPromptEntries();
+    const extPrompts = listExtensionPrompts();
+
+    scroll.appendChild(makeSubHeader('预设破限与扩展注入', {
+      rightBadge: el('span', { className: 'lca-pill is-accent', textContent: `已选 ${settings.selectedPresetPromptIds.length}` }),
+    }));
 
     if (statusBanner) {
       scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: statusBanner }));
     }
 
-    // ── Section 1: API & Model Channel ──
-    const apiCard = el('div', { className: 'lca-card' });
-    apiCard.appendChild(el('div', { className: 'lca-card-title' }, [
-      el('span', { textContent: '1. 主模型 API 渠道' }),
-      el('span', {
-        className: `lca-pill ${settings.channel === CHANNEL_MODES.ST ? 'is-accent' : 'is-ok'}`,
-        textContent: settings.channel === CHANNEL_MODES.ST ? '复用酒馆同款' : '自定义独立 API',
-      }),
-    ]));
+    const card = el('div', { className: 'lca-card' });
+    card.appendChild(el('div', {
+      className: 'lca-callout is-warn',
+      textContent: '重要提醒：如果启用了酒馆预设，请只勾选「破限」相关条目，不要勾选写作风格、角色扮演（RP）或文风条目，避免串戏与浪费 Token。',
+    }));
 
-    const channelRow = el('div', { className: 'lca-row', style: { marginBottom: '10px' } });
-    const stBtn = el('button', {
-      type: 'button',
-      className: `lca-btn is-sm ${settings.channel === CHANNEL_MODES.ST ? 'is-primary' : ''}`,
-      textContent: '复用酒馆同款 API（默认）',
-      onClick: () => {
-        updateSettings({ channel: CHANNEL_MODES.ST });
-        notifyChange('已切换为「复用酒馆同款 API」。');
-      },
-    });
-    const customBtn = el('button', {
-      type: 'button',
-      className: `lca-btn is-sm ${settings.channel === CHANNEL_MODES.CUSTOM ? 'is-primary' : ''}`,
-      textContent: '自定义独立 API',
-      onClick: () => {
-        updateSettings({ channel: CHANNEL_MODES.CUSTOM });
-        notifyChange('已切换为「自定义独立 API」。');
-      },
-    });
-    channelRow.append(stBtn, customBtn);
-    apiCard.appendChild(channelRow);
+    const listHost = el('div');
 
-    if (settings.channel === CHANNEL_MODES.ST) {
-      const source = oai?.chat_completion_source || '未检测到';
-      const isOk = !mainApi || mainApi === 'openai';
-      apiCard.appendChild(el('div', {
-        className: `lca-callout ${isOk ? 'is-info' : 'is-warn'}`,
-        textContent: isOk
-          ? `当前酒馆 Chat Completion 来源：${source}｜当前预设：${activePresetName || '未命名'}。请求由浏览器直发 /api/backends/chat-completions/generate，天然兼容静态破限与已装破限插件，且 100% 不碰主聊天。`
-          : `注意：检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion）。请切换酒馆为 Chat Completion，或改为下方的自定义独立 API。`,
-      }));
-    } else {
-      apiCard.appendChild(el('div', {
-        className: 'lca-callout is-info',
-        textContent: '安全承诺：所有自定义 API Key 仅保存在本机浏览器 localStorage，服务端零落盘、零日志；经 Server Plugin 绕过 CORS 转发时仅在当次请求内存中透传、用完即弃。',
-      }));
+    const renderPresetListOnly = () => {
+      listHost.innerHTML = '';
+      const q = presetFilter.trim().toLowerCase();
+      const filtered = q
+        ? presetEntries.filter((e) => e.name.toLowerCase().includes(q) || e.identifier.toLowerCase().includes(q))
+        : presetEntries;
 
-      // Profile list
-      if (settings.customProfiles.length > 0) {
-        const list = el('div', { className: 'lca-check-list', style: { marginBottom: '10px' } });
-        for (const prof of settings.customProfiles) {
-          const isActive = prof.id === settings.activeCustomProfileId;
-          const hasKey = Boolean(getProfileApiKey(prof.id));
-          const item = el('div', { className: 'lca-check-item' }, [
-            el('input', {
-              type: 'radio',
-              name: 'lca_active_profile',
-              checked: isActive,
-              onChange: () => {
-                updateSettings({ activeCustomProfileId: prof.id });
-                notifyChange(`已启用自定义配置：${prof.name}`);
-              },
-            }),
-            el('div', { className: 'lca-check-meta' }, [
-              el('div', { className: 'lca-check-title' }, [
-                el('span', { textContent: prof.name }),
-                el('span', { className: 'lca-pill', textContent: prof.model || '未填模型' }),
-                el('span', {
-                  className: `lca-pill ${hasKey ? 'is-ok' : 'is-warn'}`,
-                  textContent: hasKey ? '本机已有 Key' : '无 Key',
-                }),
-              ]),
-              el('div', { className: 'lca-check-preview', textContent: prof.baseUrl }),
-            ]),
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm',
-              textContent: '编辑',
-              onClick: () => {
-                editingProfileId = prof.id;
-                render();
-              },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm is-danger',
-              textContent: '删除',
-              onClick: () => {
-                removeCustomProfile(prof.id);
-                if (editingProfileId === prof.id) editingProfileId = null;
-                notifyChange(`已删除配置：${prof.name}`);
-              },
-            }),
-          ]);
-          list.appendChild(item);
-        }
-        apiCard.appendChild(list);
+      if (filtered.length === 0) {
+        listHost.appendChild(el('div', {
+          className: 'lca-muted',
+          textContent: presetEntries.length === 0
+            ? '当前未检测到可勾选的 Chat Completion 预设内容条目（已自动过滤占位符）。'
+            : '无匹配的预设条目。',
+        }));
+        return;
       }
 
-      // Add / Edit Profile Form
-      const editing = editingProfileId
-        ? settings.customProfiles.find((p) => p.id === editingProfileId) || null
-        : null;
+      const selectedSet = new Set(getSettings().selectedPresetPromptIds);
+      const list = el('div', { className: 'lca-check-list' });
+      for (const entry of filtered) {
+        const isChecked = selectedSet.has(entry.identifier);
+        const posLabel = entry.injection_position === 1
+          ? `深度 D=${entry.injection_depth}`
+          : (entry.relativePlacement === 'after_history' ? '历史后(PHI)' : '历史前');
 
-      const nameInput = el('input', { className: 'lca-input', placeholder: '如：DeepSeek / 反代 Claude', value: editing?.name || '' });
-      const urlInput = el('input', { className: 'lca-input', placeholder: 'https://api.example.com/v1', value: editing?.baseUrl || '' });
-      const modelInput = el('input', { className: 'lca-input', placeholder: '如：claude-sonnet-4-5 / deepseek-chat', value: editing?.model || '' });
-      const keyInput = el('input', {
-        className: 'lca-input',
-        type: 'password',
-        autocomplete: 'off',
-        placeholder: 'sk-...（仅存本机浏览器 localStorage）',
-        value: editing ? getProfileApiKey(editing.id) : '',
-      });
-      const maxTokensInput = el('input', {
-        className: 'lca-input',
-        type: 'number',
-        min: '256',
-        max: '65536',
-        value: String(editing?.maxTokens || 4096),
-      });
-
-      const formBox = el('div', { className: 'lca-callout' }, [
-        el('div', { className: 'lca-card-title', textContent: editing ? `编辑配置：${editing.name}` : '新增自定义 API 配置（OpenAI 兼容格式）' }),
-        el('div', { className: 'lca-field' }, [el('label', { textContent: '名称' }), nameInput]),
-        el('div', { className: 'lca-field' }, [el('label', { textContent: 'Base URL' }), urlInput]),
-        el('div', { className: 'lca-field' }, [el('label', { textContent: '模型名 (model)' }), modelInput]),
-        el('div', { className: 'lca-field' }, [el('label', { textContent: 'API Key（仅浏览器本地保存）' }), keyInput]),
-        el('div', { className: 'lca-field' }, [el('label', { textContent: '最大输出 Token (max_tokens)' }), maxTokensInput]),
-        el('div', { className: 'lca-row' }, [
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm is-primary',
-            textContent: editing ? '保存修改' : '添加并启用',
-            onClick: () => {
-              if (!urlInput.value.trim() || !modelInput.value.trim()) {
-                statusBanner = '请填写 Base URL 和模型名。';
-                render();
-                return;
-              }
-              const saved = upsertCustomProfile({
-                id: editing?.id,
-                name: nameInput.value.trim() || modelInput.value.trim(),
-                baseUrl: urlInput.value.trim(),
-                model: modelInput.value.trim(),
-                apiKey: keyInput.value,
-                maxTokens: Number(maxTokensInput.value) || 4096,
-              });
-              updateSettings({ activeCustomProfileId: saved.id });
-              editingProfileId = null;
-              notifyChange(`已保存并启用「${saved.name}」（API Key 已仅存于本机浏览器）。`);
+        list.appendChild(el('label', { className: 'lca-check-item' }, [
+          el('input', {
+            type: 'checkbox',
+            checked: isChecked,
+            onChange: (e) => {
+              const next = new Set(getSettings().selectedPresetPromptIds);
+              if (e.target.checked) next.add(entry.identifier);
+              else next.delete(entry.identifier);
+              updateSettings({ selectedPresetPromptIds: [...next] });
+              onSettingsChanged?.();
             },
           }),
-          editing
-            ? el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                textContent: '取消编辑',
-                onClick: () => {
-                  editingProfileId = null;
-                  render();
-                },
-              })
-            : null,
-        ]),
-      ]);
-      apiCard.appendChild(formBox);
-    }
-    scroll.appendChild(apiCard);
+          el('div', { className: 'lca-check-meta' }, [
+            el('div', { className: 'lca-check-title' }, [
+              el('span', { textContent: entry.name }),
+              el('span', { className: 'lca-pill', textContent: entry.role }),
+              el('span', { className: 'lca-pill', textContent: posLabel }),
+              entry.enabledInPreset ? el('span', { className: 'lca-pill is-ok', textContent: '预设内开' }) : null,
+            ]),
+            el('div', { className: 'lca-check-preview', textContent: entry.preview || '(空内容)' }),
+          ]),
+        ]));
+      }
+      listHost.appendChild(list);
+    };
 
-    // ── Section 2: Static Preset Jailbreak & Extension Prompts ──
-    const presetCard = el('div', { className: 'lca-card' });
-    presetCard.appendChild(el('div', { className: 'lca-card-title' }, [
-      el('span', { textContent: `2. 静态预设破限条目勾选（已选 ${settings.selectedPresetPromptIds.length} 项）` }),
-      el('div', { className: 'lca-row' }, [
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '刷新列表',
-          onClick: () => render(),
-        }),
+    const searchInput = el('input', {
+      className: 'lca-input',
+      placeholder: '按名称筛选预设条目...',
+      value: presetFilter,
+      onInput: (e) => {
+        presetFilter = e.target.value;
+        renderPresetListOnly();
+      },
+    });
+
+    card.appendChild(el('div', { className: 'lca-row', style: { marginBottom: '8px', justifyContent: 'space-between' } }, [
+      el('div', { style: { flex: '1 1 160px' } }, [searchInput]),
+      el('div', { className: 'lca-row', style: { gap: '6px' } }, [
+        el('button', { type: 'button', className: 'lca-btn is-sm', textContent: '刷新', onClick: () => render() }),
         el('button', {
           type: 'button',
           className: 'lca-btn is-sm',
@@ -281,68 +891,18 @@ export function renderSettingsPanel(container, {
       ]),
     ]));
 
-    presetCard.appendChild(el('div', {
-      className: 'lca-callout is-warn',
-      textContent: '重要提醒：如果启用了酒馆预设，请只勾选「破限」相关条目，不要勾选写作风格、角色扮演（RP）或文风条目，避免干扰写卡与浪费 Token。',
-    }));
+    renderPresetListOnly();
+    card.appendChild(listHost);
 
-    if (presetEntries.length === 0) {
-      presetCard.appendChild(el('div', {
-        className: 'lca-muted',
-        textContent: '当前未检测到可勾选的 Chat Completion 预设内容条目（已自动过滤 chatHistory / charDescription 等占位符）。',
-      }));
-    } else {
-      const selectedSet = new Set(settings.selectedPresetPromptIds);
-      const list = el('div', { className: 'lca-check-list' });
-      for (const entry of presetEntries) {
-        const isChecked = selectedSet.has(entry.identifier);
-        const posLabel = entry.injection_position === 1
-          ? `深度 D=${entry.injection_depth}`
-          : (entry.relativePlacement === 'after_history' ? '历史后(PHI)' : '历史前');
-
-        const checkbox = el('input', {
-          type: 'checkbox',
-          checked: isChecked,
-          onChange: (e) => {
-            const next = new Set(getSettings().selectedPresetPromptIds);
-            if (e.target.checked) next.add(entry.identifier);
-            else next.delete(entry.identifier);
-            updateSettings({ selectedPresetPromptIds: [...next] });
-            onSettingsChanged?.();
-          },
-        });
-
-        list.appendChild(el('label', { className: 'lca-check-item' }, [
-          checkbox,
-          el('div', { className: 'lca-check-meta' }, [
-            el('div', { className: 'lca-check-title' }, [
-              el('span', { textContent: entry.name }),
-              el('span', { className: 'lca-pill', textContent: entry.role }),
-              el('span', { className: 'lca-pill', textContent: posLabel }),
-              entry.enabledInPreset
-                ? el('span', { className: 'lca-pill is-ok', textContent: '预设内开启' })
-                : el('span', { className: 'lca-pill', textContent: '预设内关闭' }),
-            ]),
-            el('div', { className: 'lca-check-preview', textContent: entry.preview || '(空内容)' }),
-          ]),
-        ]));
-      }
-      presetCard.appendChild(list);
-    }
-
-    // extensionPrompts sub-block
-    presetCard.appendChild(el('div', {
-      className: 'lca-card-title',
-      style: { marginTop: '14px' },
-    }, [
-      el('span', { textContent: `扩展注入块（extensionPrompts，已选 ${settings.selectedExtensionPromptKeys.length} 项）` }),
+    // Level 3 collapsible extensionPrompts block
+    const extFold = el('details', { className: 'lca-fold', style: { marginTop: '12px' } });
+    extFold.appendChild(el('summary', { className: 'lca-fold-summary' }, [
+      el('span', { textContent: '扩展注入块（context.extensionPrompts）' }),
+      el('span', { className: 'lca-pill', textContent: `已选 ${settings.selectedExtensionPromptKeys.length}/${extPrompts.length}` }),
     ]));
-
+    const extBody = el('div', { className: 'lca-fold-body' });
     if (extPrompts.length === 0) {
-      presetCard.appendChild(el('div', {
-        className: 'lca-muted',
-        textContent: '当前酒馆没有非空的 context.extensionPrompts 注入块。',
-      }));
+      extBody.appendChild(el('div', { className: 'lca-muted', textContent: '当前酒馆没有非空的 extensionPrompts 注入块。' }));
     } else {
       const selectedExt = new Set(settings.selectedExtensionPromptKeys);
       const extList = el('div', { className: 'lca-check-list' });
@@ -368,13 +928,21 @@ export function renderSettingsPanel(container, {
           ]),
         ]));
       }
-      presetCard.appendChild(extList);
+      extBody.appendChild(extList);
     }
-    scroll.appendChild(presetCard);
+    extFold.appendChild(extBody);
+    card.appendChild(extFold);
+    scroll.appendChild(card);
+  }
 
-    // ── Section 3: Entries & Window Mode ──
-    const uiCard = el('div', { className: 'lca-card' });
-    uiCard.appendChild(el('div', { className: 'lca-card-title', textContent: '3. 入口与窗口形态' }));
+  function renderUiSubPage(scroll, settings) {
+    scroll.appendChild(makeSubHeader('入口、窗口与交互'));
+    if (statusBanner) {
+      scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: statusBanner }));
+    }
+
+    const card = el('div', { className: 'lca-card' });
+    card.appendChild(el('div', { className: 'lca-card-title', textContent: '启动入口开关' }));
 
     const entryItems = [
       ['orb', '可拖吸边悬浮球（空闲半透明）'],
@@ -382,13 +950,12 @@ export function renderSettingsPanel(container, {
       ['extensionMenu', '酒馆扩展菜单（魔棒区）入口'],
     ];
     for (const [key, labelText] of entryItems) {
-      uiCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '6px' } }, [
+      card.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '6px' } }, [
         el('input', {
           type: 'checkbox',
           checked: Boolean(settings.entries[key]),
           onChange: (e) => {
-            const nextEntries = { ...getSettings().entries, [key]: e.target.checked };
-            updateSettings({ entries: nextEntries });
+            updateSettings({ entries: { ...getSettings().entries, [key]: e.target.checked } });
             notifyChange('入口显示设置已更新。');
           },
         }),
@@ -409,12 +976,24 @@ export function renderSettingsPanel(container, {
     ]);
     windowSelect.value = settings.windowMode;
 
-    uiCard.appendChild(el('div', { className: 'lca-field', style: { marginTop: '10px' } }, [
-      el('label', { textContent: '窗口形态' }),
+    card.appendChild(el('div', { className: 'lca-field', style: { marginTop: '12px' } }, [
+      el('label', { textContent: '默认窗口形态' }),
       windowSelect,
     ]));
 
-    uiCard.appendChild(el('div', { className: 'lca-row' }, [
+    card.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
+      el('input', {
+        type: 'checkbox',
+        checked: Boolean(settings.sidebarCollapsed),
+        onChange: (e) => {
+          updateSettings({ sidebarCollapsed: e.target.checked });
+          notifyChange('宽屏侧栏默认状态已更新。');
+        },
+      }),
+      el('span', { textContent: '宽屏模式（≥860px）默认折叠 AGY 左侧边栏' }),
+    ]));
+
+    card.appendChild(el('div', { className: 'lca-row' }, [
       el('button', {
         type: 'button',
         className: 'lca-btn is-sm',
@@ -425,21 +1004,27 @@ export function renderSettingsPanel(container, {
         },
       }),
     ]));
-    scroll.appendChild(uiCard);
 
-    // ── Section 4: Engine, Security, Backup & Privacy ──
-    const secCard = el('div', { className: 'lca-card' });
-    secCard.appendChild(el('div', { className: 'lca-card-title', textContent: '4. 引擎策略、本地迁移与隐私红线' }));
+    scroll.appendChild(card);
+  }
+
+  function renderAgentSubPage(scroll, settings) {
+    scroll.appendChild(makeSubHeader('Agent 权限与运行限额'));
+    if (statusBanner) {
+      scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: statusBanner }));
+    }
+
+    const card = el('div', { className: 'lca-card' });
 
     const permSelect = el('select', {
       className: 'lca-select',
       onChange: (e) => {
         updateSettings({ permissionMode: e.target.value });
-        notifyChange('权限策略已更新。');
+        notifyChange('工具执行权限策略已更新。');
       },
     }, [
       el('option', { value: PERMISSION_MODES.WORKSPACE_AUTO, textContent: '工作区自动放行 + 酒馆回写强确认（推荐，默认）' }),
-      el('option', { value: PERMISSION_MODES.STRICT, textContent: '严格模式（每次写文件/改文件/执行脚本均弹窗确认）' }),
+      el('option', { value: PERMISSION_MODES.STRICT, textContent: '严格模式（每次写/改文件或跑校验均弹窗确认）' }),
     ]);
     permSelect.value = settings.permissionMode;
 
@@ -459,96 +1044,52 @@ export function renderSettingsPanel(container, {
       },
     });
 
-    secCard.appendChild(el('div', { className: 'lca-field' }, [
-      el('label', { textContent: '工具执行权限策略' }),
-      permSelect,
-    ]));
-    secCard.appendChild(el('div', { className: 'lca-field' }, [
-      el('label', { textContent: `单次任务最大工具步数（${DEFAULT_LIMITS.MIN_AGENT_STEPS}–${DEFAULT_LIMITS.MAX_ALLOWED_AGENT_STEPS}）` }),
-      stepsInput,
-    ]));
+    const concInput = el('input', {
+      className: 'lca-input',
+      type: 'number',
+      min: '1',
+      max: String(DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY),
+      value: String(settings.customConcurrency || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY),
+      onChange: (e) => {
+        const clamped = Math.max(
+          1,
+          Math.min(DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY, Number(e.target.value) || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY),
+        );
+        updateSettings({ customConcurrency: clamped });
+        notifyChange(`自定义独立 API 并发上限已设为 ${clamped}（酒馆同款通道固定串行 1 防撞限流）。`);
+      },
+    });
 
-    // Read-only workspace storage display (Scheme 1A: locked inside authenticated ST user directory)
-    const storagePathText = health?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
-    secCard.appendChild(el('div', { className: 'lca-callout' }, [
-      el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '工作区文件存储位置（固定只读，不可更改）' }),
-      el('div', { className: 'lca-code-box', style: { margin: '4px 0 6px 0' }, textContent: storagePathText }),
+    card.append(
+      el('div', { className: 'lca-field' }, [
+        el('label', { textContent: '工具执行权限策略' }),
+        permSelect,
+      ]),
+      el('div', { className: 'lca-field' }, [
+        el('label', { textContent: `单次任务最大工具步数（${DEFAULT_LIMITS.MIN_AGENT_STEPS}–${DEFAULT_LIMITS.MAX_ALLOWED_AGENT_STEPS}）` }),
+        stepsInput,
+      ]),
+      el('div', { className: 'lca-field' }, [
+        el('label', { textContent: `自定义独立 API 最大并发数（1–${DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY}，默认 2）` }),
+        concInput,
+      ]),
       el('div', {
         className: 'lca-muted',
-        textContent:
-          '为守住云酒馆多用户隔离、Docker 卷自动持久化与手机 Termux 文件权限安全，工作区固定隔离在当前酒馆账号目录内；如需在外部编辑或转移，可通过导出卡/源码包获取。',
+        textContent: '安全沙箱红线：严禁开放通用 Shell，仅允许白名单文件工具与 tw_card.py 在当前账号隔离工作区内运行。',
       }),
-    ]));
+    );
 
-    // Export 1: Local JSON config backup export / import (zero cloud sync)
-    const includeKeyCb = el('input', { type: 'checkbox', checked: false });
-    const fileInput = el('input', {
-      type: 'file',
-      accept: '.json,application/json',
-      style: { display: 'none' },
-      onChange: async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        try {
-          const text = await file.text();
-          importLocalConfigBundle(text);
-          notifyChange('已成功导入本地配置文件。');
-        } catch (err) {
-          statusBanner = `导入失败：${err.message}`;
-          render();
-        } finally {
-          fileInput.value = '';
-        }
-      },
-    });
+    scroll.appendChild(card);
+  }
 
-    secCard.appendChild(el('div', { className: 'lca-callout' }, [
-      el('div', { style: { fontWeight: '600', marginBottom: '6px' }, textContent: '导出 1 · 本地配置备份 / 迁移（换设备恢复用，零联网同步）' }),
-      el('label', { className: 'lca-row', style: { fontSize: '12px', marginBottom: '8px', cursor: 'pointer' } }, [
-        includeKeyCb,
-        el('span', { textContent: '导出时包含本机浏览器保存的 API Key（请注意妥善保管导出文件）' }),
-      ]),
-      el('div', { className: 'lca-row' }, [
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '导出本地 JSON',
-          onClick: () => {
-            const json = exportLocalConfigBundle({ includeSecrets: includeKeyCb.checked });
-            const blob = new Blob([json], { type: 'application/json' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `local-card-agent-config-${new Date().toISOString().slice(0, 10)}.json`;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-          },
-        }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '导入本地 JSON',
-          onClick: () => fileInput.click(),
-        }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '重新查看 3 步引导',
-          onClick: () => onReopenOnboarding?.(),
-        }),
-        fileInput,
-      ]),
-    ]));
-
-    // Export 2: Development Diagnostics Report Export (permanent redaction, zero secrets, zero card prose)
-    const counts = diagnostics?.getCounts?.() || { requests: 0, tools: 0, errors: 0, hasParseSnippet: false };
-    const snippetCb = el('input', {
-      type: 'checkbox',
-      checked: includeParseSnippet,
-      onChange: (e) => {
-        includeParseSnippet = e.target.checked;
-      },
-    });
+  function renderStorageSubPage(scroll) {
+    scroll.appendChild(makeSubHeader('存储、备份与排错诊断'));
+    if (statusBanner) {
+      scroll.appendChild(el('div', {
+        className: `lca-callout ${statusIsError ? 'is-danger' : 'is-info'}`,
+        textContent: statusBanner,
+      }));
+    }
 
     const triggerDownload = (filename, content, mime) => {
       const blob = new Blob([content], { type: mime });
@@ -560,38 +1101,62 @@ export function renderSettingsPanel(container, {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
-    secCard.appendChild(el('div', { className: 'lca-callout is-info' }, [
-      el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '导出 2 · 开发排错诊断报告（修插件 / 报 Bug 专用）' }),
+    // Scheme 1A locked read-only path
+    const storagePathText = health?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
+    scroll.appendChild(el('div', { className: 'lca-card' }, [
+      el('div', { className: 'lca-card-title' }, [
+        el('span', { textContent: '工作区存储位置（方案 1A 锁定只读）' }),
+        el('span', { className: 'lca-pill is-ok', textContent: '多用户隔离' }),
+      ]),
+      el('div', { className: 'lca-code-box', textContent: storagePathText }),
+      el('div', {
+        className: 'lca-muted',
+        textContent: '为守住云酒馆多用户防越权、Docker 卷持久化与手机 Termux 权限安全，存储目录固定不可改；外部编辑请通过导出卡/源码包获取。',
+      }),
+    ]));
+
+    // Export 2: Development Diagnostics Report
+    const counts = diagnostics?.getCounts?.() || { requests: 0, tools: 0, errors: 0, hasParseSnippet: false };
+    const snippetCb = el('input', {
+      type: 'checkbox',
+      checked: includeParseSnippet,
+      onChange: (e) => { includeParseSnippet = e.target.checked; },
+    });
+
+    scroll.appendChild(el('div', { className: 'lca-card' }, [
+      el('div', { className: 'lca-card-title' }, [
+        el('span', { textContent: '导出 2 · 开发排错诊断报告' }),
+        el('span', { className: 'lca-pill is-accent', textContent: '永久脱敏' }),
+      ]),
       el('div', {
         className: 'lca-muted',
         style: { marginBottom: '8px' },
-        textContent:
-          `永久自动脱敏：严禁包含 API Key、Token、角色卡正文、对话内容与私密破限原文，仅记录 ST 能力矩阵、后端健康态、脱敏 SSE 骨架、工具错误码与异常栈。当前内存缓冲：请求 ${counts.requests} 条 · 工具 ${counts.tools} 条 · 异常 ${counts.errors} 条。`,
+        textContent: `严禁包含 API Key、Token、角色卡正文、对话内容与破限原文；仅记录 ST 能力矩阵、健康态、去内容 SSE 骨架、工具错误码与异常栈。缓冲：请求 ${counts.requests} · 工具 ${counts.tools} · 异常 ${counts.errors}。`,
       }),
-      el('label', { className: 'lca-row', style: { fontSize: '12px', marginBottom: '8px', cursor: 'pointer' } }, [
+      el('label', { className: 'lca-row', style: { fontSize: '12px', marginBottom: '10px', cursor: 'pointer' } }, [
         snippetCb,
         el('span', {
-          textContent: `附带最后一次工具格式解析失败的脱敏截断片段（≤500字，默认关闭${counts.hasParseSnippet ? '，当前有记录' : '，当前无记录'}）`,
+          textContent: `附带最后一次工具解析失败的脱敏截断片段（≤500字，默认关闭${counts.hasParseSnippet ? '，有记录' : '，无记录'}）`,
         }),
       ]),
       el('div', { className: 'lca-row' }, [
         el('button', {
           type: 'button',
           className: 'lca-btn is-sm is-primary',
-          textContent: '一键复制排错报告 (Markdown)',
+          textContent: '一键复制报告 (Markdown)',
           onClick: async () => {
             if (!buildDiagnosticBundle) return;
             const { markdown } = buildDiagnosticBundle({ includeLastParseSnippet: includeParseSnippet });
             try {
               await navigator.clipboard.writeText(markdown);
-              notifyChange('排错诊断报告（Markdown，已脱敏）已复制到剪贴板，可直接粘贴发给开发者或 AI 排查。');
+              notifyChange('排错诊断报告（Markdown，已脱敏）已复制到剪贴板。');
             } catch {
               triggerDownload(
                 `local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.md`,
                 markdown,
                 'text/markdown;charset=utf-8',
               );
-              notifyChange('当前浏览器限制剪贴板写入，已自动改为您下载 Markdown 排错报告文件。');
+              notifyChange('剪贴板受限，已自动下载 Markdown 排错报告。');
             }
           },
         }),
@@ -602,11 +1167,7 @@ export function renderSettingsPanel(container, {
           onClick: () => {
             if (!buildDiagnosticBundle) return;
             const { markdown } = buildDiagnosticBundle({ includeLastParseSnippet: includeParseSnippet });
-            triggerDownload(
-              `local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.md`,
-              markdown,
-              'text/markdown;charset=utf-8',
-            );
+            triggerDownload(`local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.md`, markdown, 'text/markdown;charset=utf-8');
           },
         }),
         el('button', {
@@ -616,11 +1177,7 @@ export function renderSettingsPanel(container, {
           onClick: () => {
             if (!buildDiagnosticBundle) return;
             const { report } = buildDiagnosticBundle({ includeLastParseSnippet: includeParseSnippet });
-            triggerDownload(
-              `local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.json`,
-              JSON.stringify(report, null, 2),
-              'application/json;charset=utf-8',
-            );
+            triggerDownload(`local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(report, null, 2), 'application/json;charset=utf-8');
           },
         }),
         el('button', {
@@ -635,21 +1192,82 @@ export function renderSettingsPanel(container, {
       ]),
     ]));
 
-    // Uninstall & Browser Cache Cleanup Box
+    // Export 1: Collapsible Local Config Backup / Migration
+    const includeKeyCb = el('input', { type: 'checkbox', checked: false });
+    const fileInput = el('input', {
+      type: 'file',
+      accept: '.json,application/json',
+      style: { display: 'none' },
+      onChange: async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          importLocalConfigBundle(text);
+          notifyChange('已成功导入本地配置文件。');
+        } catch (err) {
+          notifyChange(`导入失败：${err.message}`, true);
+        } finally {
+          fileInput.value = '';
+        }
+      },
+    });
+
+    const backupFold = el('details', { className: 'lca-fold' }, [
+      el('summary', { className: 'lca-fold-summary' }, [
+        el('span', { textContent: '导出 1 · 本地配置备份 / 迁移（JSON）' }),
+        el('span', { className: 'lca-pill', textContent: '零云同步' }),
+      ]),
+      el('div', { className: 'lca-fold-body' }, [
+        el('label', { className: 'lca-row', style: { fontSize: '12px', marginBottom: '8px', cursor: 'pointer' } }, [
+          includeKeyCb,
+          el('span', { textContent: '导出时包含本机浏览器保存的 API Key（请妥善保管导出文件）' }),
+        ]),
+        el('div', { className: 'lca-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            textContent: '导出本地 JSON',
+            onClick: () => {
+              const json = exportLocalConfigBundle({ includeSecrets: includeKeyCb.checked });
+              triggerDownload(`local-card-agent-config-${new Date().toISOString().slice(0, 10)}.json`, json, 'application/json');
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            textContent: '导入本地 JSON',
+            onClick: () => fileInput.click(),
+          }),
+          fileInput,
+        ]),
+      ]),
+    ]);
+
+    scroll.appendChild(backupFold);
+  }
+
+  function renderUninstallSubPage(scroll) {
+    scroll.appendChild(makeSubHeader('彻底卸载与缓存擦除', {
+      rightBadge: el('span', { className: 'lca-pill is-danger', textContent: '防误伤' }),
+    }));
+    if (statusBanner) {
+      scroll.appendChild(el('div', { className: 'lca-callout is-info', textContent: statusBanner }));
+    }
+
     const UNINSTALL_PREVIEW_CMD =
       `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --dry-run || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
     const UNINSTALL_RUN_CMD =
       `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --yes || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
 
-    let armedBrowserClean = false;
     const cleanBrowserBtn = el('button', {
       type: 'button',
       className: 'lca-btn is-sm is-danger',
-      textContent: '擦除本机浏览器缓存与密钥',
+      textContent: armedBrowserClean ? '再点一次确认擦除（不可恢复）' : '1. 擦除本机浏览器缓存与密钥',
       onClick: async () => {
         if (!armedBrowserClean) {
           armedBrowserClean = true;
-          cleanBrowserBtn.textContent = '再点一次确认擦除（不可恢复）';
+          render();
           return;
         }
         await cleanAllLocalExtensionData();
@@ -659,53 +1277,62 @@ export function renderSettingsPanel(container, {
       },
     });
 
-    const copyUninstallBtn = el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm',
-      textContent: '复制一键完整卸载命令',
-      onClick: async () => {
-        try {
-          await navigator.clipboard.writeText(UNINSTALL_RUN_CMD);
-          notifyChange('已复制一键完整卸载命令（先擦除浏览器缓存，再在 ST 根目录执行并重启酒馆即可彻底卸载，绝不误伤原卡与世界书）。');
-        } catch {
-          notifyChange('剪贴板不可用，请手动复制下方命令行。');
-        }
-      },
-    });
-
-    const copyDryRunBtn = el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm',
-      textContent: '复制预览清单命令 (--dry-run)',
-      onClick: async () => {
-        try {
-          await navigator.clipboard.writeText(UNINSTALL_PREVIEW_CMD);
-          notifyChange('已复制 --dry-run 预览命令，可先安全查看所有将删除的路径。');
-        } catch {
-          notifyChange('剪贴板不可用，请手动复制下方预览命令。');
-        }
-      },
-    });
-
-    secCard.appendChild(el('div', { className: 'lca-callout is-danger' }, [
-      el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '彻底卸载与缓存擦除（防误伤设计）' }),
-      el('div', {
-        className: 'lca-muted',
-        style: { marginBottom: '8px', color: '#fecaca' },
-        textContent:
-          '第一步点下方按钮擦除浏览器本地 Key 与缓存；第二步在 SillyTavern 根目录执行卸载命令即可一键清除扩展本体、后端垫片、工作区（cards/tw-workspace/.sessions）及 settings.json 残留键——多重指纹校验，绝不误删酒馆原角色卡、世界书、聊天记录与其他插件（加 --keep-workspaces 可保留卡源码）。',
-      }),
+    scroll.appendChild(el('div', { className: 'lca-card' }, [
+      el('div', { className: 'lca-callout is-danger' }, [
+        el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '两步彻底卸载（三重指纹校验，零误伤）' }),
+        el('div', {
+          className: 'lca-muted',
+          style: { color: '#fecaca' },
+          textContent: '第一步擦除浏览器本地 Key 与缓存；第二步在 SillyTavern 根目录运行一键卸载脚本即可清除扩展本体、后端垫片、工作区及 settings.json 残留键——绝不误伤酒馆原角色卡、世界书、聊天记录与其他插件（加 --keep-workspaces 可保留卡源码）。',
+        }),
+      ]),
       el('div', { className: 'lca-code-box', textContent: UNINSTALL_RUN_CMD }),
-      el('div', { className: 'lca-row' }, [cleanBrowserBtn, copyDryRunBtn, copyUninstallBtn]),
+      el('div', { className: 'lca-row' }, [
+        cleanBrowserBtn,
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: '复制预览命令 (--dry-run)',
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(UNINSTALL_PREVIEW_CMD);
+              notifyChange('已复制 --dry-run 预览命令，可先安全查看所有将删除的路径。');
+            } catch {
+              notifyChange('剪贴板不可用，请手动复制命令行。');
+            }
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: '复制完整卸载命令 (--yes)',
+          onClick: async () => {
+            try {
+              await navigator.clipboard.writeText(UNINSTALL_RUN_CMD);
+              notifyChange('已复制一键完整卸载命令，在 ST 根目录执行并重启酒馆即可彻底卸载。');
+            } catch {
+              notifyChange('剪贴板不可用，请手动复制上方命令行。');
+            }
+          },
+        }),
+      ]),
     ]));
+  }
 
-    secCard.appendChild(el('div', {
-      className: 'lca-muted',
-      textContent:
-        '零额外联网红线：本插件绝不收集遥测、不上传日志与卡包、不调用酒馆主聊天 Generate()；辅助子代理模型池与可选自配搜索入口（默认关闭）将在 Phase 3 按同一本地密钥策略接入。',
-    }));
+  function render() {
+    const settings = getSettings();
+    container.innerHTML = '';
+    const scroll = el('div', { className: 'lca-scroll' });
 
-    scroll.appendChild(secCard);
+    if (subPage === 'api') renderApiSubPage(scroll, settings);
+    else if (subPage === 'api-editor') renderApiEditorSubPage(scroll);
+    else if (subPage === 'presets') renderPresetsSubPage(scroll, settings);
+    else if (subPage === 'ui') renderUiSubPage(scroll, settings);
+    else if (subPage === 'agent') renderAgentSubPage(scroll, settings);
+    else if (subPage === 'storage') renderStorageSubPage(scroll);
+    else if (subPage === 'uninstall') renderUninstallSubPage(scroll);
+    else renderRootMenu(scroll, settings);
+
     container.appendChild(scroll);
   }
 
