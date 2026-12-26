@@ -64,9 +64,24 @@ export const TOOL_SCHEMAS = Object.freeze({
     },
   },
   [TOOL_NAMES.INSPECT_ST_CONTEXT]: {
-    description: '只读获取当前酒馆前端上下文摘要（当前选中角色、世界书绑定名、API 模式等；绝不修改聊天记录）。',
+    description: '只读获取当前酒馆前端上下文摘要（当前选中角色、世界书绑定名、API 模式、按需前端体检快照等；绝不修改聊天记录）。',
     args: {
       include_recent_messages: { type: 'integer', required: false, default: 0, min: 0, max: 10, desc: '可选读取最近试玩楼层数（0 表示不读正文）' },
+      include_frontend_errors: { type: 'boolean', required: false, default: false, desc: '是否执行一次按需视口前端体检并附带报错摘要' },
+    },
+  },
+  [TOOL_NAMES.SPAWN_SUBAGENT]: {
+    description: '派发一个受控单层子代理完成子任务（如专项检索、初稿撰写、规范核对；硬限嵌套深度 1，子代理不可再派发子代理）。',
+    args: {
+      task: { type: 'string', required: true, multiline: true, desc: '清晰、自包含的子任务说明与期望输出格式' },
+      model_id: { type: 'string', required: false, default: '', desc: '可选指定模型池中的方案 ID（仅在“多模型池”模式下生效；留空则按当前策略自动选择）' },
+    },
+  },
+  [TOOL_NAMES.WEB_SEARCH]: {
+    description: '调用用户主动开启并自配的外部搜索引擎检索公开参考资料（仅在用户设置中显式开启后可用，结果已截断）。',
+    args: {
+      query: { type: 'string', required: true, desc: '搜索关键词' },
+      max_results: { type: 'integer', required: false, default: DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS, min: 1, max: DEFAULT_LIMITS.WEB_SEARCH_MAX_RESULTS, desc: '最多返回结果条数' },
     },
   },
 });
@@ -125,7 +140,7 @@ function validateToolArgs(toolName, rawArgs, allowedTools) {
     if (argDef.multiline) {
       // Preserve exact multiline content without trimming
       normalized[argName] = typeof rawVal === 'string' ? rawVal : String(rawVal ?? '');
-      if (argDef.required && argName === 'old_text' && normalized[argName].length === 0) {
+      if (argDef.required && (argName === 'old_text' || argName === 'task') && normalized[argName].trim().length === 0) {
         errors.push(`工具 ${toolName} 的 "${argName}" 不能为空`);
       }
       continue;
@@ -359,7 +374,7 @@ export function extractStreamingPreview(rawSoFar) {
   };
 }
 
-export function buildToolProtocolPrompt(allowedTools = PHASE1_DEFAULT_TOOLS) {
+export function buildToolProtocolPrompt(allowedTools = PHASE1_DEFAULT_TOOLS, options = {}) {
   const toolDocs = allowedTools
     .filter((name) => Boolean(TOOL_SCHEMAS[name]))
     .map((name) => {
@@ -372,6 +387,15 @@ export function buildToolProtocolPrompt(allowedTools = PHASE1_DEFAULT_TOOLS) {
       return `- **${name}**：${def.description}\n${argLines.join('\n')}`;
     })
     .join('\n');
+
+  const poolModels = Array.isArray(options?.subagentPool) ? options.subagentPool : [];
+  const subagentPoolSection = allowedTools.includes(TOOL_NAMES.SPAWN_SUBAGENT) && poolModels.length > 0
+    ? [
+        '',
+        '### 可选子代理模型池（调用 spawn_subagent 时可按任务特长指定 model_id）',
+        ...poolModels.map((m) => `- \`model_id: ${m.id}\` — ${m.name}${m.model ? ` (${m.model})` : ''}${m.specialty ? `：${m.specialty}` : ''}`),
+      ]
+    : [];
 
   return [
     '## 工具调用协议（纯文本防碰撞格式，严格遵守）',
@@ -393,10 +417,11 @@ export function buildToolProtocolPrompt(allowedTools = PHASE1_DEFAULT_TOOLS) {
     `1. 每次要调用工具时，可在同一回复中连续写 1~4 个 ${PROTOCOL_MARKERS.TOOL_CALL_BEGIN} ... ${PROTOCOL_MARKERS.TOOL_CALL_END} 块，并在最后一个工具块之后**立刻换行输出** ${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL} 停止生成，等待系统回传真实工具结果。`,
     `2. 严禁在 ${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL} 之后继续猜测或假装工具返回结果。`,
     '3. 当任务已完成、无需再调用工具时，直接用自然语言回复用户，不要输出工具块和哨兵。',
-    '4. 写文件（write_file）和改文件（edit_file）的多行正文必须放在 `<<<LCA_ARG:参数名>>>` 与 `<<<LCA_END_ARG:参数名>>>` 独占行之间。',
+    '4. 写文件（write_file）、改文件（edit_file）和派发子代理（spawn_subagent）的多行正文必须放在 `<<<LCA_ARG:参数名>>>` 与 `<<<LCA_END_ARG:参数名>>>` 独占行之间。',
     '',
     '### 当前可用工具列表',
     toolDocs,
+    ...subagentPoolSection,
   ].join('\n');
 }
 

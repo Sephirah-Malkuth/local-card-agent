@@ -1,0 +1,213 @@
+import { DEFAULT_LIMITS } from '../shared/constants.js';
+import { WorkspaceError } from './user-workspace.mjs';
+
+const activeSearchControllers = new Set();
+
+export function abortAllSearchRequests() {
+  for (const ctrl of activeSearchControllers) {
+    try {
+      ctrl.abort('SERVER_EXIT');
+    } catch {
+      // ignore
+    }
+  }
+  activeSearchControllers.clear();
+}
+
+function redactSearchSecret(text, secret) {
+  let str = String(text || '');
+  if (secret && secret.length >= 4) {
+    str = str.split(secret).join('[REDACTED]');
+  }
+  str = str.replace(
+    /(https?:\/\/)([^\s/@"'`<>]+@)?([^\s/?#"'`<>]+)([^\s?#"'`<>]*)(\?[^\s#"'`<>]*)?/gi,
+    (_m, proto, _creds, host, pathname, query) => `${proto}${host}${pathname || ''}${query ? '?[REDACTED_QUERY]' : ''}`,
+  );
+  str = str.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
+  str = str.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]');
+  return str;
+}
+
+function parseValidatedSearchUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new WorkspaceError('搜索端点 URL 格式无效，请在设置中检查搜索引擎地址。', 400, 'INVALID_SEARCH_URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new WorkspaceError('搜索端点仅支持 http:// 或 https:// 协议。', 400, 'INVALID_SEARCH_URL');
+  }
+  return parsed;
+}
+
+function normalizeSearchResults(payload, maxResults) {
+  let rawItems = [];
+  if (Array.isArray(payload)) {
+    rawItems = payload;
+  } else if (Array.isArray(payload?.results)) {
+    rawItems = payload.results;
+  } else if (Array.isArray(payload?.organic)) {
+    rawItems = payload.organic;
+  } else if (Array.isArray(payload?.web?.results)) {
+    rawItems = payload.web.results;
+  } else if (Array.isArray(payload?.data)) {
+    rawItems = payload.data;
+  } else if (Array.isArray(payload?.items)) {
+    rawItems = payload.items;
+  }
+
+  const normalized = [];
+  for (const item of rawItems.slice(0, maxResults)) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title ?? item.name ?? '').trim().slice(0, 200);
+    const url = String(item.url ?? item.link ?? item.href ?? '').trim().slice(0, 300);
+    const snippet = String(
+      item.content ?? item.snippet ?? item.description ?? item.text ?? item.body ?? '',
+    ).trim().slice(0, 1200);
+    if (!title && !snippet && !url) continue;
+    normalized.push({ title, url, snippet });
+  }
+
+  const answer = typeof payload?.answer === 'string' ? payload.answer.trim().slice(0, 1500) : '';
+  return { answer, items: normalized };
+}
+
+function formatTruncatedOutput({ query, answer, items, fallbackRawText }) {
+  const parts = [`搜索关键词：${query}`];
+  if (answer) {
+    parts.push(`摘要：${answer}`);
+  }
+  if (items.length > 0) {
+    items.forEach((item, idx) => {
+      parts.push(`${idx + 1}. ${item.title || '(无标题)'}${item.url ? ` (${item.url})` : ''}\n   ${item.snippet || ''}`);
+    });
+  } else if (fallbackRawText) {
+    parts.push(fallbackRawText);
+  } else {
+    parts.push('（未返回匹配的搜索结果）');
+  }
+
+  const fullText = parts.join('\n\n');
+  const maxChars = DEFAULT_LIMITS.WEB_SEARCH_MAX_CHARS;
+  if (fullText.length > maxChars) {
+    return {
+      text: `${fullText.slice(0, maxChars)}\n\n...[搜索结果已按安全上限截断，共 ${fullText.length} 字符]`,
+      truncated: true,
+    };
+  }
+  return { text: fullText, truncated: false };
+}
+
+/**
+ * Executes an opt-in user-configured web search request via transient in-memory apiKey.
+ * Strict redlines:
+ * - apiKey is NEVER written to disk and NEVER logged.
+ * - All errors are redacted before returning to client.
+ * - Response content is strictly truncated to WEB_SEARCH_MAX_CHARS (8000) to avoid context blowup.
+ */
+export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.fetch } = {}) {
+  const endpointUrl = String(body.endpointUrl || '').trim();
+  const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+  const query = String(body.query || '').trim();
+  const method = String(body.method || 'POST').trim().toUpperCase() === 'GET' ? 'GET' : 'POST';
+  const queryParam = String(body.queryParam || 'q').trim() || 'q';
+  const maxResults = Math.max(
+    1,
+    Math.min(DEFAULT_LIMITS.WEB_SEARCH_MAX_RESULTS, Number(body.maxResults) || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS),
+  );
+
+  if (!endpointUrl) {
+    throw new WorkspaceError('请先在设置中配置搜索引擎 URL。', 400, 'MISSING_SEARCH_URL');
+  }
+  if (!query) {
+    throw new WorkspaceError('web_search 缺少搜索关键词 query。', 400, 'EMPTY_QUERY');
+  }
+
+  const parsedUrl = parseValidatedSearchUrl(endpointUrl);
+
+  const headers = {
+    Accept: 'application/json, text/plain;q=0.9',
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+    headers['X-API-Key'] = apiKey;
+  }
+
+  let targetUrl = parsedUrl.toString();
+  const fetchOpts = { method, headers };
+
+  if (method === 'GET' || targetUrl.includes('{query}')) {
+    if (targetUrl.includes('{query}')) {
+      targetUrl = targetUrl.replace(/\{query\}/g, encodeURIComponent(query));
+    } else {
+      parsedUrl.searchParams.set(queryParam, query);
+      targetUrl = parsedUrl.toString();
+    }
+    fetchOpts.method = 'GET';
+  } else {
+    headers['Content-Type'] = 'application/json';
+    fetchOpts.body = JSON.stringify({
+      query,
+      max_results: maxResults,
+      ...(apiKey ? { api_key: apiKey } : {}),
+    });
+  }
+
+  const controller = new AbortController();
+  activeSearchControllers.add(controller);
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort('WEB_SEARCH_TIMEOUT');
+    }
+  }, DEFAULT_LIMITS.WEB_SEARCH_TIMEOUT_MS);
+  fetchOpts.signal = controller.signal;
+
+  try {
+    const resp = await fetchImpl(targetUrl, fetchOpts);
+    const rawText = await resp.text().catch(() => '');
+
+    if (!resp.ok) {
+      const safeErr = redactSearchSecret(rawText.slice(0, 300), apiKey);
+      throw new WorkspaceError(
+        `搜索接口返回 HTTP ${resp.status}${safeErr ? `：${safeErr}` : ''}`,
+        resp.status >= 400 && resp.status < 600 ? resp.status : 502,
+        'WEB_SEARCH_UPSTREAM_ERROR',
+      );
+    }
+
+    let parsedJson = null;
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      parsedJson = null;
+    }
+
+    const { answer, items } = parsedJson ? normalizeSearchResults(parsedJson, maxResults) : { answer: '', items: [] };
+    const formatted = formatTruncatedOutput({
+      query,
+      answer,
+      items,
+      fallbackRawText: parsedJson ? '' : redactSearchSecret(rawText.slice(0, DEFAULT_LIMITS.WEB_SEARCH_MAX_CHARS), apiKey),
+    });
+
+    return {
+      ok: true,
+      query,
+      resultCount: items.length,
+      truncated: formatted.truncated,
+      results: items,
+      text: formatted.text,
+    };
+  } catch (error) {
+    if (error instanceof WorkspaceError) throw error;
+    if (controller.signal.aborted && controller.signal.reason === 'WEB_SEARCH_TIMEOUT') {
+      throw new WorkspaceError('联网搜索超时（15 秒），请检查搜索引擎地址或网络。', 504, 'WEB_SEARCH_TIMEOUT');
+    }
+    const safeMsg = redactSearchSecret(error?.message || '联网搜索请求失败', apiKey);
+    throw new WorkspaceError(`联网搜索失败：${safeMsg}`, 502, 'WEB_SEARCH_ERROR');
+  } finally {
+    clearTimeout(timer);
+    activeSearchControllers.delete(controller);
+  }
+}

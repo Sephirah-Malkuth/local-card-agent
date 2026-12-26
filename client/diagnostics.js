@@ -317,12 +317,17 @@ export function createDiagnosticsCollector() {
             }
           : null,
         stExplicitParamKeys: Object.keys(pickExplicitLlmParams(settings.stParams)),
+        subagentMode: settings.subagent?.mode || 'follow_main',
+        subagentPoolCount: Array.isArray(settings.subagent?.pool) ? settings.subagent.pool.length : 0,
+        webSearchEnabled: Boolean(settings.webSearch?.enabled),
+        webSearchOrigin: settings.webSearch?.enabled ? sanitizeUrlToOrigin(settings.webSearch.endpointUrl) : null,
         selectedPresetPromptCount: checkedPresetEntries.length,
         selectedPresetEntriesMeta: checkedPresetEntries,
         selectedExtensionPromptMeta: checkedExtPrompts,
       },
       uiState: {
         activeView,
+        workbenchViewMode: settings.workbenchViewMode || 'chat',
         windowMode: settings.windowMode,
         entries: settings.entries,
         permissionMode: settings.permissionMode,

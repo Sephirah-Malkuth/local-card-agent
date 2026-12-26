@@ -12,13 +12,23 @@ async function inspectWorkspaceSummary(userCtx, workspaceId) {
   const cardDir = path.join(userCtx.cardsRoot, workspaceId);
   const srcDir = path.join(cardDir, 'src');
   const sessionsDir = path.join(cardDir, '.sessions');
+  const metaPath = path.join(cardDir, '.meta.json');
 
-  const [cardStat, srcEntries, sessionFiles, hasNextMd] = await Promise.all([
+  const [cardStat, srcEntries, sessionFiles, hasNextMd, metaRaw, hasOriginalBackup] = await Promise.all([
     fs.stat(cardDir).catch(() => null),
     fs.readdir(srcDir, { withFileTypes: true }).catch(() => []),
     fs.readdir(sessionsDir).catch(() => []),
     fileExists(path.join(cardDir, 'NEXT.md')),
+    fs.readFile(metaPath, 'utf8').catch(() => ''),
+    fileExists(path.join(cardDir, '.backups', 'original.png')),
   ]);
+
+  let meta = null;
+  try {
+    meta = metaRaw ? JSON.parse(metaRaw) : null;
+  } catch {
+    meta = null;
+  }
 
   let activeSessionCount = 0;
   let archivedSessionCount = 0;
@@ -41,6 +51,12 @@ async function inspectWorkspaceSummary(userCtx, workspaceId) {
   return {
     id: workspaceId,
     isSandbox: workspaceId === DEFAULT_WORKSPACE_ID,
+    cardName: meta?.cardName || '',
+    origin: meta?.origin || (workspaceId === DEFAULT_WORKSPACE_ID ? 'sandbox' : 'workspace'),
+    stAvatar: meta?.stAvatar || null,
+    boundWorldName: meta?.boundWorldName || null,
+    hasOriginalBackup,
+    lastSyncAt: meta?.lastSyncAt || null,
     sessionCount: activeSessionCount,
     archivedSessionCount,
     totalSessionCount: activeSessionCount + archivedSessionCount,

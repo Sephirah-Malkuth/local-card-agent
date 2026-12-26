@@ -25,6 +25,7 @@ async function requestJson(method, pathSuffix, body = undefined, signal = undefi
     const err = new Error(errMsg);
     err.status = resp.status;
     err.code = data?.code || 'API_ERROR';
+    err.data = data;
     throw err;
   }
   return data;
@@ -89,6 +90,107 @@ export function executeTool(workspaceId = DEFAULT_WORKSPACE_ID, name, args = {},
   return requestJson('POST', '/tools/execute', { workspaceId, name, args }, signal);
 }
 
+export function executeWebSearch(payload, signal = undefined) {
+  return requestJson('POST', '/tools/web-search', payload, signal);
+}
+
 export function fetchCustomModels({ baseUrl, apiKey = '' }, signal = undefined) {
   return requestJson('POST', '/llm/models', { baseUrl, apiKey }, signal);
+}
+
+// ── Phase 2 & 4: Official TW Pull & Dual-Track Update ──
+
+export function getTwStatus() {
+  return requestJson('GET', '/tw/status');
+}
+
+export function pullTw(signal = undefined) {
+  return requestJson('POST', '/tw/pull', {}, signal);
+}
+
+export function directUpdateTw(signal = undefined) {
+  return requestJson('POST', '/tw/update/direct', {}, signal);
+}
+
+export function stageSmartUpdateTw(signal = undefined) {
+  return requestJson('POST', '/tw/update/smart-stage', {}, signal);
+}
+
+export function applySmartUpdateTw() {
+  return requestJson('POST', '/tw/update/smart-apply', {});
+}
+
+export function rollbackTw() {
+  return requestJson('POST', '/tw/update/rollback', {});
+}
+
+export function checkTw() {
+  return requestJson('POST', '/tw/check', {});
+}
+
+// ── Phase 2: Card Library, Lazy Diff, Checkpoints & In-Place Hot Writeback ──
+
+export function listStCharacters() {
+  return requestJson('GET', '/cards/st-characters');
+}
+
+export function readStWorldbook(worldName) {
+  return requestJson('GET', `/cards/st-worldbook?name=${encodeURIComponent(worldName || '')}`);
+}
+
+export function importCardFromSt({ avatar, workspaceId = '' }) {
+  return requestJson('POST', '/cards/import-from-st', { avatar, workspaceId });
+}
+
+export function createBlankCard({ workspaceId = '', name, creator = '', description = '', firstMes = '', worldName = '' }) {
+  return requestJson('POST', '/cards/create-blank', {
+    workspaceId,
+    name,
+    creator,
+    description,
+    firstMes,
+    worldName,
+  });
+}
+
+export function getCardDetails(workspaceId = DEFAULT_WORKSPACE_ID) {
+  return requestJson('GET', `/cards/${encodeURIComponent(workspaceId)}`);
+}
+
+export function getCardDiffSummary(workspaceId = DEFAULT_WORKSPACE_ID) {
+  return requestJson('GET', `/cards/${encodeURIComponent(workspaceId)}/diff`);
+}
+
+export function getCardFileDiff(workspaceId = DEFAULT_WORKSPACE_ID, filePath) {
+  return requestJson(
+    'GET',
+    `/cards/${encodeURIComponent(workspaceId)}/diff/file?path=${encodeURIComponent(filePath || '')}`,
+  );
+}
+
+export function checkCard(workspaceId = DEFAULT_WORKSPACE_ID) {
+  return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/check`, {});
+}
+
+export function applyCardToSt(workspaceId = DEFAULT_WORKSPACE_ID, { resolution = '', newCardName = '' } = {}) {
+  return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/apply`, {
+    resolution,
+    newCardName,
+  });
+}
+
+export function listCardCheckpoints(workspaceId = DEFAULT_WORKSPACE_ID) {
+  return requestJson('GET', `/cards/${encodeURIComponent(workspaceId)}/checkpoints`);
+}
+
+export function createCardCheckpoint(workspaceId = DEFAULT_WORKSPACE_ID, label = '手动检查点') {
+  return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/checkpoints`, { label });
+}
+
+export function restoreCardCheckpoint(workspaceId = DEFAULT_WORKSPACE_ID, checkpointId) {
+  return requestJson(
+    'POST',
+    `/cards/${encodeURIComponent(workspaceId)}/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+    {},
+  );
 }

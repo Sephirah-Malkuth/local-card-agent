@@ -1,11 +1,14 @@
 import { DEFAULT_LIMITS } from '../shared/constants.js';
 import { WorkspaceError, resolveUserContext } from './user-workspace.mjs';
 import { abortAllProxyRequests } from './llm-proxy.mjs';
+import { abortAllSearchRequests } from './web-search.mjs';
 import { registerHealthRoutes } from './routes/health.mjs';
+import { registerWorkspaceRoutes } from './routes/workspaces.mjs';
 import { registerSessionRoutes } from './routes/sessions.mjs';
 import { registerToolRoutes } from './routes/tools.mjs';
 import { registerLlmRoutes } from './routes/llm.mjs';
-import { registerWorkspaceRoutes } from './routes/workspaces.mjs';
+import { registerTwRoutes } from './routes/tw.mjs';
+import { registerCardRoutes } from './routes/cards.mjs';
 
 function readJsonBodyFallback(req) {
   return new Promise((resolve, reject) => {
@@ -84,11 +87,15 @@ function errorHandlerMiddleware(error, _req, res, _next) {
   }
   const status = error instanceof WorkspaceError ? error.statusCode : 500;
   const code = error instanceof WorkspaceError ? error.code : 'INTERNAL_ERROR';
-  res.status(status).json({
+  const payload = {
     ok: false,
     code,
     error: error?.message || '服务端内部错误',
-  });
+  };
+  if (error?.details && typeof error.details === 'object') {
+    Object.assign(payload, error.details);
+  }
+  res.status(status).json(payload);
 }
 
 export async function init(router) {
@@ -100,10 +107,13 @@ export async function init(router) {
   registerSessionRoutes(router);
   registerToolRoutes(router);
   registerLlmRoutes(router);
+  registerTwRoutes(router);
+  registerCardRoutes(router);
 
   router.use(errorHandlerMiddleware);
 }
 
 export async function exit() {
   abortAllProxyRequests();
+  abortAllSearchRequests();
 }

@@ -16,6 +16,7 @@ import {
   ensureWorkspaceDirs,
   fileExists,
 } from './user-workspace.mjs';
+import { validateCardStructure } from './png-card.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -404,6 +405,53 @@ function validateTwCardExtraArgs(rawArgsJson) {
   return parsed;
 }
 
+async function runNodeCardCheckFallback(dirs, subcommand, reasonNote) {
+  const cardJsonPath = path.join(dirs.srcDir, 'card.json');
+  const raw = await fs.readFile(cardJsonPath, 'utf8');
+  const cardMeta = JSON.parse(raw);
+  const firstMes = await fs.readFile(path.join(dirs.srcDir, 'greetings', '000-first_mes.md'), 'utf8').catch(() => '');
+  const description = await fs.readFile(path.join(dirs.srcDir, 'description.md'), 'utf8').catch(() => '');
+  const wbMetaRaw = await fs.readFile(path.join(dirs.srcDir, 'worldbook', 'meta.json'), 'utf8').catch(() => '');
+  let characterBook;
+  if (wbMetaRaw) {
+    const wbMeta = JSON.parse(wbMetaRaw);
+    const entries = [];
+    for (const row of wbMeta.entries || []) {
+      const entryContent = await fs.readFile(path.join(dirs.srcDir, row.file), 'utf8').catch(() => '');
+      entries.push({ ...(row.entry || {}), content: entryContent });
+    }
+    characterBook = {
+      name: wbMeta.name || '',
+      description: wbMeta.description || '',
+      extensions: wbMeta.extensions || {},
+      entries,
+    };
+  }
+
+  const candidate = {
+    spec: cardMeta.spec || 'chara_card_v3',
+    spec_version: cardMeta.spec_version || '3.0',
+    data: {
+      ...cardMeta,
+      description,
+      first_mes: firstMes,
+      ...(characterBook ? { character_book: characterBook } : {}),
+    },
+  };
+  const validation = validateCardStructure(candidate);
+  return {
+    subcommand,
+    engine: 'node-fallback',
+    exit_code: validation.valid ? 0 : 1,
+    stdout: JSON.stringify({
+      ...validation,
+      fallbackReason: reasonNote,
+      termuxHint: '手机 Termux 如需完整 Python tw_card.py 工具链，可选运行 pkg install python。',
+    }, null, 2),
+    stderr: validation.valid ? '' : validation.errors.join('\n'),
+  };
+}
+
 export async function toolRunTwCard(userCtx, workspaceId, args = {}) {
   const subcommand = String(args.subcommand || '').trim();
   if (!TW_CARD_ALLOWED_SUBCOMMANDS.includes(subcommand)) {
@@ -424,10 +472,16 @@ export async function toolRunTwCard(userCtx, workspaceId, args = {}) {
     'scripts',
     'tw_card.py',
   );
+  const hasTwCardScript = await fileExists(twCardScript);
+  const hasSrcCardJson = await fileExists(path.join(dirs.srcDir, 'card.json'));
 
-  if (!(await fileExists(twCardScript))) {
+  if (!hasTwCardScript) {
+    if ((subcommand === 'check' || subcommand === 'inspect') && hasSrcCardJson) {
+      return withCardLock(`${userCtx.handle}:${dirs.workspaceId}`, () =>
+        runNodeCardCheckFallback(dirs, subcommand, '未安装 tw_card.py，已自动降级为纯 Node.js 结构校验'));
+    }
     throw new WorkspaceError(
-      '当前用户工作区尚未安装官方 TavernWeave 工具链（缺少 tw_card.py）。请在后续步骤完成官方 TW 工作区拉取后再调用。',
+      '当前用户工作区尚未安装官方 TavernWeave 工具链（缺少 tw_card.py）。请在引导或首页「TW 工作区」一键拉取官方 TW 后再调用。',
       409,
       'TW_WORKSPACE_MISSING',
     );
@@ -448,15 +502,21 @@ export async function toolRunTwCard(userCtx, workspaceId, args = {}) {
       );
       return {
         subcommand,
+        engine: 'python3',
         exit_code: 0,
         stdout: String(stdout || '').slice(0, 16000),
         stderr: String(stderr || '').slice(0, 4000),
       };
     } catch (error) {
+      const missingPython = error?.code === 'ENOENT' || /not found|ENOENT/i.test(String(error?.message || ''));
+      if (missingPython && (subcommand === 'check' || subcommand === 'inspect') && hasSrcCardJson) {
+        return runNodeCardCheckFallback(dirs, subcommand, '当前环境未安装 python3，已自动使用纯 Node.js 轻量校验兜底');
+      }
       const code = typeof error?.code === 'number' ? error.code : 1;
       const timedOut = Boolean(error?.killed);
       return {
         subcommand,
+        engine: 'python3',
         exit_code: code,
         timed_out: timedOut,
         stdout: String(error?.stdout || '').slice(0, 16000),

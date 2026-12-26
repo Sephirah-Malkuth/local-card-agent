@@ -1383,6 +1383,375 @@
   white-space: nowrap;
 }
 
+/* ── Phase 2-4: Segmented Tabs, Lazy Red-Green Diff, Conflict Modal & IDE Dual View ── */
+.lca-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  padding: 4px;
+}
+
+.lca-tab-btn {
+  flex: 1 1 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lca-tab-btn:hover {
+  color: var(--lca-text);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-tab-btn.is-active {
+  color: var(--lca-text);
+  background: var(--lca-accent-soft);
+  border-color: rgba(108, 140, 255, 0.45);
+}
+
+.lca-conflict-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.lca-change-summary-card {
+  margin-top: 8px;
+  border-color: rgba(108, 140, 255, 0.35);
+}
+
+.lca-diff-file {
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  background: var(--lca-bg);
+  margin-bottom: 6px;
+  overflow: hidden;
+}
+
+.lca-diff-file-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  user-select: none;
+}
+
+.lca-diff-file-summary::-webkit-details-marker {
+  display: none;
+}
+
+.lca-diff-file-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.lca-diff-file-path {
+  font-family: var(--lca-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-diff-file-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  font-family: var(--lca-mono);
+  font-size: 11px;
+}
+
+.lca-diff-stat-add {
+  color: var(--lca-ok);
+  font-weight: 600;
+}
+
+.lca-diff-stat-del {
+  color: var(--lca-danger);
+  font-weight: 600;
+}
+
+.lca-diff-body {
+  border-top: 1px solid var(--lca-border);
+  background: #0a0c10;
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--lca-mono);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.lca-diff-fold-banner {
+  padding: 6px 10px;
+  background: var(--lca-warn-soft);
+  color: #fde68a;
+  font-family: var(--lca-font);
+  font-size: 11px;
+  border-bottom: 1px solid rgba(251, 191, 36, 0.3);
+}
+
+.lca-diff-hunk-sep {
+  padding: 4px 10px;
+  background: rgba(108, 140, 255, 0.1);
+  color: var(--lca-accent);
+  font-size: 11px;
+  border-top: 1px solid var(--lca-border);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 8px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.lca-diff-line.is-add {
+  background: rgba(52, 211, 153, 0.14);
+  color: #bbf7d0;
+}
+
+.lca-diff-line.is-del {
+  background: rgba(248, 113, 113, 0.15);
+  color: #fecaca;
+}
+
+.lca-diff-line.is-ctx {
+  color: #9aa3b8;
+}
+
+.lca-diff-ln {
+  flex: 0 0 38px;
+  text-align: right;
+  padding-right: 8px;
+  color: rgba(154, 163, 184, 0.55);
+  user-select: none;
+}
+
+.lca-diff-sign {
+  flex: 0 0 14px;
+  font-weight: 700;
+  user-select: none;
+}
+
+.lca-diff-code {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* ── Phase 4: Pure Chat ↔ IDE Dual View ── */
+.lca-ide-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lca-ide-mobile-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--lca-surface);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-ide-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.lca-ide-pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lca-ide-pane-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px;
+  background: var(--lca-surface);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-ide-tree-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lca-file-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lca-file-item:hover {
+  background: var(--lca-surface-elevated);
+}
+
+.lca-file-item.is-selected {
+  background: var(--lca-accent-soft);
+  border-color: rgba(108, 140, 255, 0.45);
+}
+
+.lca-file-path {
+  font-family: var(--lca-mono);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-ide-center-tabs {
+  flex: 0 0 auto;
+  display: none;
+  gap: 4px;
+  padding: 6px 8px;
+  background: var(--lca-surface);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-ide-editor-slot,
+.lca-ide-diff-slot {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.lca-ide-editor-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--lca-surface-elevated);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-code-editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: #0a0c10;
+  color: #dbe6ff;
+  font-family: var(--lca-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 10px 12px;
+}
+
+/* Mobile (<860px): Single active pane selected by top segmented tabs */
+@media (max-width: 859px) {
+  .lca-ide-tree-pane,
+  .lca-ide-center-pane,
+  .lca-ide-chat-pane {
+    display: none;
+    flex: 1 1 auto;
+  }
+
+  .lca-ide-shell[data-mobile-tab="chat"] .lca-ide-chat-pane {
+    display: flex;
+  }
+
+  .lca-ide-shell[data-mobile-tab="files"] .lca-ide-tree-pane {
+    display: flex;
+    flex: 0 0 38%;
+    max-height: 38%;
+    border-bottom: 1px solid var(--lca-border);
+  }
+
+  .lca-ide-shell[data-mobile-tab="files"] .lca-ide-grid {
+    flex-direction: column;
+  }
+
+  .lca-ide-shell[data-mobile-tab="files"] .lca-ide-center-pane {
+    display: flex;
+    flex: 1 1 62%;
+  }
+
+  .lca-ide-shell[data-mobile-tab="diff"] .lca-ide-center-pane,
+  .lca-ide-shell[data-mobile-tab="checkpoints"] .lca-ide-center-pane {
+    display: flex;
+  }
+}
+
+/* Wide screen (>=860px): Classic 3-pane IDE layout */
+@media (min-width: 860px) {
+  .lca-ide-mobile-tabs {
+    display: none;
+  }
+
+  .lca-ide-center-tabs {
+    display: flex;
+  }
+
+  .lca-ide-tree-pane {
+    flex: 0 0 220px;
+    border-right: 1px solid var(--lca-border);
+  }
+
+  .lca-ide-center-pane {
+    flex: 1 1 auto;
+    border-right: 1px solid var(--lca-border);
+  }
+
+  .lca-ide-chat-pane {
+    flex: 0 0 min(380px, 38%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .lca-orb,
   .lca-shell,

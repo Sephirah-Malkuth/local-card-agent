@@ -5,7 +5,9 @@ import {
   DEFAULT_WORKSPACE_ID,
   PERMISSION_MODES,
   STORAGE_KEYS,
+  SUBAGENT_MODES,
   WINDOW_MODES,
+  WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
   pickExplicitLlmParams,
 } from '../shared/constants.js';
@@ -27,9 +29,22 @@ export const DEFAULT_SETTINGS = Object.freeze({
     extensionMenu: true,
   },
   windowMode: WINDOW_MODES.FULLSCREEN,
+  workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT,
   permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
   maxSteps: DEFAULT_LIMITS.MAX_AGENT_STEPS,
   customConcurrency: DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
+  subagent: {
+    mode: SUBAGENT_MODES.FOLLOW_MAIN,
+    fixedProfileId: 'st',
+    pool: [], // [{ profileId: 'st' | '<customProfileId>', specialty: '' }]
+  },
+  webSearch: {
+    enabled: false, // STRICTLY disabled by default; NEVER stores apiKey!
+    endpointUrl: '',
+    method: 'POST',
+    queryParam: 'q',
+    maxResults: DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
+  },
   activeWorkspaceId: DEFAULT_WORKSPACE_ID,
   activeSessionId: '',
   homeSessionsCollapsed: false,
@@ -89,6 +104,45 @@ function normalizeCustomProfileMeta(raw) {
   };
 }
 
+function normalizeSubagentConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = Object.values(SUBAGENT_MODES).includes(src.mode)
+    ? src.mode
+    : SUBAGENT_MODES.FOLLOW_MAIN;
+  const fixedProfileId = String(src.fixedProfileId || 'st').trim() || 'st';
+  const rawPool = Array.isArray(src.pool) ? src.pool : [];
+  const seen = new Set();
+  const pool = [];
+  for (const item of rawPool) {
+    if (!item || typeof item !== 'object') continue;
+    const profileId = String(item.profileId || '').trim();
+    if (!profileId || seen.has(profileId)) continue;
+    seen.add(profileId);
+    pool.push({
+      profileId,
+      specialty: String(item.specialty || '').trim().slice(0, 120),
+    });
+  }
+  return { mode, fixedProfileId, pool };
+}
+
+function normalizeWebSearchConfig(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    enabled: Boolean(src.enabled),
+    endpointUrl: String(src.endpointUrl || '').trim(),
+    method: String(src.method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST',
+    queryParam: String(src.queryParam || 'q').trim().slice(0, 40) || 'q',
+    maxResults: Math.max(
+      1,
+      Math.min(
+        DEFAULT_LIMITS.WEB_SEARCH_MAX_RESULTS,
+        Number(src.maxResults) || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
+      ),
+    ),
+  };
+}
+
 /**
  * Returns non-secret plugin settings stored in ST `extensionSettings['local-card-agent']`.
  * Defensively strips any accidental `apiKey` field so secrets NEVER touch server `settings.json`.
@@ -123,6 +177,11 @@ export function getSettings() {
   }
 
   target.stParams = normalizeLlmParams(target.stParams);
+  target.workbenchViewMode = Object.values(WORKBENCH_VIEW_MODES).includes(target.workbenchViewMode)
+    ? target.workbenchViewMode
+    : WORKBENCH_VIEW_MODES.CHAT;
+  target.subagent = normalizeSubagentConfig(target.subagent);
+  target.webSearch = normalizeWebSearchConfig(target.webSearch);
   target.homeSessionsCollapsed = Boolean(target.homeSessionsCollapsed);
   target.showArchivedSessions = Boolean(target.showArchivedSessions);
   target.sidebarCollapsed = Boolean(target.sidebarCollapsed);
@@ -153,6 +212,9 @@ export function saveSettings() {
       }
     }
   }
+  if (settings.webSearch && Object.prototype.hasOwnProperty.call(settings.webSearch, 'apiKey')) {
+    delete settings.webSearch.apiKey;
+  }
   const ctx = getContextSafe();
   try {
     ctx?.saveSettingsDebounced?.();
@@ -167,6 +229,12 @@ export function updateSettings(patch) {
   if (Object.prototype.hasOwnProperty.call(safePatch, 'stParams')) {
     safePatch.stParams = normalizeLlmParams(safePatch.stParams);
   }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'subagent')) {
+    safePatch.subagent = normalizeSubagentConfig(safePatch.subagent);
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'webSearch')) {
+    safePatch.webSearch = normalizeWebSearchConfig(safePatch.webSearch);
+  }
   if (Array.isArray(safePatch.customProfiles)) {
     safePatch.customProfiles = safePatch.customProfiles.map((p) => normalizeCustomProfileMeta(p));
   }
@@ -179,17 +247,21 @@ export function updateSettings(patch) {
 
 function readSecretsStore() {
   const ls = getLocalStorageSafe();
-  if (!ls) return { version: 1, apiKeys: {} };
+  if (!ls) return { version: 1, apiKeys: {}, webSearchApiKey: '' };
   try {
     const raw = ls.getItem(STORAGE_KEYS.LOCAL_SECRETS);
-    if (!raw) return { version: 1, apiKeys: {} };
+    if (!raw) return { version: 1, apiKeys: {}, webSearchApiKey: '' };
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || typeof parsed.apiKeys !== 'object') {
-      return { version: 1, apiKeys: {} };
+    if (!parsed || typeof parsed !== 'object') {
+      return { version: 1, apiKeys: {}, webSearchApiKey: '' };
     }
-    return { version: 1, apiKeys: { ...parsed.apiKeys } };
+    return {
+      version: 1,
+      apiKeys: parsed.apiKeys && typeof parsed.apiKeys === 'object' ? { ...parsed.apiKeys } : {},
+      webSearchApiKey: typeof parsed.webSearchApiKey === 'string' ? parsed.webSearchApiKey : '',
+    };
   } catch {
-    return { version: 1, apiKeys: {} };
+    return { version: 1, apiKeys: {}, webSearchApiKey: '' };
   }
 }
 
@@ -200,10 +272,55 @@ function writeSecretsStore(store) {
     ls.setItem(STORAGE_KEYS.LOCAL_SECRETS, JSON.stringify({
       version: 1,
       apiKeys: store.apiKeys || {},
+      webSearchApiKey: typeof store.webSearchApiKey === 'string' ? store.webSearchApiKey : '',
     }));
   } catch {
     // ignore quota error
   }
+}
+
+export function getWebSearchApiKey() {
+  const store = readSecretsStore();
+  return store.webSearchApiKey || '';
+}
+
+export function setWebSearchApiKey(apiKey) {
+  const store = readSecretsStore();
+  store.webSearchApiKey = String(apiKey || '').trim();
+  writeSecretsStore(store);
+}
+
+export function getCustomProfileWithKey(profileId) {
+  if (!profileId || profileId === 'st') return null;
+  const settings = getSettings();
+  const profile = settings.customProfiles.find((p) => p.id === profileId) || null;
+  if (!profile) return null;
+  return {
+    ...profile,
+    params: normalizeLlmParams(profile.params),
+    apiKey: getProfileApiKey(profile.id),
+  };
+}
+
+export function getSubagentPoolDescriptors(settingsOverride = null) {
+  const settings = settingsOverride || getSettings();
+  const sub = normalizeSubagentConfig(settings.subagent);
+  if (sub.mode !== SUBAGENT_MODES.MODEL_POOL || sub.pool.length === 0) {
+    return [];
+  }
+  const byId = new Map((settings.customProfiles || []).map((p) => [p.id, p]));
+  const out = [];
+  for (const item of sub.pool) {
+    if (item.profileId === 'st') {
+      out.push({ id: 'st', name: '复用酒馆同款 API', model: 'ST', specialty: item.specialty });
+    } else {
+      const prof = byId.get(item.profileId);
+      if (prof) {
+        out.push({ id: prof.id, name: prof.name, model: prof.model, specialty: item.specialty });
+      }
+    }
+  }
+  return out;
 }
 
 export function getProfileApiKey(profileId) {
@@ -388,6 +505,9 @@ export function importLocalConfigBundle(jsonText) {
     windowMode: Object.values(WINDOW_MODES).includes(incoming.windowMode)
       ? incoming.windowMode
       : WINDOW_MODES.FULLSCREEN,
+    workbenchViewMode: Object.values(WORKBENCH_VIEW_MODES).includes(incoming.workbenchViewMode)
+      ? incoming.workbenchViewMode
+      : WORKBENCH_VIEW_MODES.CHAT,
     permissionMode: Object.values(PERMISSION_MODES).includes(incoming.permissionMode)
       ? incoming.permissionMode
       : PERMISSION_MODES.WORKSPACE_AUTO,
@@ -402,17 +522,24 @@ export function importLocalConfigBundle(jsonText) {
         Number(incoming.customConcurrency) || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
       ),
     ),
+    subagent: normalizeSubagentConfig(incoming.subagent),
+    webSearch: normalizeWebSearchConfig(incoming.webSearch),
     homeSessionsCollapsed: Boolean(incoming.homeSessionsCollapsed),
     showArchivedSessions: Boolean(incoming.showArchivedSessions),
     sidebarCollapsed: Boolean(incoming.sidebarCollapsed),
   });
 
-  if (parsed.localSecrets?.apiKeys && typeof parsed.localSecrets.apiKeys === 'object') {
+  if (parsed.localSecrets && typeof parsed.localSecrets === 'object') {
     const store = readSecretsStore();
-    for (const [id, key] of Object.entries(parsed.localSecrets.apiKeys)) {
-      if (typeof key === 'string' && key.trim()) {
-        store.apiKeys[id] = key.trim();
+    if (parsed.localSecrets.apiKeys && typeof parsed.localSecrets.apiKeys === 'object') {
+      for (const [id, key] of Object.entries(parsed.localSecrets.apiKeys)) {
+        if (typeof key === 'string' && key.trim()) {
+          store.apiKeys[id] = key.trim();
+        }
       }
+    }
+    if (typeof parsed.localSecrets.webSearchApiKey === 'string' && parsed.localSecrets.webSearchApiKey.trim()) {
+      store.webSearchApiKey = parsed.localSecrets.webSearchApiKey.trim();
     }
     writeSecretsStore(store);
   }

@@ -322,6 +322,142 @@ export function inspectStContextSnapshot({ includeRecentMessages = 0 } = {}) {
   return snapshot;
 }
 
+/**
+ * Strictly read-only MVU / chat variable snapshot (never mutates gameplay state).
+ */
+export function readMvuVariablesSnapshot() {
+  const ctx = getContextSafe();
+  const sources = [];
+  let variables = null;
+
+  try {
+    const helper = globalThis.TavernHelper;
+    if (typeof helper?.getVariables === 'function') {
+      const chatVars = helper.getVariables({ type: 'chat' });
+      if (chatVars && typeof chatVars === 'object' && Object.keys(chatVars).length > 0) {
+        variables = chatVars;
+        sources.push('TavernHelper.getVariables(chat)');
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  if (!variables && ctx?.chatMetadata?.variables && typeof ctx.chatMetadata.variables === 'object') {
+    if (Object.keys(ctx.chatMetadata.variables).length > 0) {
+      variables = ctx.chatMetadata.variables;
+      sources.push('context.chatMetadata.variables');
+    }
+  }
+
+  // Also check latest floor's variables/stat_data (common MVU storage pattern)
+  let latestFloorStatData = null;
+  const chatArr = Array.isArray(ctx?.chat) ? ctx.chat : [];
+  for (let i = chatArr.length - 1; i >= Math.max(0, chatArr.length - 5); i -= 1) {
+    const msg = chatArr[i];
+    const msgVars = Array.isArray(msg?.variables)
+      ? msg.variables[msg.swipe_id ?? 0] || msg.variables[0]
+      : msg?.variables;
+    if (msgVars && typeof msgVars === 'object' && Object.keys(msgVars).length > 0) {
+      latestFloorStatData = {
+        floor: i,
+        data: msgVars,
+      };
+      sources.push(`context.chat[${i}].variables`);
+      break;
+    }
+  }
+
+  if (!variables && !latestFloorStatData) {
+    return {
+      available: false,
+      sources: [],
+      note: '当前聊天未检测到 MVU / stat_data 变量数据（或尚未进入含变量的试玩对话）。',
+    };
+  }
+
+  return {
+    available: true,
+    sources,
+    chatVariables: variables,
+    latestFloorVariables: latestFloorStatData,
+  };
+}
+
+/**
+ * Refreshes SillyTavern's in-memory character & worldbook caches after an in-place hot writeback
+ * so edits take effect immediately without a full browser F5 reload.
+ * Redline: strictly NEVER calls Generate(), saveChat(), or substituteParams().
+ */
+export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } = {}) {
+  const ctx = getContextSafe();
+  const result = {
+    refreshedCharacters: false,
+    refreshedWorldInfo: false,
+    emittedEvents: [],
+    needsManualReload: false,
+  };
+
+  // 1. Refresh ST character list in memory
+  try {
+    const getCharsFn = ctx?.getCharacters || globalThis.getCharacters;
+    if (typeof getCharsFn === 'function') {
+      await getCharsFn();
+      result.refreshedCharacters = true;
+    }
+  } catch {
+    // ignore
+  }
+
+  // 2. Refresh ST worldbook list & cached world data
+  if (worldName) {
+    try {
+      const updateWiList = ctx?.updateWorldInfoList || globalThis.updateWorldInfoList;
+      if (typeof updateWiList === 'function') {
+        await updateWiList();
+        result.refreshedWorldInfo = true;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const loadWi = ctx?.loadWorldInfo || globalThis.loadWorldInfo;
+      if (typeof loadWi === 'function') {
+        await loadWi(worldName);
+        result.refreshedWorldInfo = true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // 3. Emit ST UI update events defensively if available
+  try {
+    const eventSource = ctx?.eventSource;
+    const eventTypes = ctx?.event_types || ctx?.eventTypes || {};
+    if (eventSource?.emit) {
+      if (eventTypes.CHARACTER_EDITED && avatar) {
+        const chid = Array.isArray(ctx?.characters)
+          ? ctx.characters.findIndex((c) => c?.avatar === avatar)
+          : -1;
+        if (chid >= 0) {
+          await eventSource.emit(eventTypes.CHARACTER_EDITED, { detail: { id: chid, character: ctx.characters[chid] } });
+          result.emittedEvents.push('CHARACTER_EDITED');
+        }
+      }
+      if (worldName && eventTypes.WORLDINFO_UPDATED) {
+        await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName);
+        result.emittedEvents.push('WORLDINFO_UPDATED');
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  result.needsManualReload = !result.refreshedCharacters && Boolean(avatar);
+  return result;
+}
+
 export function isFetchWrapped() {
   try {
     if (typeof globalThis.fetch !== 'function') return false;

@@ -1,21 +1,31 @@
 import { PHASE1_DEFAULT_TOOLS } from '../shared/constants.js';
 import { buildToolProtocolPrompt } from '../shared/tool-protocol.js';
 
-function buildBaseSystemPrompt({ workspaceId, twInstalled, enabledTools }) {
+function buildBaseSystemPrompt({
+  workspaceId,
+  twInstalled,
+  enabledTools,
+  subagentPool = [],
+  isSubagent = false,
+}) {
   const twNote = twInstalled
     ? '当前用户工作区已安装官方 TavernWeave（`scope: tw` 只读），编写正式角色卡时可查阅其中的 `.agents/skills/` 与 `AGENTS.md`。'
-    : '当前处于工作区沙箱环境（官方 TavernWeave 规则库尚未拉取，可在 Phase 2 一键拉取）；你现在可以在当前卡工作区（`scope: card`，默认 `src/` 子目录）自由进行文件读写与修改验证。';
+    : '当前用户尚未拉取官方 TavernWeave 规则库（可在首页「TW 工作区」一键 0 Token 拉取）；你现在可以在当前卡工作区（`scope: card`，默认 `src/` 子目录）自由进行文件读写与结构校验。';
+
+  const roleHeader = isSubagent
+    ? '你是「本地Agent写卡器」派发的受控单层辅助子代理（嵌套深度 = 1，禁止再次派发子代理）。请专注高效地完成主代理委派的具体子任务，并输出清晰、可直接汇总的结果。'
+    : '你是运行在 SillyTavern 内部的「本地Agent写卡器」专业助手，负责协助用户规划、编写、修改与排查 SillyTavern 角色卡源码与前端文件。';
 
   return [
-    '你是运行在 SillyTavern 内部的「本地Agent写卡器」专业助手，负责协助用户规划、编写、修改与排查 SillyTavern 角色卡源码与前端文件。',
+    roleHeader,
     '',
     '## 工作区与安全边界',
-    `- 当前活动工作区 ID：\`${workspaceId}\`（所有写入/编辑仅限当前卡工作区内，严禁触碰 .sessions / .backups / .checkpoints 内部目录）。`,
+    `- 当前活动工作区 ID：\`${workspaceId}\`（所有写入/编辑仅限当前卡工作区内，严禁触碰 .sessions / .backups / .checkpoints / .baseline / .meta.json 内部目录与元数据）。`,
     `- ${twNote}`,
     '- 无通用 Shell（bash）权限；请只使用下方白名单工具完成文件检索、读写、编辑与上下文查看。',
     '- 回复简洁清晰，默认使用中文；修改文件前先读清楚相关上下文，完成后明确汇报改动路径与结果。',
     '',
-    buildToolProtocolPrompt(enabledTools),
+    buildToolProtocolPrompt(enabledTools, { subagentPool }),
   ].join('\n');
 }
 
@@ -37,6 +47,8 @@ export function assembleAgentMessages({
   workspaceId = '_sandbox',
   twInstalled = false,
   enabledTools = PHASE1_DEFAULT_TOOLS,
+  subagentPool = [],
+  isSubagent = false,
   presetEntries = [],
   selectedPresetPromptIds = [],
   extensionPrompts = [],
@@ -91,7 +103,13 @@ export function assembleAgentMessages({
 
   const baseSystem = {
     role: 'system',
-    content: buildBaseSystemPrompt({ workspaceId, twInstalled, enabledTools }),
+    content: buildBaseSystemPrompt({
+      workspaceId,
+      twInstalled,
+      enabledTools,
+      subagentPool,
+      isSubagent,
+    }),
   };
 
   // Build clean history array
@@ -133,8 +151,12 @@ export function formatUserMessageWithAttachments(userText, attachments = []) {
     return cleanText;
   }
   const blocks = attachments.map((att) => {
-    const header = `[引用文件: ${att.path}${att.range ? ` (${att.range})` : ''}]`;
-    return `${header}\n\`\`\`\n${att.content}\n\`\`\``;
+    const label = att.label || att.path || '上下文引用';
+    const kind = att.kind || 'file';
+    const prefix = kind === 'file'
+      ? `[引用文件: ${att.path}${att.range ? ` (${att.range})` : ''}]`
+      : `[${label}${att.range ? ` (${att.range})` : ''}]`;
+    return `${prefix}\n\`\`\`\n${att.content}\n\`\`\``;
   });
   return `${cleanText}\n\n${blocks.join('\n\n')}`;
 }

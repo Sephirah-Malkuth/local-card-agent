@@ -1,7 +1,17 @@
 export const PLUGIN_ID = 'local-card-agent';
 export const PLUGIN_DISPLAY_NAME = '本地Agent写卡器';
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.4.0';
 export const API_BASE = `/api/plugins/${PLUGIN_ID}`;
+
+export const TW_OFFICIAL = Object.freeze({
+  REPO: 'LiarMTTT/TavernWeave',
+  REPO_URL: 'https://github.com/LiarMTTT/TavernWeave',
+  LICENSE: 'PolyForm Noncommercial License 1.0.0',
+  TARBALL_URLS: Object.freeze([
+    'https://codeload.github.com/LiarMTTT/TavernWeave/tar.gz/refs/heads/main',
+    'https://github.com/LiarMTTT/TavernWeave/archive/refs/heads/main.tar.gz',
+  ]),
+});
 
 export const STORAGE_KEYS = Object.freeze({
   EXTENSION_SETTINGS: PLUGIN_ID,
@@ -22,12 +32,24 @@ export const DEFAULT_LIMITS = Object.freeze({
   SEARCH_MAX_FILES: 500,
   SEARCH_TIMEOUT_MS: 5000,
   TW_CARD_TIMEOUT_MS: 30000,
+  TW_FETCH_TIMEOUT_MS: 60000,
+  TW_TARBALL_MAX_BYTES: 64 * 1024 * 1024,
   ST_CHANNEL_CONCURRENCY: 1,
   CUSTOM_CHANNEL_CONCURRENCY: 2,
   CUSTOM_CHANNEL_MAX_CONCURRENCY: 3,
   STREAM_RENDER_THROTTLE_MS: 100,
   MAX_JSON_BODY_BYTES: 4 * 1024 * 1024,
   MAX_SESSION_MESSAGES: 200,
+  MAX_CHECKPOINTS_PER_CARD: 10,
+  DIFF_LARGE_FILE_BYTES: 50 * 1024,
+  DIFF_LARGE_FILE_LINES: 1500,
+  DIFF_CONTEXT_LINES: 5,
+  SUBAGENT_MAX_DEPTH: 1,
+  SUBAGENT_MAX_STEPS: 10,
+  WEB_SEARCH_TIMEOUT_MS: 15000,
+  WEB_SEARCH_MAX_CHARS: 8000,
+  WEB_SEARCH_DEFAULT_RESULTS: 5,
+  WEB_SEARCH_MAX_RESULTS: 10,
 });
 
 export const DEFAULT_WORKSPACE_ID = '_sandbox';
@@ -36,6 +58,8 @@ export const RESERVED_CARD_DIRS = Object.freeze([
   '.sessions',
   '.backups',
   '.checkpoints',
+  '.baseline',
+  '.meta.json',
 ]);
 
 export const TW_CARD_ALLOWED_SUBCOMMANDS = Object.freeze([
@@ -63,6 +87,8 @@ export const TOOL_NAMES = Object.freeze({
   SEARCH_FILES: 'search_files',
   RUN_TW_CARD: 'run_tw_card',
   INSPECT_ST_CONTEXT: 'inspect_st_context',
+  SPAWN_SUBAGENT: 'spawn_subagent',
+  WEB_SEARCH: 'web_search',
 });
 
 export const PHASE1_DEFAULT_TOOLS = Object.freeze([
@@ -75,6 +101,20 @@ export const PHASE1_DEFAULT_TOOLS = Object.freeze([
   TOOL_NAMES.INSPECT_ST_CONTEXT,
 ]);
 
+export function resolveEnabledTools({
+  allowSubagent = false,
+  enableWebSearch = false,
+} = {}) {
+  const list = [...PHASE1_DEFAULT_TOOLS];
+  if (allowSubagent) {
+    list.push(TOOL_NAMES.SPAWN_SUBAGENT);
+  }
+  if (enableWebSearch) {
+    list.push(TOOL_NAMES.WEB_SEARCH);
+  }
+  return list;
+}
+
 export const PERMISSION_MODES = Object.freeze({
   WORKSPACE_AUTO: 'workspace_auto',
   STRICT: 'strict',
@@ -84,6 +124,17 @@ export const WINDOW_MODES = Object.freeze({
   FULLSCREEN: 'fullscreen',
   DRAWER: 'drawer',
   FLOATING: 'floating',
+});
+
+export const WORKBENCH_VIEW_MODES = Object.freeze({
+  CHAT: 'chat',
+  IDE: 'ide',
+});
+
+export const SUBAGENT_MODES = Object.freeze({
+  FOLLOW_MAIN: 'follow_main',
+  FIXED_PROFILE: 'fixed_profile',
+  MODEL_POOL: 'model_pool',
 });
 
 export const CHANNEL_MODES = Object.freeze({

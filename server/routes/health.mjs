@@ -6,7 +6,8 @@ import {
   PLUGIN_ID,
   PLUGIN_VERSION,
 } from '../../shared/constants.js';
-import { ensureWorkspaceDirs, fileExists } from '../user-workspace.mjs';
+import { ensureWorkspaceDirs } from '../user-workspace.mjs';
+import { getTwStatus } from '../tw-updater.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -36,20 +37,10 @@ export function registerHealthRoutes(router) {
   router.get('/health', async (req, res, next) => {
     try {
       const userCtx = req.lcaUser;
-      const dirs = await ensureWorkspaceDirs(userCtx, DEFAULT_WORKSPACE_ID);
-      const [python3, hasAgentsMd, hasTwCardPy] = await Promise.all([
+      await ensureWorkspaceDirs(userCtx, DEFAULT_WORKSPACE_ID);
+      const [python3, twStatus] = await Promise.all([
         probePython3(),
-        fileExists(path.join(dirs.twWorkspaceDir, 'AGENTS.md')),
-        fileExists(
-          path.join(
-            dirs.twWorkspaceDir,
-            '.agents',
-            'skills',
-            'sillytavern-card-pipeline',
-            'scripts',
-            'tw_card.py',
-          ),
-        ),
+        getTwStatus(userCtx),
       ]);
 
       const relPluginPath = path.relative(process.cwd(), userCtx.pluginRoot).replace(/\\/g, '/');
@@ -67,11 +58,8 @@ export function registerHealthRoutes(router) {
         workspacePathDisplay,
         nodeVersion: process.version,
         python3,
-        twWorkspace: {
-          installed: hasAgentsMd && hasTwCardPy,
-          hasAgentsMd,
-          hasTwCardPy,
-        },
+        nodePngFallbackAvailable: true,
+        twWorkspace: twStatus,
         defaultWorkspaceId: DEFAULT_WORKSPACE_ID,
       });
     } catch (error) {

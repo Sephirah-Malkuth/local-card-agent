@@ -61,6 +61,7 @@ export function createHomeView(container, {
   onCreateNewChat,
   onOpenLibrary,
   onOpenSettings,
+  onStartSmartUpdateSession,
   onSessionMutated,
 }) {
   let sessions = [];
@@ -70,6 +71,11 @@ export function createHomeView(container, {
   let loadError = '';
   let noticeText = '';
   let showTwDetail = false;
+  let twBusy = false;
+  let twActionMsg = '';
+  let twActionErr = false;
+  let twSmartStaged = null;
+  let showSmartConfirmModal = false;
   let renamingSessionKey = '';
   let renameDraft = '';
   let confirmDeleteKey = '';
@@ -269,9 +275,9 @@ export function createHomeView(container, {
       }),
       makeModuleCard({
         title: 'TW 工作区',
-        badgeText: twInstalled ? '已就绪' : '待拉取',
+        badgeText: twInstalled ? (health?.twWorkspace?.frontDoorVersion ? `v${health.twWorkspace.frontDoorVersion}` : '已就绪') : '待拉取',
         badgeClass: twInstalled ? 'is-ok' : 'is-warn',
-        subtitle: pyOk ? 'python3 可用 · 纯血 TW 路线' : '无 python3 · Phase 2 纯 JS 兜底',
+        subtitle: pyOk ? 'python3 可用 · 双轨更新' : '无 python3 · 纯 Node PNG 兜底',
         onClick: () => {
           showTwDetail = !showTwDetail;
           render();
@@ -288,9 +294,10 @@ export function createHomeView(container, {
     scroll.appendChild(moduleGrid);
 
     if (showTwDetail) {
-      scroll.appendChild(el('div', { className: 'lca-card' }, [
+      const tw = health?.twWorkspace || {};
+      const twCard = el('div', { className: 'lca-card' }, [
         el('div', { className: 'lca-card-title' }, [
-          el('span', { textContent: '官方 TavernWeave 工作区状态' }),
+          el('span', { textContent: '官方 TavernWeave 工作区（直连双轨更新）' }),
           el('button', {
             type: 'button',
             className: 'lca-btn is-sm',
@@ -303,24 +310,189 @@ export function createHomeView(container, {
         ]),
         el('div', { className: 'lca-row', style: { marginBottom: '8px' } }, [
           el('span', {
-            className: `lca-pill ${health?.twWorkspace?.hasAgentsMd ? 'is-ok' : 'is-warn'}`,
-            textContent: `AGENTS.md: ${health?.twWorkspace?.hasAgentsMd ? '已存在' : '待拉取'}`,
+            className: `lca-pill ${tw.hasAgentsMd ? 'is-ok' : 'is-warn'}`,
+            textContent: `AGENTS.md: ${tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : (tw.hasAgentsMd ? '已存在' : '待拉取')}`,
           }),
           el('span', {
-            className: `lca-pill ${health?.twWorkspace?.hasTwCardPy ? 'is-ok' : 'is-warn'}`,
-            textContent: `tw_card.py: ${health?.twWorkspace?.hasTwCardPy ? '已存在' : '待拉取'}`,
+            className: `lca-pill ${tw.skillCount > 0 ? 'is-ok' : 'is-warn'}`,
+            textContent: `技能数: ${tw.skillCount || 0}`,
           }),
           el('span', {
-            className: `lca-pill ${pyOk ? 'is-ok' : 'is-warn'}`,
-            textContent: pyOk ? `python3: ${health.python3.version}` : 'python3: 未安装',
+            className: `lca-pill ${pyOk ? 'is-ok' : 'is-accent'}`,
+            textContent: pyOk ? `python3: ${health.python3.version}` : '纯 Node PNG 兜底已就绪',
           }),
         ]),
+        twActionMsg
+          ? el('div', {
+              className: `lca-callout ${twActionErr ? 'is-danger' : 'is-info'}`,
+              textContent: twActionMsg,
+            })
+          : null,
+        el('div', { className: 'lca-row', style: { marginBottom: '8px' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            disabled: !connected || twBusy,
+            textContent: twBusy
+              ? '正在直连官方拉取...'
+              : (twInstalled ? '轨道 1 · 直接拉取更新（0 Token）' : '一键拉取官方 TW（0 Token）'),
+            onClick: async () => {
+              twBusy = true;
+              twActionMsg = '';
+              twActionErr = false;
+              render();
+              try {
+                const res = await apiClient.directUpdateTw();
+                twActionMsg = `直接拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，v${res.version}` : ''}），已通过自检且保留了你的自定义区块。`;
+                twActionErr = false;
+                await onRecheckHealth?.();
+              } catch (err) {
+                twActionMsg = `直接拉取失败：${err.message}`;
+                twActionErr = true;
+              } finally {
+                twBusy = false;
+                render();
+              }
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            disabled: !connected || twBusy,
+            textContent: '轨道 2 · Agent 智能更新（耗 Token）',
+            onClick: () => {
+              showSmartConfirmModal = true;
+              render();
+            },
+          }),
+          tw.backupAvailable
+            ? el('button', {
+                type: 'button',
+                className: 'lca-btn is-sm',
+                disabled: !connected || twBusy,
+                textContent: '从备份回滚',
+                onClick: async () => {
+                  twBusy = true;
+                  try {
+                    const res = await apiClient.rollbackTw();
+                    twActionMsg = `已从 .tw-backup 回滚 TW 工作区（版本：${res.status?.frontDoorVersion || '已恢复'}）。`;
+                    twActionErr = false;
+                    await onRecheckHealth?.();
+                  } catch (err) {
+                    twActionMsg = `回滚失败：${err.message}`;
+                    twActionErr = true;
+                  } finally {
+                    twBusy = false;
+                    render();
+                  }
+                },
+              })
+            : null,
+        ]),
+        twSmartStaged
+          ? el('div', { className: 'lca-callout is-warn' }, [
+              el('div', {
+                style: { fontWeight: '600', marginBottom: '4px' },
+                textContent: `隔离暂存新版已就绪（${twSmartStaged.currentVersion || '未安装'} → ${twSmartStaged.incomingVersion || '最新'}：+${twSmartStaged.summary?.addedCount || 0} / ~${twSmartStaged.summary?.modifiedCount || 0} / -${twSmartStaged.summary?.removedCount || 0}）`,
+              }),
+              el('div', { className: 'lca-row', style: { marginTop: '6px' } }, [
+                el('button', {
+                  type: 'button',
+                  className: 'lca-btn is-sm is-primary',
+                  textContent: '发起一次性迁移会话（耗 Token）',
+                  onClick: () => {
+                    onStartSmartUpdateSession?.({
+                      workspaceId: activeWs,
+                      title: `TW 智能更新 ${twSmartStaged.incomingVersion || ''}`.trim(),
+                      initialPrompt: twSmartStaged.suggestedPrompt,
+                    });
+                  },
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'lca-btn is-sm',
+                  disabled: twBusy,
+                  textContent: '直接应用暂存新版（0 Token）',
+                  onClick: async () => {
+                    twBusy = true;
+                    try {
+                      const res = await apiClient.applySmartUpdateTw();
+                      twSmartStaged = null;
+                      twActionMsg = `已将暂存新版应用到 TW 工作区（v${res.version || '最新'}）并通过自检。`;
+                      twActionErr = false;
+                      await onRecheckHealth?.();
+                    } catch (err) {
+                      twActionMsg = `应用暂存失败：${err.message}`;
+                      twActionErr = true;
+                    } finally {
+                      twBusy = false;
+                      render();
+                    }
+                  },
+                }),
+              ]),
+            ])
+          : null,
         el('div', {
           className: 'lca-muted',
           textContent:
-            '遵循纯血 TavernWeave（LiarMTTT/TavernWeave，PolyForm NC 1.0.0）路线：仓库零内嵌 TW 原文件，Phase 2 将接入纯 Node.js 异步 .tar.gz 直连拉取与无 python3 手机端轻量 PNG 读写兜底（Termux 如需完整校验也可运行 pkg install python）。',
+            '直连官方 LiarMTTT/TavernWeave（PolyForm Noncommercial License 1.0.0），零内嵌原文件，绝不触碰 cards/ 与 .sessions/。轨道 1 默认 0 Token 含备份与自检自动回滚；Termux 如需完整 Python tw_card.py 可选运行 pkg install python。',
         }),
-      ]));
+      ]);
+      scroll.appendChild(twCard);
+    }
+
+    if (showSmartConfirmModal) {
+      const overlay = el('div', { className: 'lca-confirm-modal' }, [
+        el('div', { className: 'lca-confirm-dialog' }, [
+          el('div', { className: 'lca-card-title' }, [
+            el('span', { textContent: '确认启动 · TW Agent 智能更新' }),
+            el('span', { className: 'lca-pill is-warn', textContent: '会消耗 Token' }),
+          ]),
+          el('div', {
+            className: 'lca-callout is-warn',
+            textContent:
+              '醒目提醒：轨道 2「Agent 智能更新」会将官方新版 TW 拉取到隔离暂存目录，并允许你发起独立一次性 Agent 迁移会话，该过程会消耗你当前已配置 API 的 Token。日常常规更新推荐使用免费的「轨道 1 · 0 Token 直接拉取」。',
+          }),
+          el('div', { className: 'lca-row', style: { justifyContent: 'flex-end', marginTop: '10px' } }, [
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: '取消',
+              onClick: () => {
+                showSmartConfirmModal = false;
+                render();
+              },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm is-primary',
+              disabled: twBusy,
+              textContent: '确认拉取至隔离暂存目录',
+              onClick: async () => {
+                showSmartConfirmModal = false;
+                twBusy = true;
+                twActionMsg = '';
+                twActionErr = false;
+                render();
+                try {
+                  twSmartStaged = await apiClient.stageSmartUpdateTw();
+                  twActionMsg = `已将官方新版 TW 拉取到隔离暂存目录（不影响现有工作区），请选择发起迁移会话或直接应用。`;
+                  twActionErr = false;
+                  await onRecheckHealth?.();
+                } catch (err) {
+                  twActionMsg = `拉取暂存失败：${err.message}`;
+                  twActionErr = true;
+                } finally {
+                  twBusy = false;
+                  render();
+                }
+              },
+            }),
+          ]),
+        ]),
+      ]);
+      scroll.appendChild(overlay);
     }
 
     // ── 3. Collapsible Session Management List (AGY Conversations) ──

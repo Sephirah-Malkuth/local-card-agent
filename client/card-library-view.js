@@ -33,35 +33,46 @@ function formatTime(ts) {
 }
 
 /**
- * Phase 1.5 Card Library & Workspace Entry View (seamlessly extends into Phase 2 full card import/hot-writeback).
+ * Full Phase 2 Card Library & Workspace View:
+ * - Dual Starting Points:
+ *   1. Import existing card from SillyTavern (permanent read-only original backup + auto external worldbook merge)
+ *   2. Create brand-new blank CCV3 card workspace from scratch
+ * - Isolated per-user workspaces list with quick links to Chat, Diff/Hot-Writeback, and IDE view
+ * - Persistent `.lca-scroll` container so in-place actions NEVER jump back to top
  */
 export function createCardLibraryView(container, {
   apiClient,
   getHealth,
   onBackHome,
   onOpenWorkspaceChat,
+  onOpenWorkspaceDiff,
+  onOpenWorkspaceIde,
   onWorkspaceChanged,
 }) {
   let workspaces = [];
+  let stCharacters = [];
   let loading = true;
   let hasLoadedOnce = false;
-  let newIdDraft = '';
+  let activePanel = 'workspaces'; // 'workspaces' | 'import' | 'blank'
+  let charSearch = '';
+  let importingAvatar = '';
+  let blankDraft = { name: '', workspaceId: '', creator: '', worldName: '', firstMes: '' };
+  let creating = false;
   let statusMsg = '';
   let isErrorMsg = false;
-  let creating = false;
   let destroyed = false;
 
-  // Persistent scroll container so in-place re-renders preserve scrollTop
   container.innerHTML = '';
   const scrollEl = el('div', { className: 'lca-scroll' });
   container.appendChild(scrollEl);
 
-  async function loadWorkspaces({ silent = false } = {}) {
+  async function loadAll({ silent = false } = {}) {
     const health = getHealth?.();
     if (!health?.ok) {
       loading = false;
       hasLoadedOnce = true;
       workspaces = [];
+      stCharacters = [];
       render();
       return;
     }
@@ -70,13 +81,17 @@ export function createCardLibraryView(container, {
       render();
     }
     try {
-      const resp = await apiClient.listWorkspaces();
+      const [wsResp, charsResp] = await Promise.all([
+        apiClient.listWorkspaces(),
+        apiClient.listStCharacters().catch(() => ({ characters: [] })),
+      ]);
       if (destroyed) return;
-      workspaces = resp?.workspaces || [];
+      workspaces = wsResp?.workspaces || [];
+      stCharacters = charsResp?.characters || [];
       hasLoadedOnce = true;
     } catch (err) {
       if (destroyed) return;
-      statusMsg = `加载工作区失败：${err.message}`;
+      statusMsg = `加载卡库失败：${err.message}`;
       isErrorMsg = true;
     } finally {
       if (!destroyed) {
@@ -86,16 +101,45 @@ export function createCardLibraryView(container, {
     }
   }
 
-  async function handleCreateWorkspace({ openChatAfter = false } = {}) {
-    const rawId = newIdDraft.trim();
-    if (!rawId) {
-      statusMsg = '请输入新工作区 ID（仅支持字母、数字、下划线 _ 或短横线 -）。';
+  async function handleImportStCard(charItem) {
+    if (importingAvatar) return;
+    importingAvatar = charItem.avatar;
+    statusMsg = '';
+    isErrorMsg = false;
+    render();
+    try {
+      const res = await apiClient.importCardFromSt({ avatar: charItem.avatar });
+      const wsId = res.workspaceId;
+      updateSettings({ activeWorkspaceId: wsId });
+      onWorkspaceChanged?.(wsId);
+      const mergeNote = res.worldMergeInfo?.mergedFromExternalWorld
+        ? `并已自动合并外部世界书（${res.worldMergeInfo.externalEntryCount} 条）`
+        : '';
+      statusMsg = `已将「${res.meta?.cardName || charItem.name}」入库至工作区「${wsId}」（永久只读原卡已备份${mergeNote ? `，${mergeNote}` : ''}）。`;
+      isErrorMsg = false;
+      activePanel = 'workspaces';
+      await loadAll({ silent: true });
+    } catch (err) {
+      statusMsg = `入库失败：${err.message}`;
+      isErrorMsg = true;
+      render();
+    } finally {
+      importingAvatar = '';
+      if (!destroyed) render();
+    }
+  }
+
+  async function handleCreateBlankCard({ openChatAfter = true } = {}) {
+    const name = blankDraft.name.trim();
+    if (!name) {
+      statusMsg = '请填写新角色卡的名称。';
       isErrorMsg = true;
       render();
       return;
     }
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(rawId)) {
-      statusMsg = '工作区 ID 格式无效：仅允许 1–64 位英文字母、数字、下划线 _ 或短横线 -。';
+    const rawId = blankDraft.workspaceId.trim();
+    if (rawId && !/^[a-zA-Z0-9_-]{1,64}$/.test(rawId)) {
+      statusMsg = '自定义工作区 ID 仅允许 1–64 位字母、数字、下划线或短横线。';
       isErrorMsg = true;
       render();
       return;
@@ -105,20 +149,27 @@ export function createCardLibraryView(container, {
     isErrorMsg = false;
     render();
     try {
-      const resp = await apiClient.createWorkspace(rawId);
-      const createdId = resp?.workspace?.id || rawId;
-      newIdDraft = '';
+      const res = await apiClient.createBlankCard({
+        workspaceId: rawId,
+        name,
+        creator: blankDraft.creator.trim(),
+        worldName: blankDraft.worldName.trim(),
+        firstMes: blankDraft.firstMes.trim(),
+      });
+      const createdId = res.workspaceId;
+      blankDraft = { name: '', workspaceId: '', creator: '', worldName: '', firstMes: '' };
       updateSettings({ activeWorkspaceId: createdId });
       onWorkspaceChanged?.(createdId);
       if (openChatAfter) {
         onOpenWorkspaceChat?.(createdId, { createNew: true });
         return;
       }
-      statusMsg = `已新建空白工作区「${createdId}」并设为当前活动工作区。`;
+      statusMsg = `已从零新建 CCV3 空白卡「${name}」（工作区：${createdId}）。`;
       isErrorMsg = false;
-      await loadWorkspaces({ silent: true });
+      activePanel = 'workspaces';
+      await loadAll({ silent: true });
     } catch (err) {
-      statusMsg = err?.message || '新建工作区失败';
+      statusMsg = `新建空白卡失败：${err.message}`;
       isErrorMsg = true;
       render();
     } finally {
@@ -136,10 +187,10 @@ export function createCardLibraryView(container, {
     const connected = Boolean(health?.ok);
     const storagePath = health?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
 
-    const scroll = document.createDocumentFragment();
+    const frag = document.createDocumentFragment();
 
-    // Sticky Subheader
-    scroll.appendChild(el('div', { className: 'lca-subpage-bar' }, [
+    // Header
+    frag.appendChild(el('div', { className: 'lca-subpage-bar' }, [
       el('button', {
         type: 'button',
         className: 'lca-btn is-sm',
@@ -147,175 +198,318 @@ export function createCardLibraryView(container, {
         onClick: () => onBackHome?.(),
       }),
       el('strong', { className: 'lca-subpage-title', textContent: '卡库与工作区' }),
-      el('span', { className: 'lca-pill is-accent', textContent: `${workspaces.length} 个` }),
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        disabled: !connected,
+        textContent: '刷新',
+        onClick: () => loadAll(),
+      }),
+    ]));
+
+    // Segmented Mode Tabs: My Workspaces | Import from ST | Create Blank Card
+    frag.appendChild(el('div', { className: 'lca-tabs-bar', style: { marginBottom: '12px' } }, [
+      el('button', {
+        type: 'button',
+        className: `lca-tab-btn ${activePanel === 'workspaces' ? 'is-active' : ''}`,
+        textContent: `我的卡库 (${workspaces.length})`,
+        onClick: () => { activePanel = 'workspaces'; render(); },
+      }),
+      el('button', {
+        type: 'button',
+        className: `lca-tab-btn ${activePanel === 'import' ? 'is-active' : ''}`,
+        textContent: `酒馆卡入库 (${stCharacters.length})`,
+        onClick: () => { activePanel = 'import'; render(); },
+      }),
+      el('button', {
+        type: 'button',
+        className: `lca-tab-btn ${activePanel === 'blank' ? 'is-active' : ''}`,
+        textContent: '+ 新建空卡',
+        onClick: () => { activePanel = 'blank'; render(); },
+      }),
     ]));
 
     if (statusMsg) {
-      scroll.appendChild(el('div', {
+      frag.appendChild(el('div', {
         className: `lca-callout ${isErrorMsg ? 'is-danger' : 'is-info'}`,
         textContent: statusMsg,
       }));
     }
 
-    // Create Blank Workspace Card
-    const newInput = el('input', {
-      className: 'lca-input',
-      value: newIdDraft,
-      maxlength: '64',
-      placeholder: '输入工作区 ID，例如：cyberpunk_girl_01',
-      disabled: !connected || creating,
-      onInput: (e) => { newIdDraft = e.target.value; },
-      onKeydown: (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          handleCreateWorkspace({ openChatAfter: true });
-        }
-      },
-    });
-
-    scroll.appendChild(el('div', { className: 'lca-card' }, [
-      el('div', { className: 'lca-card-title' }, [
-        el('span', { textContent: '新建空白卡工作区' }),
-        el('span', { className: 'lca-pill', textContent: '从零创作' }),
-      ]),
-      el('div', { className: 'lca-field' }, [
-        el('label', { textContent: '工作区标识（英文字母 / 数字 / _ / -）' }),
-        newInput,
-      ]),
-      el('div', { className: 'lca-row' }, [
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm is-primary',
-          textContent: creating ? '创建中...' : '新建并开写',
-          disabled: !connected || creating,
-          onClick: () => handleCreateWorkspace({ openChatAfter: true }),
-        }),
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: '仅创建工作区',
-          disabled: !connected || creating,
-          onClick: () => handleCreateWorkspace({ openChatAfter: false }),
-        }),
-      ]),
-    ]));
-
-    // Workspace List Card
-    const listCard = el('div', { className: 'lca-card' });
-    listCard.appendChild(el('div', { className: 'lca-card-title' }, [
-      el('span', { textContent: '当前账号隔离工作区' }),
-      el('button', {
-        type: 'button',
-        className: 'lca-btn is-sm',
-        textContent: '刷新',
-        disabled: !connected,
-        onClick: () => loadWorkspaces(),
-      }),
-    ]));
-
     if (!connected) {
-      listCard.appendChild(el('div', { className: 'lca-callout is-warn', textContent: '后端未连接，无法列举工作区。' }));
-    } else if (loading) {
-      listCard.appendChild(el('div', { className: 'lca-muted', textContent: '正在扫描隔离工作区...' }));
-    } else if (workspaces.length === 0) {
-      listCard.appendChild(el('div', { className: 'lca-muted', textContent: '暂无工作区。' }));
-    } else {
-      const wsList = el('div', { className: 'lca-session-list' });
-      for (const ws of workspaces) {
-        const isActive = ws.id === activeWs;
-        wsList.appendChild(el('div', { className: `lca-session-item ${isActive ? 'is-selected' : ''}` }, [
-          el('div', { className: 'lca-session-title-row' }, [
-            el('span', { className: 'lca-session-title', textContent: ws.id }),
-            el('div', { className: 'lca-row', style: { gap: '4px' } }, [
-              isActive ? el('span', { className: 'lca-pill is-accent', textContent: '当前活动' }) : null,
-              ws.isSandbox ? el('span', { className: 'lca-pill', textContent: '默认沙箱' }) : null,
+      frag.appendChild(el('div', {
+        className: 'lca-callout is-warn',
+        textContent: '后端 Server Plugin 尚未连接，无法读写当前账号的隔离卡库。',
+      }));
+    } else if (activePanel === 'import') {
+      const importCard = el('div', { className: 'lca-card' });
+      importCard.appendChild(el('div', { className: 'lca-card-title' }, [
+        el('span', { textContent: '起点 1 · 从酒馆已有角色卡入库' }),
+        el('span', { className: 'lca-pill is-ok', textContent: '纯 Node PNG 支持' }),
+      ]));
+      importCard.appendChild(el('div', {
+        className: 'lca-muted',
+        style: { marginBottom: '10px' },
+        textContent: '入库会自动保留永久只读原卡 PNG（.backups/original.png），并自动合并酒馆绑定的外部独立世界书；手机无 python3 亦可零依赖完成拆包与热回写。',
+      }));
+
+      const listHost = el('div');
+      const renderCharList = () => {
+        listHost.innerHTML = '';
+        const q = charSearch.trim().toLowerCase();
+        const filtered = q
+          ? stCharacters.filter((c) =>
+              c.name.toLowerCase().includes(q)
+              || c.avatar.toLowerCase().includes(q)
+              || (c.boundWorld || '').toLowerCase().includes(q))
+          : stCharacters;
+
+        if (filtered.length === 0) {
+          listHost.appendChild(el('div', {
+            className: 'lca-empty-inline',
+            textContent: stCharacters.length === 0
+              ? '当前账号的酒馆 characters 目录中未发现可用角色卡 PNG（外部卡请先导入酒馆后再在此入库）。'
+              : '未找到匹配的角色卡。',
+          }));
+          return;
+        }
+
+        const listEl = el('div', { className: 'lca-session-list' });
+        for (const ch of filtered.slice(0, 80)) {
+          const isBusy = importingAvatar === ch.avatar;
+          listEl.appendChild(el('div', { className: 'lca-session-item' }, [
+            el('div', { className: 'lca-session-title-row' }, [
+              el('span', { className: 'lca-session-title', textContent: ch.name }),
+              el('div', { className: 'lca-row', style: { gap: '4px' } }, [
+                el('span', { className: 'lca-pill', textContent: ch.spec || 'png' }),
+                ch.hasExternalWorld
+                  ? el('span', { className: 'lca-pill is-ok', textContent: '含外部世界书' })
+                  : (ch.embeddedWorldEntries > 0 ? el('span', { className: 'lca-pill', textContent: `内嵌书 ${ch.embeddedWorldEntries}` }) : null),
+              ]),
             ]),
-          ]),
-          el('div', {
-            className: 'lca-muted',
-            style: { margin: '4px 0 8px 0' },
-            textContent: `活跃会话 ${ws.sessionCount || 0} · 归档 ${ws.archivedSessionCount || 0} · src 条目 ${ws.srcEntryCount || 0} · 更新于 ${formatTime(ws.lastUpdatedAt)}`,
-          }),
-          el('div', { className: 'lca-row' }, [
-            !isActive
-              ? el('button', {
-                  type: 'button',
-                  className: 'lca-btn is-sm',
-                  textContent: '设为活动',
-                  onClick: () => {
-                    updateSettings({ activeWorkspaceId: ws.id });
-                    onWorkspaceChanged?.(ws.id);
-                    statusMsg = `已切换当前活动工作区为「${ws.id}」。`;
-                    isErrorMsg = false;
-                    render();
-                  },
-                })
-              : null,
+            el('div', {
+              className: 'lca-muted',
+              style: { margin: '4px 0 8px 0' },
+              textContent: `${ch.avatar}${ch.boundWorld ? ` · 绑定世界书: ${ch.boundWorld}` : ''} · ${Math.max(1, Math.round(ch.size / 1024))}KB`,
+            }),
             el('button', {
               type: 'button',
               className: 'lca-btn is-sm is-primary',
-              textContent: '进入写卡对话',
-              onClick: () => {
-                updateSettings({ activeWorkspaceId: ws.id });
-                onWorkspaceChanged?.(ws.id);
-                onOpenWorkspaceChat?.(ws.id, { createNew: false });
-              },
+              disabled: Boolean(importingAvatar),
+              textContent: isBusy ? '正在入库与合并世界书...' : '入库改造（保留原卡备份）',
+              onClick: () => handleImportStCard(ch),
             }),
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm',
-              textContent: '+ 新会话',
-              onClick: () => {
-                updateSettings({ activeWorkspaceId: ws.id });
-                onWorkspaceChanged?.(ws.id);
-                onOpenWorkspaceChat?.(ws.id, { createNew: true });
-              },
+          ]));
+        }
+        listHost.appendChild(listEl);
+      };
+
+      const searchInput = el('input', {
+        className: 'lca-input',
+        placeholder: '按角色名 / 文件名 / 世界书名筛选...',
+        value: charSearch,
+        style: { marginBottom: '10px' },
+        onInput: (e) => {
+          charSearch = e.target.value;
+          renderCharList();
+        },
+      });
+
+      importCard.append(searchInput, listHost);
+      renderCharList();
+      frag.appendChild(importCard);
+    } else if (activePanel === 'blank') {
+      const blankCard = el('div', { className: 'lca-card' });
+      blankCard.appendChild(el('div', { className: 'lca-card-title' }, [
+        el('span', { textContent: '起点 2 · 从零新建空白角色卡' }),
+        el('span', { className: 'lca-pill is-accent', textContent: '标准 CCV3 骨架' }),
+      ]));
+      blankCard.appendChild(el('div', {
+        className: 'lca-muted',
+        style: { marginBottom: '10px' },
+        textContent: '自动生成标准可读源码结构（card.json、设定 Markdown、开场白、世界书目录），创作完毕后可一键生成酒馆新卡并建立绑定。',
+      }));
+
+      blankCard.append(
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '角色卡名称（必填）' }),
+          el('input', {
+            className: 'lca-input',
+            placeholder: '例如：赛博侦探·林雾',
+            value: blankDraft.name,
+            onInput: (e) => { blankDraft.name = e.target.value; },
+          }),
+        ]),
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '工作区 ID（可选，留空自动生成）' }),
+          el('input', {
+            className: 'lca-input',
+            placeholder: '仅字母/数字/_/-，例如：linwu_v1',
+            value: blankDraft.workspaceId,
+            onInput: (e) => { blankDraft.workspaceId = e.target.value; },
+          }),
+        ]),
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '绑定世界书名（可选，默认「角色名 World」）' }),
+          el('input', {
+            className: 'lca-input',
+            placeholder: '留空自动命名',
+            value: blankDraft.worldName,
+            onInput: (e) => { blankDraft.worldName = e.target.value; },
+          }),
+        ]),
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '创作者署名（可选）' }),
+          el('input', {
+            className: 'lca-input',
+            placeholder: '例如：AnomTokyo',
+            value: blankDraft.creator,
+            onInput: (e) => { blankDraft.creator = e.target.value; },
+          }),
+        ]),
+        el('div', { className: 'lca-row', style: { marginTop: '10px' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            disabled: creating,
+            textContent: creating ? '生成中...' : '创建空白卡并开写',
+            onClick: () => handleCreateBlankCard({ openChatAfter: true }),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            disabled: creating,
+            textContent: '仅创建工作区',
+            onClick: () => handleCreateBlankCard({ openChatAfter: false }),
+          }),
+        ]),
+      );
+
+      frag.appendChild(blankCard);
+    } else {
+      // Workspaces list
+      const listCard = el('div', { className: 'lca-card' });
+      listCard.appendChild(el('div', { className: 'lca-card-title' }, [
+        el('span', { textContent: '当前账号隔离卡库工作区' }),
+        el('div', { className: 'lca-row', style: { gap: '6px' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            textContent: '从酒馆入库',
+            onClick: () => { activePanel = 'import'; render(); },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            textContent: '+ 新建空卡',
+            onClick: () => { activePanel = 'blank'; render(); },
+          }),
+        ]),
+      ]));
+
+      if (loading) {
+        listCard.appendChild(el('div', { className: 'lca-muted', textContent: '正在扫描隔离工作区...' }));
+      } else if (workspaces.length === 0) {
+        listCard.appendChild(el('div', { className: 'lca-empty-inline', textContent: '暂无卡库工作区。' }));
+      } else {
+        const wsList = el('div', { className: 'lca-session-list' });
+        for (const ws of workspaces) {
+          const isActive = ws.id === activeWs;
+          const originBadge = ws.origin === 'st_import'
+            ? { text: '酒馆入库', cls: 'is-ok' }
+            : (ws.origin === 'blank' ? { text: '新建空卡', cls: 'is-accent' } : { text: ws.isSandbox ? '默认沙箱' : '工作区', cls: '' });
+
+          wsList.appendChild(el('div', { className: `lca-session-item ${isActive ? 'is-selected' : ''}` }, [
+            el('div', { className: 'lca-session-title-row' }, [
+              el('span', { className: 'lca-session-title', textContent: ws.cardName ? `${ws.cardName} (${ws.id})` : ws.id }),
+              el('div', { className: 'lca-row', style: { gap: '4px' } }, [
+                isActive ? el('span', { className: 'lca-pill is-accent', textContent: '当前活动' }) : null,
+                el('span', { className: `lca-pill ${originBadge.cls}`, textContent: originBadge.text }),
+              ]),
+            ]),
+            el('div', {
+              className: 'lca-muted',
+              style: { margin: '4px 0 8px 0' },
+              textContent: [
+                ws.stAvatar ? `绑定: ${ws.stAvatar}` : null,
+                ws.boundWorldName ? `世界书: ${ws.boundWorldName}` : null,
+                ws.hasOriginalBackup ? '原卡已永久备份' : null,
+                `会话 ${ws.sessionCount || 0} · 更新 ${formatTime(ws.lastUpdatedAt)}`,
+              ].filter(Boolean).join(' · '),
             }),
-          ]),
-        ]));
+            el('div', { className: 'lca-row' }, [
+              !isActive
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-btn is-sm',
+                    textContent: '设为活动',
+                    onClick: () => {
+                      updateSettings({ activeWorkspaceId: ws.id });
+                      onWorkspaceChanged?.(ws.id);
+                      statusMsg = `已切换当前活动工作区为「${ws.id}」。`;
+                      isErrorMsg = false;
+                      render();
+                    },
+                  })
+                : null,
+              el('button', {
+                type: 'button',
+                className: 'lca-btn is-sm is-primary',
+                textContent: '写卡对话',
+                onClick: () => {
+                  updateSettings({ activeWorkspaceId: ws.id });
+                  onWorkspaceChanged?.(ws.id);
+                  onOpenWorkspaceChat?.(ws.id, { createNew: false });
+                },
+              }),
+              onOpenWorkspaceDiff
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-btn is-sm',
+                    textContent: 'Diff / 热回写',
+                    onClick: () => {
+                      updateSettings({ activeWorkspaceId: ws.id });
+                      onWorkspaceChanged?.(ws.id);
+                      onOpenWorkspaceDiff(ws.id);
+                    },
+                  })
+                : null,
+              onOpenWorkspaceIde
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-btn is-sm',
+                    textContent: 'IDE 视图',
+                    onClick: () => {
+                      updateSettings({ activeWorkspaceId: ws.id });
+                      onWorkspaceChanged?.(ws.id);
+                      onOpenWorkspaceIde(ws.id);
+                    },
+                  })
+                : null,
+            ]),
+          ]));
+        }
+        listCard.appendChild(wsList);
       }
-      listCard.appendChild(wsList);
+      frag.appendChild(listCard);
+
+      // Scheme 1A locked read-only path footer
+      frag.appendChild(el('div', { className: 'lca-card' }, [
+        el('div', { className: 'lca-muted', textContent: '方案 1A 隔离存储目录（只读锁定，多用户零越权）：' }),
+        el('div', { className: 'lca-code-box', textContent: `${storagePath}/cards/` }),
+      ]));
     }
-    scroll.appendChild(listCard);
 
-    // Phase 2 Reserved Capabilities + Scheme 1A Locked Path
-    scroll.appendChild(el('div', { className: 'lca-card' }, [
-      el('div', { className: 'lca-card-title' }, [
-        el('span', { textContent: '酒馆卡入库与原地热回写' }),
-        el('span', { className: 'lca-pill is-warn', textContent: 'Phase 2 接入' }),
-      ]),
-      el('div', { className: 'lca-callout' }, [
-        el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '即将上线：从酒馆已有卡入库' }),
-        el('div', {
-          className: 'lca-muted',
-          textContent:
-            '直接从当前酒馆角色列表选卡入库：自动保留永久只读原卡 PNG 备份，并合并酒馆绑定的外部独立世界书；手机无 python3 也将提供内置纯 Node.js 轻量 PNG chara/ccv3 拆包兜底。',
-        }),
-      ]),
-      el('div', { className: 'lca-callout' }, [
-        el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '即将上线：红绿 Diff 确认与原地热回写' }),
-        el('div', {
-          className: 'lca-muted',
-          textContent:
-            '修改完成后经懒加载红绿 Diff 确认，原地回写角色卡与外部世界书并即时刷新酒馆前端缓存（免 F5、零重复副本、自动打滚动检查点）。',
-        }),
-      ]),
-      el('div', { className: 'lca-muted', style: { marginTop: '8px' } }, [
-        el('span', { textContent: '方案 1A 隔离存储目录（只读锁定）：' }),
-      ]),
-      el('div', { className: 'lca-code-box', textContent: `${storagePath}/cards/` }),
-    ]));
-
-    scrollEl.replaceChildren(scroll);
+    scrollEl.replaceChildren(frag);
     scrollEl.scrollTop = prevScrollTop;
   }
 
   return {
     activate() {
-      return loadWorkspaces();
+      return loadAll();
     },
     refresh() {
-      return loadWorkspaces({ silent: true });
+      return loadAll({ silent: true });
     },
     destroy() {
       destroyed = true;

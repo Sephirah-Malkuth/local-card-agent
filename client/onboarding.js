@@ -7,10 +7,11 @@ const ENABLE_ONE_LINER =
 /**
  * 0-State 3-Step Onboarding Flow:
  * Step 1: Environment & Server Plugin check (with 1-line dual-path enable script)
- * Step 2: Official TW workspace status + non-commercial attribution & dual-track update fee notice
+ * Step 2: Official TW workspace pure-JS async .tar.gz pull + non-commercial attribution & dual-track notice
  * Step 3: API & Preset jailbreak checkbox guidance
  */
 export function renderOnboardingView(container, {
+  apiClient = null,
   health,
   healthError,
   onRecheckHealth,
@@ -20,6 +21,9 @@ export function renderOnboardingView(container, {
 }) {
   let step = 1;
   let checking = false;
+  let pullingTw = false;
+  let twPullMsg = '';
+  let twPullErr = false;
 
   async function copyEnableCommand(btn) {
     try {
@@ -68,10 +72,10 @@ export function renderOnboardingView(container, {
         : 'Server Plugin: 未连接';
 
       const pyPill = document.createElement('span');
-      pyPill.className = `lca-pill ${pyOk ? 'is-ok' : 'is-warn'}`;
+      pyPill.className = `lca-pill ${pyOk ? 'is-ok' : 'is-accent'}`;
       pyPill.textContent = pyOk
         ? `python3: ${health.python3.version}`
-        : 'python3: 未检测到';
+        : '无 python3 · 纯 Node PNG 兜底已就绪';
 
       statusList.append(pluginPill, pyPill);
       card.appendChild(statusList);
@@ -130,7 +134,7 @@ export function renderOnboardingView(container, {
       } else {
         const okBox = document.createElement('div');
         okBox.className = 'lca-callout is-info';
-        okBox.textContent = `后端已按当前酒馆账号（${health.userHandle}）隔离运行，Node ${health.nodeVersion}，无需额外后台进程。`;
+        okBox.textContent = `后端已按当前酒馆账号（${health.userHandle}）隔离运行，Node ${health.nodeVersion}，内置纯 Node.js PNG 拆包回写兜底（Termux 无需强制安装 python3）。`;
         card.appendChild(okBox);
       }
 
@@ -141,7 +145,7 @@ export function renderOnboardingView(container, {
       const nextBtn = document.createElement('button');
       nextBtn.type = 'button';
       nextBtn.className = 'lca-btn is-primary';
-      nextBtn.textContent = '下一步：TW 工作区说明';
+      nextBtn.textContent = '下一步：拉取官方 TW';
       nextBtn.addEventListener('click', () => {
         step = 2;
         render();
@@ -149,35 +153,69 @@ export function renderOnboardingView(container, {
       footer.appendChild(nextBtn);
       card.appendChild(footer);
     } else if (step === 2) {
-      const twInstalled = Boolean(health?.twWorkspace?.installed);
+      const tw = health?.twWorkspace || {};
+      const twInstalled = Boolean(tw.installed);
+      const connected = Boolean(health?.ok);
 
       const title = document.createElement('div');
       title.className = 'lca-card-title';
-      title.innerHTML = `<span>第 2 / 3 步 · 官方 TavernWeave 工作区</span><span class="lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}">${twInstalled ? '已就绪' : '待拉取（Phase 2）'}</span>`;
+      title.innerHTML = `<span>第 2 / 3 步 · 官方 TavernWeave 工作区</span><span class="lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}">${twInstalled ? `已就绪${tw.frontDoorVersion ? ` v${tw.frontDoorVersion}` : ''}` : '待拉取'}</span>`;
       card.appendChild(title);
 
       const desc = document.createElement('p');
       desc.className = 'lca-muted';
       desc.textContent =
-        '本插件遵循纯血 TavernWeave（LiarMTTT/TavernWeave）路线，仓库零内嵌原文件，遵循 PolyForm Noncommercial License 1.0.0 非商业开源许可。';
+        '遵循纯血 TavernWeave（LiarMTTT/TavernWeave，PolyForm Noncommercial License 1.0.0）路线：仓库零内嵌原文件，点击下方按钮直连 GitHub 官方归档纯 JS 异步解包（零 git/tar 依赖，绝不覆盖你的卡源码）。';
       card.appendChild(desc);
 
       const updateNotice = document.createElement('div');
       updateNotice.className = 'lca-callout is-info';
       updateNotice.innerHTML = [
         '<b>TW 直连双轨更新说明：</b>',
-        '<br>• <b>直接拉取更新（默认，0 Token）</b>：直连 GitHub 官方归档纯 JS 异步解包更新规则与技能，绝不覆盖你的卡源码。',
-        '<br>• <b>Agent 智能更新（大版本迁移用，会消耗已配置 API 的 Token）</b>：启动独立迁移会话处理复杂变更。',
+        '<br>• <b>直接拉取更新（默认，0 Token）</b>：直连官方归档纯 JS 异步解包并跑自检（失败自动回滚）。',
+        '<br>• <b>Agent 智能更新（大版本迁移用，会消耗已配置 API 的 Token）</b>：隔离暂存后发起一次性独立迁移会话。',
       ].join('');
       card.appendChild(updateNotice);
 
-      if (!twInstalled) {
-        const p1Note = document.createElement('div');
-        p1Note.className = 'lca-callout';
-        p1Note.textContent =
-          '当前为 Phase 1.5（AGY 首页 + 多方案 API 引擎）阶段：你可以先跳过拉取，在首页与用户隔离工作区中体验会话管理、多方案 API 与破限穿透；一键拉取官方 TW 与正式卡库回写将在 Phase 2 接入。';
-        card.appendChild(p1Note);
+      if (twPullMsg) {
+        const msgEl = document.createElement('div');
+        msgEl.className = `lca-callout ${twPullErr ? 'is-danger' : 'is-info'}`;
+        msgEl.textContent = twPullMsg;
+        card.appendChild(msgEl);
       }
+
+      const pullRow = document.createElement('div');
+      pullRow.className = 'lca-row';
+      pullRow.style.marginTop = '10px';
+
+      const pullBtn = document.createElement('button');
+      pullBtn.type = 'button';
+      pullBtn.className = 'lca-btn is-sm is-primary';
+      pullBtn.disabled = !connected || pullingTw || !apiClient?.pullTw;
+      pullBtn.textContent = pullingTw
+        ? '正在直连 GitHub 拉取并纯 JS 异步解包...'
+        : (twInstalled ? '重新拉取官方 TW（0 Token）' : '一键拉取官方 TW 工作区（0 Token）');
+      pullBtn.addEventListener('click', async () => {
+        if (!apiClient?.pullTw) return;
+        pullingTw = true;
+        twPullMsg = '';
+        twPullErr = false;
+        render();
+        try {
+          const res = await apiClient.pullTw();
+          twPullMsg = `官方 TW 拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，版本 v${res.version}` : ''}）。`;
+          twPullErr = false;
+          await onRecheckHealth?.();
+        } catch (err) {
+          twPullMsg = `拉取失败：${err?.message || err}（也可先跳过，稍后在首页「TW 工作区」重试）`;
+          twPullErr = true;
+        } finally {
+          pullingTw = false;
+          render();
+        }
+      });
+      pullRow.appendChild(pullBtn);
+      card.appendChild(pullRow);
 
       const footer = document.createElement('div');
       footer.className = 'lca-row';
@@ -196,7 +234,7 @@ export function renderOnboardingView(container, {
       const nextBtn = document.createElement('button');
       nextBtn.type = 'button';
       nextBtn.className = 'lca-btn is-primary';
-      nextBtn.textContent = '下一步：API 与预设提醒';
+      nextBtn.textContent = twInstalled ? '下一步：API 与预设提醒' : '先跳过，下一步';
       nextBtn.addEventListener('click', () => {
         step = 3;
         render();

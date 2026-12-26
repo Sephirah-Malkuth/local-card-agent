@@ -7,7 +7,12 @@ import {
   extractStreamingPreview,
   parseAssistantTurn,
 } from '../shared/tool-protocol.js';
-import { getLibsSafe } from './st-bridge.js';
+import { createChatChangeSummaryCard } from './diff-view.js';
+import {
+  getLibsSafe,
+  inspectStContextSnapshot,
+  readMvuVariablesSnapshot,
+} from './st-bridge.js';
 import { updateSettings } from './storage.js';
 
 let showdownConverter = null;
@@ -121,10 +126,14 @@ export function createChatView(container, {
   agentRunner,
   getSettings,
   getHealth,
+  frontendInspector = null,
+  showToolbar = true,
   onOpenSettings,
   onBackHome,
+  onToggleIde = null,
   onSessionArchived,
   onSessionMutated,
+  onWorkspaceDiffChanged = null,
 }) {
   let activeSession = null;
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
@@ -164,13 +173,35 @@ export function createChatView(container, {
 
   toolbarLeft.append(backHomeBtn, sessionTitleEl, workspacePill);
 
+  const toolbarRight = document.createElement('div');
+  toolbarRight.className = 'lca-row';
+  toolbarRight.style.gap = '6px';
+
+  let ideToggleBtn = null;
+  if (typeof onToggleIde === 'function') {
+    ideToggleBtn = document.createElement('button');
+    ideToggleBtn.type = 'button';
+    ideToggleBtn.className = 'lca-btn is-sm';
+    ideToggleBtn.textContent = 'IDE';
+    ideToggleBtn.title = '切换至 IDE 视图（文件 / Diff / 检查点）';
+    ideToggleBtn.addEventListener('click', () => {
+      if (agentRunner.isRunning()) return;
+      onToggleIde();
+    });
+    toolbarRight.appendChild(ideToggleBtn);
+  }
+
   const archiveBtn = document.createElement('button');
   archiveBtn.type = 'button';
   archiveBtn.className = 'lca-btn is-sm';
   archiveBtn.textContent = '归档关闭';
   archiveBtn.title = '归档并关闭当前会话（可在首页「含已归档」中找回）';
+  toolbarRight.appendChild(archiveBtn);
 
-  toolbar.append(toolbarLeft, archiveBtn);
+  toolbar.append(toolbarLeft, toolbarRight);
+  if (!showToolbar) {
+    toolbar.style.display = 'none';
+  }
 
   const resumeBanner = document.createElement('div');
   resumeBanner.className = 'lca-resume-banner';
@@ -203,14 +234,14 @@ export function createChatView(container, {
   const atBtn = document.createElement('button');
   atBtn.type = 'button';
   atBtn.className = 'lca-at-btn';
-  atBtn.title = '使用 @ 快捷引用工作区文件';
+  atBtn.title = '使用 @ 快捷引用（文件 / 试玩 / 前端报错 / 世界书 / MVU）';
   atBtn.setAttribute('aria-label', '激活 @ 快捷功能');
   atBtn.textContent = '@';
 
   const textarea = document.createElement('textarea');
   textarea.className = 'lca-composer-input';
   textarea.rows = 1;
-  textarea.placeholder = '输入写卡指令，或输入 @ 引用工作区文件...';
+  textarea.placeholder = '输入写卡指令，或输入 @ 引用文件 / 试玩 / 报错...';
 
   const sendBtn = document.createElement('button');
   sendBtn.type = 'button';
@@ -256,6 +287,7 @@ export function createChatView(container, {
     sendBtn.textContent = running ? '停止' : '发送';
     sendBtn.disabled = false;
     backHomeBtn.disabled = running;
+    if (ideToggleBtn) ideToggleBtn.disabled = running;
     syncToolbarMeta();
   }
 
@@ -280,7 +312,7 @@ export function createChatView(container, {
       const chip = document.createElement('span');
       chip.className = 'lca-chip';
       const label = document.createElement('span');
-      label.textContent = `@${att.path} (~${att.tokens} tok)`;
+      label.textContent = `${att.chipLabel || `@${att.path}`} (~${att.tokens} tok)`;
       const rmBtn = document.createElement('button');
       rmBtn.type = 'button';
       rmBtn.setAttribute('aria-label', '移除附件');
@@ -369,6 +401,146 @@ export function createChatView(container, {
     }
   }
 
+  function openAtRecentFloorsMenu() {
+    atPopoverMode = 'recent';
+    atPopover.innerHTML = '';
+
+    const backItem = document.createElement('button');
+    backItem.type = 'button';
+    backItem.className = 'lca-at-item';
+    backItem.textContent = '← 返回快捷菜单';
+    backItem.addEventListener('click', () => openAtRootMenu());
+    atPopover.appendChild(backItem);
+
+    for (const count of [1, 3, 5]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lca-at-item';
+      const left = document.createElement('strong');
+      left.textContent = `最近 ${count} 楼试玩记录`;
+      const right = document.createElement('span');
+      right.className = 'lca-muted';
+      right.textContent = '严格只读';
+      btn.append(left, right);
+      btn.addEventListener('click', () => {
+        closeAtPopover();
+        const snap = inspectStContextSnapshot({ includeRecentMessages: count });
+        if (!snap.available || !Array.isArray(snap.recentMessages) || snap.recentMessages.length === 0) {
+          appendSystemNotice('当前酒馆没有可读取的试玩聊天记录。', true);
+          return;
+        }
+        const body = snap.recentMessages
+          .map((m) => `[#${m.floor} ${m.isUser ? 'User' : m.name || 'Char'}]\n${m.preview}`)
+          .join('\n\n');
+        attachments.push({
+          kind: 'recent_chat',
+          path: `最近试玩(${snap.recentMessages.length}楼)`,
+          label: `最近试玩 ${snap.recentMessages.length} 楼（只读）`,
+          chipLabel: `@最近试玩(${snap.recentMessages.length}楼)`,
+          content: body,
+          tokens: estimateTokens(body),
+        });
+        renderAttachments();
+        textarea.focus();
+      });
+      atPopover.appendChild(btn);
+    }
+  }
+
+  async function attachFrontendInspectionSnapshot() {
+    closeAtPopover();
+    if (!frontendInspector?.inspectViewportOnDemand) {
+      appendSystemNotice('前端按需体检器未初始化。', true);
+      return;
+    }
+    const snap = frontendInspector.inspectViewportOnDemand({ maxFloors: 3 });
+    const content = snap.summaryMarkdown || JSON.stringify(snap, null, 2);
+    attachments.push({
+      kind: 'frontend_errors',
+      path: '前端体检快照',
+      label: `按需前端体检快照（发现 ${snap.totalFindings} 项）`,
+      chipLabel: `@前端报错(${snap.totalFindings})`,
+      content,
+      tokens: estimateTokens(content),
+    });
+    renderAttachments();
+    textarea.focus();
+  }
+
+  async function attachCurrentWorldbookSummary() {
+    closeAtPopover();
+    const stSnap = inspectStContextSnapshot({ includeRecentMessages: 0 });
+    const boundWorld = stSnap?.character?.boundWorld || '';
+    try {
+      let summaryText = '';
+      let worldLabel = boundWorld || '当前卡世界书';
+
+      if (boundWorld && apiClient?.readStWorldbook) {
+        const wb = await apiClient.readStWorldbook(boundWorld);
+        if (wb?.found) {
+          const lines = [
+            `酒馆绑定世界书：${wb.name}（共 ${wb.entryCount} 条，严格只读）`,
+            ...wb.entries.map((e) => `- [#${e.id}] ${e.comment || '(无标题)'} | ${e.constant ? '常驻' : `关键词:${(e.keys || []).join(',')}`} | ${e.enabled ? '开' : '关'} (${e.charLength}字): ${e.preview}`),
+          ];
+          summaryText = lines.join('\n');
+        }
+      }
+
+      if (!summaryText) {
+        // Fallback to card workspace src/worldbook/meta.json
+        const readRes = await apiClient.executeTool(getWorkspaceId(), TOOL_NAMES.READ_FILE, {
+          scope: 'card',
+          path: 'src/worldbook/meta.json',
+          start_line: 1,
+          line_count: 200,
+        }).catch(() => null);
+        if (readRes?.output?.content) {
+          summaryText = readRes.output.content;
+          worldLabel = '工作区 worldbook/meta.json';
+        }
+      }
+
+      if (!summaryText) {
+        appendSystemNotice('未检测到当前角色绑定的外部世界书或工作区世界书。', true);
+        return;
+      }
+
+      attachments.push({
+        kind: 'worldbook',
+        path: worldLabel,
+        label: `当前世界书摘要: ${worldLabel}（只读）`,
+        chipLabel: `@世界书:${worldLabel.slice(0, 14)}`,
+        content: summaryText,
+        tokens: estimateTokens(summaryText),
+      });
+      renderAttachments();
+      textarea.focus();
+    } catch (err) {
+      appendSystemNotice(`读取当前世界书失败：${err.message}`, true);
+    }
+  }
+
+  function attachMvuStateSnapshot() {
+    closeAtPopover();
+    const snap = readMvuVariablesSnapshot();
+    if (!snap.available) {
+      appendSystemNotice(snap.note || '当前聊天未检测到 MVU 变量状态。', true);
+      return;
+    }
+    const rawJson = JSON.stringify(snap, null, 2);
+    const trimmed = rawJson.length > 6000 ? `${rawJson.slice(0, 6000)}\n...(已截断)` : rawJson;
+    attachments.push({
+      kind: 'mvu_state',
+      path: 'MVU状态',
+      label: `MVU / 变量只读快照 (${snap.sources.join(', ')})`,
+      chipLabel: '@MVU状态',
+      content: trimmed,
+      tokens: estimateTokens(trimmed),
+    });
+    renderAttachments();
+    textarea.focus();
+  }
+
   function openAtRootMenu() {
     atPopoverOpen = true;
     atPopoverMode = 'root';
@@ -384,23 +556,27 @@ export function createChatView(container, {
       },
       {
         label: '@最近试玩',
-        hint: 'Phase 3 接入',
-        enabled: false,
+        hint: '只读最近 1–5 楼酒馆试玩记录',
+        enabled: true,
+        onClick: () => openAtRecentFloorsMenu(),
       },
       {
         label: '@前端报错',
-        hint: 'Phase 3 按需体检快照',
-        enabled: false,
+        hint: '按需单次视口体检（平时零负载）',
+        enabled: true,
+        onClick: () => attachFrontendInspectionSnapshot(),
       },
       {
         label: '@当前世界书',
-        hint: 'Phase 3 接入',
-        enabled: false,
+        hint: '只读绑定外部世界书 / 源码世界书摘要',
+        enabled: true,
+        onClick: () => attachCurrentWorldbookSummary(),
       },
       {
         label: '@MVU状态',
-        hint: 'Phase 3 接入',
-        enabled: false,
+        hint: '只读当前试玩 MVU / stat_data 变量快照',
+        enabled: true,
+        onClick: () => attachMvuStateSnapshot(),
       },
     ];
 
@@ -614,6 +790,30 @@ export function createChatView(container, {
     });
   }
 
+  async function appendChangeSummaryCardIfDirty() {
+    const ws = getWorkspaceId();
+    if (!apiClient?.getCardDiffSummary) return;
+    // Remove any previous summary card before appending updated one
+    messagesEl.querySelectorAll('.lca-change-summary-card').forEach((n) => n.remove());
+    try {
+      const cardEl = await createChatChangeSummaryCard({
+        apiClient,
+        workspaceId: ws,
+        modalParent: container,
+        onApplied: () => {
+          onWorkspaceDiffChanged?.();
+          onSessionMutated?.();
+        },
+      });
+      if (!destroyed && cardEl) {
+        messagesEl.appendChild(cardEl);
+        scrollToBottom(true);
+      }
+    } catch {
+      // ignore if workspace has no card baseline yet
+    }
+  }
+
   function buildRunnerCallbacks() {
     return {
       onStatusChange: () => {
@@ -690,7 +890,9 @@ export function createChatView(container, {
         pendingStreamText = null;
         syncToolbarMeta();
         renderSessionMessages();
+        onWorkspaceDiffChanged?.();
         onSessionMutated?.();
+        appendChangeSummaryCardIfDirty();
       },
       onAborted: () => {
         syncToolbarMeta();
@@ -908,6 +1110,14 @@ export function createChatView(container, {
     async activate(opts = {}) {
       updateSendButtonState();
       await ensureActiveSession(opts);
+      if (opts.initialPrompt && typeof opts.initialPrompt === 'string') {
+        textarea.value = opts.initialPrompt;
+        autoResizeTextarea();
+      }
+      await appendChangeSummaryCardIfDirty();
+    },
+    getActiveSessionId() {
+      return activeSession?.id || '';
     },
     getActiveSessionMeta() {
       if (!activeSession) return null;

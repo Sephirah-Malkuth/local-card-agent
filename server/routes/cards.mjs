@@ -1,0 +1,150 @@
+import { DEFAULT_WORKSPACE_ID } from '../../shared/constants.js';
+import {
+  applyCardToSt,
+  checkCardWorkspace,
+  createBlankCardWorkspace,
+  getCardWorkspaceDetails,
+  getSingleFileDiff,
+  getWorkspaceDiffSummary,
+  importCardFromSt,
+  listStCharacters,
+  readStWorldbookSummary,
+  restoreCardCheckpoint,
+} from '../card-library.mjs';
+import { createCheckpoint, listCheckpoints } from '../checkpoints.mjs';
+
+export function registerCardRoutes(router) {
+  router.get('/cards/st-characters', async (req, res, next) => {
+    try {
+      const characters = await listStCharacters(req.lcaUser);
+      res.json({ ok: true, characters });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/st-worldbook', async (req, res, next) => {
+    try {
+      const name = String(req.query?.name || '').trim();
+      const summary = await readStWorldbookSummary(req.lcaUser, name);
+      res.json({ ok: true, ...summary });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/import-from-st', async (req, res, next) => {
+    try {
+      const result = await importCardFromSt(req.lcaUser, {
+        avatar: req.body?.avatar,
+        workspaceId: req.body?.workspaceId || '',
+      });
+      res.status(201).json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/create-blank', async (req, res, next) => {
+    try {
+      const result = await createBlankCardWorkspace(req.lcaUser, {
+        workspaceId: req.body?.workspaceId || '',
+        name: req.body?.name,
+        creator: req.body?.creator,
+        description: req.body?.description,
+        firstMes: req.body?.firstMes,
+        worldName: req.body?.worldName,
+      });
+      res.status(201).json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/:workspaceId', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const details = await getCardWorkspaceDetails(req.lcaUser, ws);
+      res.json({ ok: true, ...details });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/:workspaceId/diff', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const summary = await getWorkspaceDiffSummary(req.lcaUser, ws);
+      res.json({ ok: true, ...summary });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/:workspaceId/diff/file', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const filePath = String(req.query?.path || '').trim();
+      const diff = await getSingleFileDiff(req.lcaUser, ws, filePath);
+      res.json({ ok: true, ...diff });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/check', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await checkCardWorkspace(req.lcaUser, ws);
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/apply', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await applyCardToSt(req.lcaUser, ws, {
+        resolution: req.body?.resolution || '',
+        newCardName: req.body?.newCardName || '',
+      });
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/:workspaceId/checkpoints', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const data = await listCheckpoints(req.lcaUser, ws);
+      res.json({ ok: true, ...data });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/checkpoints', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await createCheckpoint(req.lcaUser, ws, {
+        reason: 'manual',
+        label: req.body?.label || '手动检查点',
+      });
+      res.status(201).json({ ok: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/checkpoints/:checkpointId/restore', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await restoreCardCheckpoint(req.lcaUser, ws, req.params.checkpointId);
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+}

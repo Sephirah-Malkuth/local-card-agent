@@ -2,14 +2,18 @@ import {
   DEFAULT_WORKSPACE_ID,
   PLUGIN_DISPLAY_NAME,
   WINDOW_MODES,
+  WORKBENCH_VIEW_MODES,
 } from '../shared/constants.js';
 import * as apiClient from './api-client.js';
 import { createAgentRunner } from './agent-runner.js';
 import { createCardLibraryView } from './card-library-view.js';
 import { createChatView } from './chat-view.js';
 import { createDiagnosticsCollector } from './diagnostics.js';
+import { createDiffAndCheckpointsView } from './diff-view.js';
 import { createCommandRegistry, createEntryManager } from './entries.js';
+import { createFrontendInspector } from './frontend-inspector.js';
 import { createHomeView } from './home-view.js';
+import { createIdeView } from './ide-view.js';
 import { createLlmDispatcher } from './llm-dispatcher.js';
 import { renderOnboardingView } from './onboarding.js';
 import { renderSettingsPanel } from './settings-panel.js';
@@ -44,6 +48,10 @@ export function createWorkbench() {
   const diagnostics = createDiagnosticsCollector();
   diagnostics.attachGlobalErrorListeners();
 
+  // Zero-idle-cost on-demand frontend inspector (only 2 passive error listeners at idle; 0 DOM scan)
+  const frontendInspector = createFrontendInspector();
+  frontendInspector.attach();
+
   const llmDispatcher = createLlmDispatcher({
     customConcurrency: getSettings().customConcurrency,
     diagnostics,
@@ -55,6 +63,7 @@ export function createWorkbench() {
     getSettings,
     getActiveCustomProfile,
     getHealthSnapshot: () => health,
+    frontendInspector,
     diagnostics,
   });
 
@@ -184,7 +193,9 @@ export function createWorkbench() {
     const navItems = [
       { id: 'home', label: '首页总览', onClick: () => showView('home') },
       { id: 'library', label: '卡库与工作区', onClick: () => showView('library') },
-      { id: 'chat', label: '写卡对话', onClick: () => showView('chat') },
+      { id: 'chat', label: '写卡对话', onClick: () => openPreferredChatOrIde() },
+      { id: 'ide', label: 'IDE 工作台', onClick: () => showView('ide') },
+      { id: 'diff', label: 'Diff 与检查点', onClick: () => showView('diff') },
       { id: 'settings', label: '设置与诊断', onClick: () => showView('settings') },
     ];
     for (const item of navItems) {
@@ -294,13 +305,15 @@ export function createWorkbench() {
   }
 
   function unmountActiveView() {
-    if (chatViewInstance) {
-      lastKnownSessionMeta = chatViewInstance.getActiveSessionMeta?.() || lastKnownSessionMeta;
-      chatViewInstance.destroy();
+    const prevChat = chatViewInstance;
+    const prevActive = activeViewInstance;
+    if (prevChat) {
+      lastKnownSessionMeta = prevChat.getActiveSessionMeta?.() || lastKnownSessionMeta;
+      prevChat.destroy();
       chatViewInstance = null;
     }
-    if (activeViewInstance && typeof activeViewInstance.destroy === 'function') {
-      activeViewInstance.destroy();
+    if (prevActive && prevActive !== prevChat && typeof prevActive.destroy === 'function') {
+      prevActive.destroy();
     }
     activeViewInstance = null;
     onboardingInstance = null;
@@ -315,6 +328,7 @@ export function createWorkbench() {
 
     if (viewName === 'onboarding') {
       onboardingInstance = renderOnboardingView(mainPane, {
+        apiClient,
         health,
         healthError,
         onRecheckHealth: () => probeHealth(),
@@ -338,10 +352,16 @@ export function createWorkbench() {
         apiClient,
         getHealth: () => health,
         onRecheckHealth: () => probeHealth(),
-        onOpenChat: ({ workspaceId, sessionId }) => showView('chat', { workspaceId, sessionId }),
-        onCreateNewChat: (workspaceId) => showView('chat', { workspaceId, createNew: true }),
+        onOpenChat: ({ workspaceId, sessionId }) => openPreferredChatOrIde({ workspaceId, sessionId }),
+        onCreateNewChat: (workspaceId) => openPreferredChatOrIde({ workspaceId, createNew: true }),
         onOpenLibrary: () => showView('library'),
         onOpenSettings: () => showView('settings'),
+        onStartSmartUpdateSession: ({ workspaceId, title, initialPrompt }) => showView('chat', {
+          workspaceId,
+          createNew: true,
+          title,
+          initialPrompt,
+        }),
         onSessionMutated: () => refreshSidebarSessions(),
       });
       activeViewInstance = homeView;
@@ -355,14 +375,60 @@ export function createWorkbench() {
         apiClient,
         getHealth: () => health,
         onBackHome: () => showView('home'),
-        onOpenWorkspaceChat: (workspaceId, opts = {}) => showView('chat', {
+        onOpenWorkspaceChat: (workspaceId, opts = {}) => openPreferredChatOrIde({
           workspaceId,
           createNew: Boolean(opts.createNew),
         }),
+        onOpenWorkspaceDiff: (workspaceId) => showView('diff', { workspaceId }),
+        onOpenWorkspaceIde: (workspaceId) => {
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
+          showView('ide', { workspaceId });
+        },
         onWorkspaceChanged: () => refreshHeaderMeta(),
       });
       activeViewInstance = libraryView;
       await libraryView.activate();
+      return;
+    }
+
+    if (viewName === 'diff') {
+      const ws = viewOptions.workspaceId || getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+      const diffView = createDiffAndCheckpointsView(mainPane, {
+        apiClient,
+        workspaceId: ws,
+        initialTab: viewOptions.initialTab || 'diff',
+        showHeader: true,
+        onBack: () => showView('home'),
+        onApplied: () => refreshHeaderMeta(),
+      });
+      activeViewInstance = diffView;
+      await diffView.activate();
+      return;
+    }
+
+    if (viewName === 'ide') {
+      const ideView = createIdeView(mainPane, {
+        apiClient,
+        agentRunner,
+        getSettings,
+        getHealth: () => health,
+        frontendInspector,
+        onBackHome: () => showView('home'),
+        onOpenSettings: () => showView('settings'),
+        onSwitchToPureChat: ({ workspaceId, sessionId }) => {
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
+          showView('chat', { workspaceId, sessionId });
+        },
+        onSessionArchived: () => {
+          refreshSidebarSessions();
+          showView('home');
+        },
+        onSessionMutated: () => refreshSidebarSessions(),
+      });
+      chatViewInstance = ideView;
+      activeViewInstance = ideView;
+      await ideView.activate(viewOptions);
+      refreshSidebarSessions();
       return;
     }
 
@@ -391,8 +457,16 @@ export function createWorkbench() {
       agentRunner,
       getSettings,
       getHealth: () => health,
+      frontendInspector,
       onOpenSettings: () => showView('settings'),
       onBackHome: () => showView('home'),
+      onToggleIde: () => {
+        updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
+        showView('ide', {
+          workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID,
+          sessionId: chatViewInstance?.getActiveSessionId?.() || '',
+        });
+      },
       onSessionArchived: () => {
         refreshSidebarSessions();
         showView('home');
@@ -401,6 +475,12 @@ export function createWorkbench() {
     });
     await chatViewInstance.activate(viewOptions);
     refreshSidebarSessions();
+  }
+
+  function openPreferredChatOrIde(opts = {}) {
+    const mode = getSettings().workbenchViewMode;
+    const target = mode === WORKBENCH_VIEW_MODES.IDE ? 'ide' : 'chat';
+    return showView(target, opts);
   }
 
   async function open(preferredView = null) {
@@ -509,6 +589,7 @@ export function createWorkbench() {
     destroy() {
       agentRunner.stop();
       diagnostics.detachGlobalErrorListeners();
+      frontendInspector.detach();
       unmountActiveView();
       viewport.destroy();
       entries.destroy();

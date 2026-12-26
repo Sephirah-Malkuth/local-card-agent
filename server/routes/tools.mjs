@@ -1,5 +1,6 @@
 import { DEFAULT_WORKSPACE_ID } from '../../shared/constants.js';
 import { executeSandboxTool } from '../sandbox-tools.mjs';
+import { executeWebSearchProxy } from '../web-search.mjs';
 
 export function registerToolRoutes(router) {
   router.post('/tools/execute', async (req, res, next) => {
@@ -19,6 +20,19 @@ export function registerToolRoutes(router) {
         ok: true,
         name: toolName,
         output,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/tools/web-search', async (req, res, next) => {
+    const startedAt = Date.now();
+    try {
+      const output = await executeWebSearchProxy(req.body || {});
+      res.json({
+        ...output,
         durationMs: Date.now() - startedAt,
       });
     } catch (error) {

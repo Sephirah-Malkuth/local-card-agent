@@ -3,8 +3,9 @@ import {
   DEFAULT_LIMITS,
   DEFAULT_WORKSPACE_ID,
   PERMISSION_MODES,
-  PHASE1_DEFAULT_TOOLS,
+  SUBAGENT_MODES,
   TOOL_NAMES,
+  resolveEnabledTools,
 } from '../shared/constants.js';
 import {
   buildFormatCorrectionMessage,
@@ -17,9 +18,13 @@ import {
 } from './prompt-assembler.js';
 import {
   inspectStContextSnapshot,
-  listExtensionPrompts,
   listPresetPromptEntries,
 } from './st-bridge.js';
+import {
+  getCustomProfileWithKey,
+  getSubagentPoolDescriptors,
+  getWebSearchApiKey,
+} from './storage.js';
 
 const MUTATING_TOOLS = new Set([
   TOOL_NAMES.WRITE_FILE,
@@ -28,21 +33,84 @@ const MUTATING_TOOLS = new Set([
 ]);
 
 /**
+ * Resolves the target LLM dispatch config for a sub-agent according to the 3-mode policy:
+ * 1. `follow_main` (default) -> same channel/profile as main agent
+ * 2. `fixed_profile` -> user-chosen ST or specific custom profile
+ * 3. `model_pool` -> main agent picks `model_id` from user's configured pool
+ */
+export function resolveSubagentTarget({
+  settings,
+  mainChannel,
+  mainCustomProfile,
+  requestedModelId = '',
+  getCustomProfileFn = getCustomProfileWithKey,
+}) {
+  const sub = settings?.subagent || { mode: SUBAGENT_MODES.FOLLOW_MAIN, fixedProfileId: 'st', pool: [] };
+  const resolveById = (profileId) => {
+    if (!profileId || profileId === 'st') {
+      return {
+        channel: CHANNEL_MODES.ST,
+        profile: null,
+        stParams: settings?.stParams,
+        label: '酒馆同款 (ST)',
+      };
+    }
+    const prof = getCustomProfileFn(profileId);
+    if (!prof || !prof.baseUrl || !prof.model) {
+      return null;
+    }
+    return {
+      channel: CHANNEL_MODES.CUSTOM,
+      profile: prof,
+      stParams: null,
+      label: `${prof.name} (${prof.model})`,
+    };
+  };
+
+  if (sub.mode === SUBAGENT_MODES.FIXED_PROFILE) {
+    const fixed = resolveById(sub.fixedProfileId);
+    if (fixed) return fixed;
+  }
+
+  if (sub.mode === SUBAGENT_MODES.MODEL_POOL && Array.isArray(sub.pool) && sub.pool.length > 0) {
+    const req = String(requestedModelId || '').trim();
+    const matched = req
+      ? sub.pool.find((p) => p.profileId === req)
+      : null;
+    const chosenId = matched ? matched.profileId : sub.pool[0].profileId;
+    const resolved = resolveById(chosenId);
+    if (resolved) return resolved;
+  }
+
+  return {
+    channel: mainChannel,
+    profile: mainCustomProfile,
+    stParams: mainChannel === CHANNEL_MODES.ST ? settings?.stParams : null,
+    label: mainChannel === CHANNEL_MODES.CUSTOM
+      ? `${mainCustomProfile?.name || '自定义API'} (${mainCustomProfile?.model || ''})`
+      : '跟随主模型 (ST)',
+  };
+}
+
+/**
  * Multi-turn local Agent loop runner.
- * - Executes tool calls via backend sandbox API (or local read-only ST context inspect).
+ * - Executes sandbox tools, read-only ST context / on-demand frontend inspection,
+ *   opt-in web_search (ONLY when explicitly enabled), and single-level spawn_subagent (hard depth cap = 1).
  * - Persists every single step to backend session store for mobile background resume.
  * - Auto-recovers malformed tool syntax up to MAX_FORMAT_RETRIES (2).
- * - Supports instant AbortController stop and seamless resume.
+ * - Supports instant AbortController stop cascading cleanly to all active sub-agents.
  */
 export function createAgentRunner({
   apiClient,
   llmDispatcher,
   getSettings,
   getActiveCustomProfile,
+  getCustomProfileById = getCustomProfileWithKey,
+  getWebSearchApiKeyFn = getWebSearchApiKey,
   getHealthSnapshot,
+  frontendInspector = null,
   diagnostics = null,
   listPresetEntriesFn = listPresetPromptEntries,
-  listExtPromptsFn = listExtensionPrompts,
   inspectStContextFn = inspectStContextSnapshot,
 }) {
   let activeAbortController = null;
@@ -58,7 +126,167 @@ export function createAgentRunner({
     }
   }
 
-  async function executeSingleTool(workspaceId, call, { permissionMode, onConfirmTool, signal }) {
+  function computeAllowedTools(settings, depth) {
+    const allowSubagent = depth < DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH;
+    const enableWebSearch = Boolean(
+      settings?.webSearch?.enabled && String(settings.webSearch.endpointUrl || '').trim(),
+    );
+    return resolveEnabledTools({ allowSubagent, enableWebSearch });
+  }
+
+  async function runSubagentTask({
+    workspaceId,
+    taskText,
+    requestedModelId,
+    settings,
+    mainChannel,
+    mainCustomProfile,
+    twInstalled,
+    depth,
+    parentSignal,
+    onConfirmTool,
+  }) {
+    if (depth >= DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH) {
+      return {
+        ok: false,
+        error: `子代理已达最大嵌套深度（硬限 ${DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH} 层），禁止递归调用 spawn_subagent。`,
+      };
+    }
+
+    const childDepth = depth + 1;
+    const childTools = computeAllowedTools(settings, childDepth);
+    const target = resolveSubagentTarget({
+      settings,
+      mainChannel,
+      mainCustomProfile,
+      requestedModelId,
+      getCustomProfileFn: getCustomProfileById,
+    });
+
+    const childController = new AbortController();
+    const onParentAbort = () => childController.abort('PARENT_ABORT');
+    if (parentSignal?.aborted) {
+      childController.abort('PARENT_ABORT');
+    } else {
+      parentSignal?.addEventListener?.('abort', onParentAbort, { once: true });
+    }
+
+    const childMessages = [
+      { role: 'user', content: String(taskText || '').trim(), ts: Date.now() },
+    ];
+    const childTouchedFiles = new Set();
+    let formatRetries = 0;
+
+    try {
+      const maxChildSteps = DEFAULT_LIMITS.SUBAGENT_MAX_STEPS;
+      for (let step = 1; step <= maxChildSteps; step += 1) {
+        if (childController.signal.aborted) {
+          throw new DOMException('子代理已随主任务停止', 'AbortError');
+        }
+
+        const assembled = assembleAgentMessages({
+          workspaceId,
+          twInstalled,
+          enabledTools: childTools,
+          isSubagent: true,
+          presetEntries: listPresetEntriesFn(),
+          selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
+          extensionPrompts: [],
+          selectedExtensionPromptKeys: [],
+          sessionMessages: childMessages,
+        });
+
+        const completion = await llmDispatcher.runCompletion({
+          channel: target.channel,
+          profile: target.profile,
+          stParams: target.stParams,
+          messages: assembled,
+          signal: childController.signal,
+        });
+
+        const parsed = parseAssistantTurn(completion.text, {
+          allowedTools: childTools,
+        });
+
+        if (parsed.errors.length > 0 && parsed.toolCalls.length === 0) {
+          childMessages.push({ role: 'assistant', content: completion.text });
+          if (formatRetries < DEFAULT_LIMITS.MAX_FORMAT_RETRIES) {
+            formatRetries += 1;
+            childMessages.push({ role: 'user', content: buildFormatCorrectionMessage(parsed.errors) });
+            continue;
+          }
+          return {
+            ok: false,
+            error: `子代理工具格式错误：${parsed.errors.join('；')}`,
+          };
+        }
+
+        if (parsed.toolCalls.length > 0) {
+          formatRetries = 0;
+          childMessages.push({ role: 'assistant', content: completion.text });
+          const results = [];
+          for (const call of parsed.toolCalls) {
+            if (childController.signal.aborted) {
+              throw new DOMException('子代理已停止', 'AbortError');
+            }
+            const res = await executeSingleTool(workspaceId, call, {
+              settings,
+              mainChannel: target.channel,
+              mainCustomProfile: target.profile,
+              twInstalled,
+              depth: childDepth,
+              permissionMode: settings.permissionMode,
+              onConfirmTool,
+              signal: childController.signal,
+            });
+            if (res.ok && res.output?.touched_file) {
+              childTouchedFiles.add(res.output.touched_file);
+            }
+            results.push(res);
+          }
+          childMessages.push({ role: 'user', content: formatToolResultsMessage(results) });
+          continue;
+        }
+
+        return {
+          ok: true,
+          output: {
+            model_used: target.label,
+            channel: target.channel,
+            depth: childDepth,
+            steps: step,
+            touched_files: [...childTouchedFiles],
+            result: completion.text,
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        output: {
+          model_used: target.label,
+          channel: target.channel,
+          depth: childDepth,
+          steps: DEFAULT_LIMITS.SUBAGENT_MAX_STEPS,
+          touched_files: [...childTouchedFiles],
+          result: '子代理已达到单次最大步数上限，请主代理基于已有改动继续处理。',
+        },
+      };
+    } finally {
+      parentSignal?.removeEventListener?.('abort', onParentAbort);
+    }
+  }
+
+  async function executeSingleTool(workspaceId, call, {
+    settings,
+    mainChannel,
+    mainCustomProfile,
+    twInstalled,
+    depth = 0,
+    permissionMode,
+    onConfirmTool,
+    signal,
+  }) {
     const startedAt = Date.now();
 
     if (permissionMode === PERMISSION_MODES.STRICT && MUTATING_TOOLS.has(call.name) && onConfirmTool) {
@@ -78,6 +306,9 @@ export function createAgentRunner({
       const snap = inspectStContextFn({
         includeRecentMessages: call.args?.include_recent_messages || 0,
       });
+      if (call.args?.include_frontend_errors && frontendInspector?.inspectViewportOnDemand) {
+        snap.frontendInspection = frontendInspector.inspectViewportOnDemand();
+      }
       return {
         id: call.id,
         name: call.name,
@@ -85,6 +316,120 @@ export function createAgentRunner({
         output: snap,
         durationMs: Date.now() - startedAt,
       };
+    }
+
+    if (call.name === TOOL_NAMES.SPAWN_SUBAGENT) {
+      if (depth >= DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH) {
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: false,
+          durationMs: Date.now() - startedAt,
+          code: 'SUBAGENT_DEPTH_EXCEEDED',
+          error: '子代理硬限嵌套深度 1',
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: `禁止递归调用 spawn_subagent（硬限嵌套深度 ${DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH}）。`,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      try {
+        const subRes = await runSubagentTask({
+          workspaceId,
+          taskText: call.args?.task,
+          requestedModelId: call.args?.model_id || '',
+          settings,
+          mainChannel,
+          mainCustomProfile,
+          twInstalled,
+          depth,
+          parentSignal: signal,
+          onConfirmTool,
+        });
+        const durationMs = Date.now() - startedAt;
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: subRes.ok,
+          durationMs,
+          error: subRes.ok ? null : subRes.error,
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: subRes.ok,
+          output: subRes.output,
+          error: subRes.error,
+          durationMs,
+        };
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted) throw error;
+        const durationMs = Date.now() - startedAt;
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: false,
+          durationMs,
+          code: 'SUBAGENT_ERROR',
+          error: error?.message || '子代理执行失败',
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: error?.message || '子代理执行失败',
+          durationMs,
+        };
+      }
+    }
+
+    if (call.name === TOOL_NAMES.WEB_SEARCH) {
+      const wsCfg = settings?.webSearch;
+      if (!wsCfg?.enabled || !String(wsCfg.endpointUrl || '').trim()) {
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: '联网搜索默认关闭且尚未在设置中启用。',
+          durationMs: Date.now() - startedAt,
+        };
+      }
+      try {
+        const resp = await apiClient.executeWebSearch({
+          endpointUrl: wsCfg.endpointUrl,
+          apiKey: getWebSearchApiKeyFn(),
+          method: wsCfg.method,
+          queryParam: wsCfg.queryParam,
+          query: call.args?.query,
+          maxResults: call.args?.max_results || wsCfg.maxResults,
+        }, signal);
+        const durationMs = resp.durationMs ?? (Date.now() - startedAt);
+        diagnostics?.recordTool({ name: call.name, ok: true, durationMs });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: true,
+          output: resp.text || resp,
+          durationMs,
+        };
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted) throw error;
+        const durationMs = Date.now() - startedAt;
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: false,
+          durationMs,
+          code: error?.code || 'WEB_SEARCH_ERROR',
+          error: error?.message || '联网搜索失败',
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: error?.message || '联网搜索失败',
+          durationMs,
+        };
+      }
     }
 
     try {
@@ -132,6 +477,8 @@ export function createAgentRunner({
     const customProfile = channel === CHANNEL_MODES.CUSTOM ? getActiveCustomProfile() : null;
     const health = getHealthSnapshot?.() || null;
     const twInstalled = Boolean(health?.twWorkspace?.installed);
+    const allowedTools = computeAllowedTools(settings, 0);
+    const subagentPool = getSubagentPoolDescriptors(settings);
 
     running = true;
     activeAbortController = new AbortController();
@@ -172,7 +519,8 @@ export function createAgentRunner({
         const messages = assembleAgentMessages({
           workspaceId,
           twInstalled,
-          enabledTools: PHASE1_DEFAULT_TOOLS,
+          enabledTools: allowedTools,
+          subagentPool,
           presetEntries: listPresetEntriesFn(),
           selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
           extensionPrompts: [],
@@ -197,7 +545,7 @@ export function createAgentRunner({
         });
 
         const parsed = parseAssistantTurn(completion.text, {
-          allowedTools: PHASE1_DEFAULT_TOOLS,
+          allowedTools,
         });
 
         // Case 1: Malformed tool syntax — auto-heal up to MAX_FORMAT_RETRIES (2)
@@ -281,12 +629,20 @@ export function createAgentRunner({
             }
             callbacks.onToolStart?.({ stepIndex, call });
             const res = await executeSingleTool(workspaceId, call, {
+              settings,
+              mainChannel: channel,
+              mainCustomProfile: customProfile,
+              twInstalled,
+              depth: 0,
               permissionMode: settings.permissionMode,
               onConfirmTool: callbacks.onConfirmTool,
               signal,
             });
             if (res.ok && res.output?.touched_file) {
               touchedFiles.add(res.output.touched_file);
+            }
+            if (res.ok && Array.isArray(res.output?.touched_files)) {
+              for (const tf of res.output.touched_files) touchedFiles.add(tf);
             }
             toolResults.push(res);
             callbacks.onToolFinish?.({ stepIndex, call, result: res });
@@ -306,7 +662,9 @@ export function createAgentRunner({
                 durationMs: r.durationMs,
                 error: r.error,
                 summary: r.ok
-                  ? (r.output?.path || (Array.isArray(r.output?.entries) ? `${r.output.entries.length} 项` : 'ok'))
+                  ? (r.output?.path
+                    || r.output?.model_used
+                    || (Array.isArray(r.output?.entries) ? `${r.output.entries.length} 项` : 'ok'))
                   : r.error,
               })),
             },

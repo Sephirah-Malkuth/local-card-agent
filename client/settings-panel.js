@@ -4,7 +4,9 @@ import {
   DEFAULT_LLM_PARAMS,
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
+  SUBAGENT_MODES,
   WINDOW_MODES,
+  WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
   pickExplicitLlmParams,
 } from '../shared/constants.js';
@@ -15,8 +17,10 @@ import {
   getActiveApiSchemeSummary,
   getProfileApiKey,
   getSettings,
+  getWebSearchApiKey,
   importLocalConfigBundle,
   removeCustomProfile,
+  setWebSearchApiKey,
   updateSettings,
   upsertCustomProfile,
 } from './storage.js';
@@ -220,6 +224,9 @@ export function renderSettingsPanel(container, {
 
   // Draft state for ST built-in optional params
   let stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+  // Draft state for Phase 3 Web Search config (API Key stays ONLY in browser localStorage!)
+  let webSearchDraft = null;
+  let showSearchKeyPlain = false;
   const openFolds = new Set();
 
   // Persistent scroll container so same-page actions NEVER jump scroll back to top
@@ -248,6 +255,18 @@ export function renderSettingsPanel(container, {
     armedBrowserClean = false;
     if (nextPage === 'api') {
       stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+    }
+    if (nextPage === 'subagent-search') {
+      const ws = getSettings().webSearch || {};
+      webSearchDraft = {
+        enabled: Boolean(ws.enabled),
+        endpointUrl: ws.endpointUrl || '',
+        method: ws.method || 'POST',
+        queryParam: ws.queryParam || 'q',
+        maxResults: ws.maxResults || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
+        apiKey: getWebSearchApiKey(),
+      };
+      showSearchKeyPlain = false;
     }
     render({ resetScroll: changed });
   }
@@ -339,6 +358,20 @@ export function renderSettingsPanel(container, {
         desc: settings.permissionMode === PERMISSION_MODES.STRICT ? '严格确认模式' : '工作区自动放行 + 酒馆回写强确认',
         badge: `${settings.maxSteps} 步 · 并发 ${settings.customConcurrency}`,
         badgeCls: '',
+      },
+      {
+        id: 'subagent-search',
+        title: '子代理模型池与联网搜索',
+        desc: (() => {
+          const subMode = settings.subagent?.mode || SUBAGENT_MODES.FOLLOW_MAIN;
+          const subLabel = subMode === SUBAGENT_MODES.MODEL_POOL
+            ? `模型池 (${settings.subagent?.pool?.length || 0})`
+            : (subMode === SUBAGENT_MODES.FIXED_PROFILE ? '固定指定方案' : '跟随主模型');
+          const searchLabel = settings.webSearch?.enabled ? '搜索已开启' : '搜索默认关闭';
+          return `子代理：${subLabel} · ${searchLabel}`;
+        })(),
+        badge: settings.webSearch?.enabled ? '搜索开' : '0搜索出网',
+        badgeCls: settings.webSearch?.enabled ? 'is-ok' : '',
       },
       {
         id: 'storage',
@@ -1011,6 +1044,20 @@ export function renderSettingsPanel(container, {
     card.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
       el('input', {
         type: 'checkbox',
+        checked: settings.workbenchViewMode === WORKBENCH_VIEW_MODES.IDE,
+        onChange: (e) => {
+          updateSettings({
+            workbenchViewMode: e.target.checked ? WORKBENCH_VIEW_MODES.IDE : WORKBENCH_VIEW_MODES.CHAT,
+          });
+          notifyChange(e.target.checked ? '默认对话视图已设为 IDE 模式。' : '默认对话视图已设为纯粹对话模式（手机推荐）。');
+        },
+      }),
+      el('span', { textContent: '进入写卡时默认打开 IDE 视图（手机端推荐保持关闭即纯对话模式）' }),
+    ]));
+
+    card.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
+      el('input', {
+        type: 'checkbox',
         checked: Boolean(settings.sidebarCollapsed),
         onChange: (e) => {
           updateSettings({ sidebarCollapsed: e.target.checked });
@@ -1107,6 +1154,294 @@ export function renderSettingsPanel(container, {
     );
 
     scroll.appendChild(card);
+  }
+
+  function renderSubagentAndSearchSubPage(scroll, settings) {
+    const sub = settings.subagent || { mode: SUBAGENT_MODES.FOLLOW_MAIN, fixedProfileId: 'st', pool: [] };
+    if (!webSearchDraft) {
+      const ws = settings.webSearch || {};
+      webSearchDraft = {
+        enabled: Boolean(ws.enabled),
+        endpointUrl: ws.endpointUrl || '',
+        method: ws.method || 'POST',
+        queryParam: ws.queryParam || 'q',
+        maxResults: ws.maxResults || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
+        apiKey: getWebSearchApiKey(),
+      };
+    }
+
+    scroll.appendChild(makeSubHeader('子代理模型池与联网搜索', {
+      rightBadge: el('span', {
+        className: `lca-pill ${settings.webSearch?.enabled ? 'is-ok' : ''}`,
+        textContent: settings.webSearch?.enabled ? '搜索开' : '搜索关',
+      }),
+    }));
+
+    if (statusBanner) {
+      scroll.appendChild(el('div', {
+        className: `lca-callout ${statusIsError ? 'is-danger' : 'is-info'}`,
+        textContent: statusBanner,
+      }));
+    }
+
+    // ── Section 1: Sub-agent 3-Mode Multi-Model Pool ──
+    const subCard = el('div', { className: 'lca-card' });
+    subCard.appendChild(el('div', { className: 'lca-card-title' }, [
+      el('span', { textContent: '辅助 / 子代理模型配置（spawn_subagent）' }),
+      el('span', { className: 'lca-pill is-accent', textContent: '硬限深度 1' }),
+    ]));
+    subCard.appendChild(el('div', {
+      className: 'lca-muted',
+      style: { marginBottom: '10px' },
+      textContent: '直接复用已保存的 API 方案。子代理硬限最大嵌套深度 1（禁止递归）、统一受并发限流保护，点击【停止】将通过 AbortController 同步熔断所有子代理。',
+    }));
+
+    const allSchemes = [
+      { id: 'st', label: '内置 · 复用酒馆同款 API' },
+      ...(settings.customProfiles || []).map((p) => ({
+        id: p.id,
+        label: `自定义 · ${p.name} (${p.model || '未填模型'})`,
+      })),
+    ];
+
+    const modeOptions = [
+      { value: SUBAGENT_MODES.FOLLOW_MAIN, title: '① 跟随主模型（默认，零额外配置）', desc: '子代理使用与当前主模型相同的渠道与方案' },
+      { value: SUBAGENT_MODES.FIXED_PROFILE, title: '② 固定指定单个方案', desc: '所有子代理任务固定路由至下方选定的方案' },
+      { value: SUBAGENT_MODES.MODEL_POOL, title: '③ 多模型池（主模型按特长自主择优）', desc: '勾选多个可用方案并填写特长备注，主模型调 spawn_subagent 时按任务特征自选' },
+    ];
+
+    for (const opt of modeOptions) {
+      subCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '6px' } }, [
+        el('input', {
+          type: 'radio',
+          name: 'lca_subagent_mode',
+          checked: sub.mode === opt.value,
+          onChange: () => {
+            updateSettings({ subagent: { ...sub, mode: opt.value } });
+            notifyChange(`子代理调度策略已切换为「${opt.title}」。`);
+          },
+        }),
+        el('div', { className: 'lca-check-meta' }, [
+          el('div', { className: 'lca-check-title', textContent: opt.title }),
+          el('div', { className: 'lca-check-preview', textContent: opt.desc }),
+        ]),
+      ]));
+    }
+
+    if (sub.mode === SUBAGENT_MODES.FIXED_PROFILE) {
+      const fixedSelect = el('select', {
+        className: 'lca-select',
+        onChange: (e) => {
+          updateSettings({ subagent: { ...sub, fixedProfileId: e.target.value } });
+          notifyChange('固定子代理方案已更新。');
+        },
+      }, allSchemes.map((s) => el('option', { value: s.id, textContent: s.label })));
+      fixedSelect.value = allSchemes.some((s) => s.id === sub.fixedProfileId) ? sub.fixedProfileId : 'st';
+
+      subCard.appendChild(el('div', { className: 'lca-field', style: { marginTop: '10px' } }, [
+        el('label', { textContent: '固定子代理使用方案' }),
+        fixedSelect,
+      ]));
+    }
+
+    if (sub.mode === SUBAGENT_MODES.MODEL_POOL) {
+      const poolMap = new Map((sub.pool || []).map((item) => [item.profileId, item.specialty || '']));
+      const poolWrap = el('div', { style: { marginTop: '10px' } });
+      poolWrap.appendChild(el('div', {
+        className: 'lca-muted',
+        style: { marginBottom: '6px' },
+        textContent: '勾选加入模型池的方案，并可备注各自特长（如“便宜高速-适合检索校验”或“强文笔-适合开场白”）：',
+      }));
+
+      for (const scheme of allSchemes) {
+        const isInPool = poolMap.has(scheme.id);
+        const row = el('div', { className: 'lca-session-item', style: { marginBottom: '6px' } });
+        row.appendChild(el('label', { className: 'lca-row', style: { cursor: 'pointer', marginBottom: isInPool ? '6px' : '0' } }, [
+          el('input', {
+            type: 'checkbox',
+            checked: isInPool,
+            onChange: (e) => {
+              const nextPool = (getSettings().subagent?.pool || []).filter((x) => x.profileId !== scheme.id);
+              if (e.target.checked) {
+                nextPool.push({ profileId: scheme.id, specialty: '' });
+              }
+              updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
+              notifyChange(`已更新子代理模型池（当前 ${nextPool.length} 个方案）。`);
+            },
+          }),
+          el('span', { style: { fontSize: '13px', fontWeight: '500' }, textContent: scheme.label }),
+        ]));
+
+        if (isInPool) {
+          row.appendChild(el('input', {
+            className: 'lca-input',
+            placeholder: '填写特长备注（供主模型择优参考）...',
+            value: poolMap.get(scheme.id) || '',
+            onChange: (e) => {
+              const nextPool = (getSettings().subagent?.pool || []).map((x) =>
+                x.profileId === scheme.id ? { ...x, specialty: e.target.value } : x);
+              updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
+              onSettingsChanged?.();
+            },
+          }));
+        }
+        poolWrap.appendChild(row);
+      }
+      subCard.appendChild(poolWrap);
+    }
+    scroll.appendChild(subCard);
+
+    // ── Section 2: Opt-in Disabled-by-Default User-Configured Web Search ──
+    const searchCard = el('div', { className: 'lca-card' });
+    searchCard.appendChild(el('div', { className: 'lca-card-title' }, [
+      el('span', { textContent: '可选联网搜索（web_search）' }),
+      el('span', {
+        className: `lca-pill ${webSearchDraft.enabled ? 'is-ok' : ''}`,
+        textContent: webSearchDraft.enabled ? '已启用' : '默认关闭',
+      }),
+    ]));
+
+    searchCard.appendChild(el('div', {
+      className: 'lca-callout is-info',
+      textContent: '默认关闭。未开启时绝不向 Agent 暴露 web_search 工具（零额外联网）；开启后需自行配置兼容搜索引擎 URL 与 API Key，Key 严守仅存当前浏览器 localStorage、请求时内存透传用完即弃、零服务端落盘。',
+    }));
+
+    searchCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
+      el('input', {
+        type: 'checkbox',
+        checked: webSearchDraft.enabled,
+        onChange: (e) => {
+          webSearchDraft.enabled = e.target.checked;
+          if (!webSearchDraft.enabled) {
+            updateSettings({
+              webSearch: {
+                ...getSettings().webSearch,
+                enabled: false,
+              },
+            });
+            notifyChange('已关闭联网搜索：Agent 工具协议不再暴露 web_search。');
+          } else {
+            render();
+          }
+        },
+      }),
+      el('div', { className: 'lca-check-meta' }, [
+        el('div', { className: 'lca-check-title', textContent: '启用自定义联网搜索工具（web_search）' }),
+        el('div', { className: 'lca-check-preview', textContent: '开启并保存有效 URL 后生效；结果自动截断防撑爆上下文' }),
+      ]),
+    ]));
+
+    if (webSearchDraft.enabled) {
+      const methodSelect = el('select', {
+        className: 'lca-select',
+        onChange: (e) => {
+          webSearchDraft.method = e.target.value;
+          render();
+        },
+      }, [
+        el('option', { value: 'POST', textContent: 'POST JSON（Tavily / Exa / Serper / 自定义代理）' }),
+        el('option', { value: 'GET', textContent: 'GET Query（Brave / SearXNG / 含 {query} 模板）' }),
+      ]);
+      methodSelect.value = webSearchDraft.method;
+
+      searchCard.append(
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '搜索引擎 Endpoint URL（必填）' }),
+          el('input', {
+            className: 'lca-input',
+            placeholder: '例如：https://api.tavily.com/search 或 https://search.example.com/search?q={query}',
+            value: webSearchDraft.endpointUrl,
+            onInput: (e) => { webSearchDraft.endpointUrl = e.target.value; },
+          }),
+        ]),
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: 'API Key（可选，严格仅存浏览器 localStorage，零落盘）' }),
+          el('div', { className: 'lca-input-with-btn' }, [
+            el('input', {
+              className: 'lca-input',
+              type: showSearchKeyPlain ? 'text' : 'password',
+              autocomplete: 'off',
+              placeholder: 'tvly-... / sk-...（留空表示无需密钥）',
+              value: webSearchDraft.apiKey,
+              onInput: (e) => { webSearchDraft.apiKey = e.target.value; },
+            }),
+            el('button', {
+              type: 'button',
+              className: 'lca-btn is-sm',
+              textContent: showSearchKeyPlain ? '隐藏' : '显示',
+              onClick: () => {
+                showSearchKeyPlain = !showSearchKeyPlain;
+                render();
+              },
+            }),
+          ]),
+        ]),
+        el('div', { className: 'lca-param-grid' }, [
+          el('div', { className: 'lca-field' }, [
+            el('label', { textContent: '请求方式' }),
+            methodSelect,
+          ]),
+          el('div', { className: 'lca-field' }, [
+            el('label', { textContent: `最多结果条数 (1–${DEFAULT_LIMITS.WEB_SEARCH_MAX_RESULTS})` }),
+            el('input', {
+              className: 'lca-input',
+              type: 'number',
+              min: '1',
+              max: String(DEFAULT_LIMITS.WEB_SEARCH_MAX_RESULTS),
+              value: String(webSearchDraft.maxResults),
+              onInput: (e) => { webSearchDraft.maxResults = e.target.value; },
+            }),
+          ]),
+        ]),
+        webSearchDraft.method === 'GET'
+          ? el('div', { className: 'lca-field' }, [
+              el('label', { textContent: 'GET 查询参数名（URL 不含 {query} 时使用）' }),
+              el('input', {
+                className: 'lca-input',
+                placeholder: 'q',
+                value: webSearchDraft.queryParam,
+                onInput: (e) => { webSearchDraft.queryParam = e.target.value; },
+              }),
+            ])
+          : null,
+        el('div', { className: 'lca-row', style: { marginTop: '8px' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            textContent: '保存搜索配置',
+            onClick: () => {
+              const url = webSearchDraft.endpointUrl.trim();
+              if (!url) {
+                notifyChange('开启联网搜索前请填写有效的搜索引擎 URL。', true);
+                return;
+              }
+              try {
+                const parsed = new URL(url);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                  throw new Error('bad protocol');
+                }
+              } catch {
+                notifyChange('搜索 URL 格式无效，必须以 http:// 或 https:// 开头。', true);
+                return;
+              }
+              updateSettings({
+                webSearch: {
+                  enabled: true,
+                  endpointUrl: url,
+                  method: webSearchDraft.method,
+                  queryParam: webSearchDraft.queryParam,
+                  maxResults: Number(webSearchDraft.maxResults) || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
+                },
+              });
+              setWebSearchApiKey(webSearchDraft.apiKey);
+              notifyChange('已保存联网搜索配置（API Key 仅存于本机浏览器 localStorage）。');
+            },
+          }),
+        ]),
+      );
+    }
+
+    scroll.appendChild(searchCard);
   }
 
   function renderStorageSubPage(scroll) {
@@ -1363,6 +1698,7 @@ export function renderSettingsPanel(container, {
     else if (subPage === 'presets') renderPresetsSubPage(scroll, settings);
     else if (subPage === 'ui') renderUiSubPage(scroll, settings);
     else if (subPage === 'agent') renderAgentSubPage(scroll, settings);
+    else if (subPage === 'subagent-search') renderSubagentAndSearchSubPage(scroll, settings);
     else if (subPage === 'storage') renderStorageSubPage(scroll);
     else if (subPage === 'uninstall') renderUninstallSubPage(scroll);
     else renderRootMenu(scroll, settings);
