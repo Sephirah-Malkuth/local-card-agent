@@ -20,6 +20,10 @@ function redactSecret(text, secret) {
   let str = String(text || '');
   if (secret && secret.length >= 4) {
     str = str.split(secret).join('[REDACTED]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && encoded.length >= 4) {
+      str = str.split(encoded).join('[REDACTED]');
+    }
   }
   str = str.replace(
     /(https?:\/\/)([^\s/@"'`<>]+@)?([^\s/?#"'`<>]+)([^\s?#"'`<>]*)(\?[^\s#"'`<>]*)?/gi,
@@ -216,16 +220,64 @@ function writeSseEvent(res, payload) {
   res.write(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
+function extractTextParts(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value
+      .filter((part) => part && typeof part === 'object' && typeof part.text === 'string' && !part.thought)
+      .map((part) => part.text)
+      .join('');
+  }
+  return '';
+}
+
 function extractDeltaFromOpenAiChunk(obj) {
+  if (!obj || typeof obj !== 'object') {
+    return { content: '', reasoning: '', error: null };
+  }
+  if (obj.error) {
+    const errMsg = typeof obj.error === 'string'
+      ? obj.error
+      : (obj.error.message || JSON.stringify(obj.error));
+    return { content: '', reasoning: '', error: String(errMsg || '上游返回错误') };
+  }
   const choice = obj?.choices?.[0];
-  if (!choice) return { content: '', reasoning: '' };
-  const delta = choice.delta || choice.message || {};
-  return {
-    content: typeof delta.content === 'string' ? delta.content : '',
-    reasoning: typeof delta.reasoning_content === 'string'
+  if (choice) {
+    const delta = choice.delta || choice.message || {};
+    const content = extractTextParts(delta.content)
+      || (typeof choice.text === 'string' ? choice.text : '');
+    const reasoning = typeof delta.reasoning_content === 'string'
       ? delta.reasoning_content
-      : (typeof delta.reasoning === 'string' ? delta.reasoning : ''),
-  };
+      : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+    return { content, reasoning, error: null };
+  }
+  // Anthropic SSE / JSON fallback when proxied through custom endpoint
+  if (obj.type === 'content_block_delta' && obj.delta) {
+    if (obj.delta.type === 'text_delta') {
+      return { content: String(obj.delta.text || ''), reasoning: '', error: null };
+    }
+    if (obj.delta.type === 'thinking_delta') {
+      return { content: '', reasoning: String(obj.delta.thinking || ''), error: null };
+    }
+  }
+  if (Array.isArray(obj.content)) {
+    return { content: extractTextParts(obj.content), reasoning: '', error: null };
+  }
+  // Gemini SSE / JSON fallback
+  if (Array.isArray(obj.candidates) && obj.candidates.length > 0) {
+    const parts = obj.candidates[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      let content = '';
+      let reasoning = '';
+      for (const part of parts) {
+        if (typeof part?.text !== 'string') continue;
+        if (part.thought) reasoning += part.text;
+        else content += part.text;
+      }
+      return { content, reasoning, error: null };
+    }
+  }
+  return { content: '', reasoning: '', error: null };
 }
 
 /**
@@ -276,11 +328,23 @@ export async function streamCustomLlmProxy(req, res, body) {
   activeControllers.add(controller);
 
   const onClientClose = () => {
-    if (!controller.signal.aborted) {
+    // In Node 18+/20+, `req` emits 'close' as soon as the POST body finishes reading (before res ends).
+    // Only abort upstream if the response itself closes prematurely before `res.end()`.
+    if (!res.writableEnded && !controller.signal.aborted) {
       controller.abort('CLIENT_DISCONNECTED');
     }
   };
-  req.on('close', onClientClose);
+  if (typeof res.on === 'function') {
+    res.on('close', onClientClose);
+  }
+  const onReqAborted = () => {
+    if (!res.writableEnded && !controller.signal.aborted) {
+      controller.abort('CLIENT_DISCONNECTED');
+    }
+  };
+  if (typeof req.on === 'function') {
+    req.on('aborted', onReqAborted);
+  }
 
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -318,7 +382,12 @@ export async function streamCustomLlmProxy(req, res, body) {
     // Handle non-streaming JSON fallback gracefully if a proxy ignores stream: true
     if (contentType.includes('application/json')) {
       const json = await upstreamResp.json();
-      const { content, reasoning } = extractDeltaFromOpenAiChunk(json);
+      const { content, reasoning, error: upstreamErr } = extractDeltaFromOpenAiChunk(json);
+      if (upstreamErr) {
+        writeSseEvent(res, { type: 'error', error: redactSecret(upstreamErr.slice(0, 500), apiKey) });
+        res.end();
+        return;
+      }
       if (reasoning) {
         writeSseEvent(res, { type: 'reasoning', delta: reasoning });
       }
@@ -342,49 +411,111 @@ export async function streamCustomLlmProxy(req, res, body) {
     const reader = upstreamResp.body.getReader();
     const decoder = new TextDecoder();
     let sseBuffer = '';
+    let rawFallbackBuf = '';
+    let sawAnySseData = false;
+    let streamDone = false;
+    let streamError = null;
+
+    const processLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('data:')) return;
+      sawAnySseData = true;
+      const dataStr = trimmed.slice(5).trim();
+      if (!dataStr) return;
+      if (dataStr === '[DONE]') {
+        streamDone = true;
+        return;
+      }
+      let parsedChunk;
+      try {
+        parsedChunk = JSON.parse(dataStr);
+      } catch {
+        return;
+      }
+      const { content, reasoning, error: chunkErr } = extractDeltaFromOpenAiChunk(parsedChunk);
+      if (chunkErr) {
+        streamError = redactSecret(chunkErr.slice(0, 500), apiKey);
+        streamDone = true;
+        return;
+      }
+      if (reasoning) {
+        writeSseEvent(res, { type: 'reasoning', delta: reasoning });
+      }
+      if (content) {
+        const scan = scanner.push(content);
+        if (scan.newDelta) {
+          writeSseEvent(res, { type: 'delta', delta: scan.newDelta });
+        }
+        if (scan.hitSentinel) {
+          abortedBySentinel = true;
+          streamDone = true;
+          controller.abort('LCA_SENTINEL_HIT');
+        }
+      }
+    };
 
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      sseBuffer += decoder.decode(value, { stream: true });
+      if (done) {
+        const tailDecoded = decoder.decode();
+        if (tailDecoded) {
+          sseBuffer += tailDecoded;
+          if (!sawAnySseData && rawFallbackBuf.length < 262_144) {
+            rawFallbackBuf += tailDecoded;
+          }
+        }
+        if (sseBuffer.trim()) {
+          for (const tailLine of sseBuffer.split(/\r?\n/)) {
+            processLine(tailLine);
+            if (streamDone) break;
+          }
+        }
+        break;
+      }
+      const decoded = decoder.decode(value, { stream: true });
+      sseBuffer += decoded;
+      if (!sawAnySseData && rawFallbackBuf.length < 262_144) {
+        rawFallbackBuf += decoded;
+      }
 
       const lines = sseBuffer.split(/\r?\n/);
       sseBuffer = lines.pop() || '';
 
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (dataStr === '[DONE]') {
-          break;
-        }
-        let parsedChunk;
-        try {
-          parsedChunk = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-        const { content, reasoning } = extractDeltaFromOpenAiChunk(parsedChunk);
-        if (reasoning) {
-          writeSseEvent(res, { type: 'reasoning', delta: reasoning });
-        }
-        if (content) {
-          const scan = scanner.push(content);
-          if (scan.newDelta) {
-            writeSseEvent(res, { type: 'delta', delta: scan.newDelta });
-          }
-          if (scan.hitSentinel) {
-            abortedBySentinel = true;
-            controller.abort('LCA_SENTINEL_HIT');
-            break;
-          }
-        }
+        processLine(line);
+        if (streamDone) break;
       }
 
-      if (abortedBySentinel) {
+      if (streamDone) {
         await reader.cancel().catch(() => {});
         break;
       }
+    }
+
+    // Fallback when a proxy sends non-streaming JSON with text/plain or text/event-stream content-type
+    if (!sawAnySseData && !streamError && rawFallbackBuf.trim().startsWith('{')) {
+      try {
+        const fallbackJson = JSON.parse(rawFallbackBuf.trim());
+        const { content, reasoning, error: fbErr } = extractDeltaFromOpenAiChunk(fallbackJson);
+        if (fbErr) {
+          streamError = redactSecret(fbErr.slice(0, 500), apiKey);
+        } else {
+          if (reasoning) writeSseEvent(res, { type: 'reasoning', delta: reasoning });
+          if (content) {
+            const scan = scanner.push(content);
+            if (scan.newDelta) writeSseEvent(res, { type: 'delta', delta: scan.newDelta });
+            if (scan.hitSentinel) abortedBySentinel = true;
+          }
+        }
+      } catch {
+        // Not valid JSON; proceed to emit done
+      }
+    }
+
+    if (streamError) {
+      writeSseEvent(res, { type: 'error', error: streamError });
+      res.end();
+      return;
     }
 
     const finished = scanner.finish();
@@ -404,14 +535,15 @@ export async function streamCustomLlmProxy(req, res, body) {
       return;
     }
     if (controller.signal.aborted) {
-      res.end();
+      if (!res.writableEnded) res.end();
       return;
     }
     const safeMsg = redactSecret(error?.message || '自定义 API 请求失败', apiKey);
     writeSseEvent(res, { type: 'error', error: safeMsg });
     res.end();
   } finally {
-    req.off('close', onClientClose);
+    if (typeof res.off === 'function') res.off('close', onClientClose);
+    if (typeof req.off === 'function') req.off('aborted', onReqAborted);
     activeControllers.delete(controller);
   }
 }

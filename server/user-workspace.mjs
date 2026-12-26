@@ -124,17 +124,19 @@ export async function assertSafePath(baseDir, relPath = '', options = {}) {
   }
 
   const cleanRel = raw === '.' ? '' : raw.replace(/^\/+/, '');
-  const segments = cleanRel ? cleanRel.split('/').filter(Boolean) : [];
-  if (segments.some((seg) => seg === '..')) {
+  const rawSegments = cleanRel ? cleanRel.split('/').filter(Boolean) : [];
+  if (rawSegments.some((seg) => seg === '..')) {
     throw new WorkspaceError(`禁止路径穿越："${raw}"`, 403, 'PATH_TRAVERSAL');
   }
+  const segments = rawSegments.filter((seg) => seg !== '.');
 
   if (forbidReserved && segments.length > 0 && RESERVED_CARD_DIRS.includes(segments[0])) {
     throw new WorkspaceError(`禁止访问或修改受保护内部目录："${segments[0]}"`, 403, 'PROTECTED_DIR');
   }
 
+  const normalizedRel = segments.join('/');
   const resolvedBase = path.resolve(baseDir);
-  const resolvedTarget = path.resolve(resolvedBase, cleanRel);
+  const resolvedTarget = path.resolve(resolvedBase, normalizedRel);
   if (!isInsideResolvedBase(resolvedBase, resolvedTarget)) {
     throw new WorkspaceError(`路径超出允许沙箱范围："${raw}"`, 403, 'PATH_TRAVERSAL');
   }
@@ -144,7 +146,7 @@ export async function assertSafePath(baseDir, relPath = '', options = {}) {
     ? await resolveRealOrNearestAncestor(resolvedTarget)
     : await fs.realpath(resolvedTarget).catch((err) => {
         if (err?.code === 'ENOENT') {
-          throw new WorkspaceError(`文件或目录不存在："${cleanRel || '.'}"`, 404, 'NOT_FOUND');
+          throw new WorkspaceError(`文件或目录不存在："${normalizedRel || '.'}"`, 404, 'NOT_FOUND');
         }
         throw err;
       });
@@ -153,9 +155,16 @@ export async function assertSafePath(baseDir, relPath = '', options = {}) {
     throw new WorkspaceError(`检测到符号链接越权路径："${raw}"`, 403, 'SYMLINK_ESCAPE');
   }
 
+  const finalRel = path.relative(realBase, realTarget).replace(/\\/g, '/');
+  const finalSegments = finalRel ? finalRel.split('/').filter(Boolean) : [];
+  if (forbidReserved && finalSegments.length > 0 && RESERVED_CARD_DIRS.includes(finalSegments[0])) {
+    throw new WorkspaceError(`禁止访问或修改受保护内部目录："${finalSegments[0]}"`, 403, 'PROTECTED_DIR');
+  }
+
   return {
     absPath: realTarget,
-    relPath: path.relative(realBase, realTarget).replace(/\\/g, '/'),
+    relPath: finalRel,
+    realBase,
   };
 }
 
@@ -179,5 +188,28 @@ export async function fileExists(targetPath) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Per-resource async mutex preventing concurrent destructive overlaps across cards, sessions, and TW updates */
+const asyncLocks = new Map();
+
+export async function withCardLock(lockKey, taskFn) {
+  const prev = asyncLocks.get(lockKey) || Promise.resolve();
+  let release;
+  const next = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next);
+  asyncLocks.set(lockKey, chained);
+
+  await prev;
+  try {
+    return await taskFn();
+  } finally {
+    release();
+    if (asyncLocks.get(lockKey) === chained) {
+      asyncLocks.delete(lockKey);
+    }
   }
 }

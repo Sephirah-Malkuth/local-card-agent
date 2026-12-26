@@ -14,10 +14,16 @@ export function abortAllSearchRequests() {
   activeSearchControllers.clear();
 }
 
+const MAX_SEARCH_RESPONSE_BYTES = 512 * 1024;
+
 function redactSearchSecret(text, secret) {
   let str = String(text || '');
   if (secret && secret.length >= 4) {
     str = str.split(secret).join('[REDACTED]');
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && encoded.length >= 4) {
+      str = str.split(encoded).join('[REDACTED]');
+    }
   }
   str = str.replace(
     /(https?:\/\/)([^\s/@"'`<>]+@)?([^\s/?#"'`<>]+)([^\s?#"'`<>]*)(\?[^\s#"'`<>]*)?/gi,
@@ -26,6 +32,39 @@ function redactSearchSecret(text, secret) {
   str = str.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
   str = str.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]');
   return str;
+}
+
+async function readResponseTextBounded(resp, maxBytes = MAX_SEARCH_RESPONSE_BYTES) {
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const raw = await resp.text().catch(() => '');
+    return raw.slice(0, maxBytes);
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      const remain = maxBytes - total;
+      if (remain <= 0) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      if (buf.length > remain) {
+        chunks.push(buf.subarray(0, remain));
+        total += remain;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(buf);
+      total += buf.length;
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function parseValidatedSearchUrl(rawUrl) {
@@ -136,10 +175,11 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
 
   let targetUrl = parsedUrl.toString();
   const fetchOpts = { method, headers };
+  const hasQueryPlaceholder = /(?:\{query\}|%7bquery%7d)/i.test(targetUrl);
 
-  if (method === 'GET' || targetUrl.includes('{query}')) {
-    if (targetUrl.includes('{query}')) {
-      targetUrl = targetUrl.replace(/\{query\}/g, encodeURIComponent(query));
+  if (method === 'GET' || hasQueryPlaceholder) {
+    if (hasQueryPlaceholder) {
+      targetUrl = targetUrl.replace(/(?:\{query\}|%7bquery%7d)/gi, encodeURIComponent(query));
     } else {
       parsedUrl.searchParams.set(queryParam, query);
       targetUrl = parsedUrl.toString();
@@ -165,7 +205,7 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
 
   try {
     const resp = await fetchImpl(targetUrl, fetchOpts);
-    const rawText = await resp.text().catch(() => '');
+    const rawText = await readResponseTextBounded(resp, MAX_SEARCH_RESPONSE_BYTES);
 
     if (!resp.ok) {
       const safeErr = redactSearchSecret(rawText.slice(0, 300), apiKey);
@@ -184,20 +224,26 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
     }
 
     const { answer, items } = parsedJson ? normalizeSearchResults(parsedJson, maxResults) : { answer: '', items: [] };
+    const safeAnswer = redactSearchSecret(answer, apiKey);
+    const safeItems = items.map((it) => ({
+      title: redactSearchSecret(it.title, apiKey),
+      url: redactSearchSecret(it.url, apiKey),
+      snippet: redactSearchSecret(it.snippet, apiKey),
+    }));
     const formatted = formatTruncatedOutput({
       query,
-      answer,
-      items,
+      answer: safeAnswer,
+      items: safeItems,
       fallbackRawText: parsedJson ? '' : redactSearchSecret(rawText.slice(0, DEFAULT_LIMITS.WEB_SEARCH_MAX_CHARS), apiKey),
     });
 
     return {
       ok: true,
       query,
-      resultCount: items.length,
+      resultCount: safeItems.length,
       truncated: formatted.truncated,
-      results: items,
-      text: formatted.text,
+      results: safeItems,
+      text: redactSearchSecret(formatted.text, apiKey),
     };
   } catch (error) {
     if (error instanceof WorkspaceError) throw error;

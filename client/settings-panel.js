@@ -221,6 +221,8 @@ export function renderSettingsPanel(container, {
   let fetchModelsMsg = '';
   let fetchModelsErr = false;
   let showApiKeyPlain = false;
+  let destroyed = false;
+  let activeFetchCtrl = null;
 
   // Draft state for ST built-in optional params
   let stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
@@ -685,12 +687,15 @@ export function renderSettingsPanel(container, {
         fetchingModels = true;
         fetchModelsMsg = '';
         fetchModelsErr = false;
+        activeFetchCtrl?.abort('REPLACED');
+        activeFetchCtrl = new AbortController();
         render();
         try {
           const resp = await apiClient.fetchCustomModels({
             baseUrl,
             apiKey: editorDraft.apiKey,
-          });
+          }, activeFetchCtrl.signal);
+          if (destroyed) return;
           fetchedModels = Array.isArray(resp?.models) ? resp.models : [];
           if (fetchedModels.length === 0) {
             fetchModelsMsg = '上游未返回任何模型条目，请直接在上方手动输入模型名。';
@@ -700,11 +705,13 @@ export function renderSettingsPanel(container, {
             fetchModelsErr = false;
           }
         } catch (err) {
+          if (destroyed || err?.name === 'AbortError') return;
           fetchModelsMsg = `${err?.message || '拉取模型列表失败'}（可继续在上方手动输入模型名）`;
           fetchModelsErr = true;
         } finally {
+          activeFetchCtrl = null;
           fetchingModels = false;
-          render();
+          if (!destroyed) render();
         }
       },
     });
@@ -792,6 +799,17 @@ export function renderSettingsPanel(container, {
       const model = editorDraft.model.trim();
       if (!baseUrl || !model) {
         statusBanner = '请至少填写 Base URL 和模型名。';
+        statusIsError = true;
+        render();
+        return;
+      }
+      try {
+        const parsedUrl = new URL(baseUrl);
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+          throw new Error('bad protocol');
+        }
+      } catch {
+        statusBanner = 'Base URL 格式无效，必须以 http:// 或 https:// 开头。';
         statusIsError = true;
         render();
         return;
@@ -1689,6 +1707,7 @@ export function renderSettingsPanel(container, {
   }
 
   function render({ resetScroll = false } = {}) {
+    if (destroyed) return;
     const prevScrollTop = resetScroll ? 0 : scrollEl.scrollTop;
     const settings = getSettings();
     const scroll = document.createDocumentFragment();
@@ -1708,5 +1727,13 @@ export function renderSettingsPanel(container, {
   }
 
   render();
-  return { refresh: render };
+  return {
+    refresh: render,
+    destroy() {
+      destroyed = true;
+      activeFetchCtrl?.abort('VIEW_UNMOUNTED');
+      activeFetchCtrl = null;
+      container.innerHTML = '';
+    },
+  };
 }

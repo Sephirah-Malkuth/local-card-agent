@@ -24,18 +24,22 @@ export function renderOnboardingView(container, {
   let pullingTw = false;
   let twPullMsg = '';
   let twPullErr = false;
+  let destroyed = false;
+  let activePullCtrl = null;
 
   async function copyEnableCommand(btn) {
     try {
       await navigator.clipboard.writeText(ENABLE_ONE_LINER);
+      if (destroyed) return;
       btn.textContent = '已复制';
-      setTimeout(() => { btn.textContent = '复制一键命令'; }, 1500);
+      setTimeout(() => { if (!destroyed) btn.textContent = '复制一键命令'; }, 1500);
     } catch {
-      btn.textContent = '请手动长按复制';
+      if (!destroyed) btn.textContent = '请手动长按复制';
     }
   }
 
   function render() {
+    if (destroyed) return;
     container.innerHTML = '';
     const scroll = document.createElement('div');
     scroll.className = 'lca-scroll';
@@ -117,6 +121,7 @@ export function renderOnboardingView(container, {
           render();
           await onRecheckHealth();
           checking = false;
+          if (!destroyed) render();
         });
 
         const diagBtn = document.createElement('button');
@@ -125,8 +130,9 @@ export function renderOnboardingView(container, {
         diagBtn.textContent = '复制排错报告';
         diagBtn.addEventListener('click', async () => {
           const ok = await onCopyDiagnostics?.();
+          if (destroyed) return;
           diagBtn.textContent = ok ? '已复制报告' : '复制失败';
-          setTimeout(() => { diagBtn.textContent = '复制排错报告'; }, 1500);
+          setTimeout(() => { if (!destroyed) diagBtn.textContent = '复制排错报告'; }, 1500);
         });
 
         copyRow.append(copyBtn, recheckBtn, diagBtn);
@@ -159,7 +165,14 @@ export function renderOnboardingView(container, {
 
       const title = document.createElement('div');
       title.className = 'lca-card-title';
-      title.innerHTML = `<span>第 2 / 3 步 · 官方 TavernWeave 工作区</span><span class="lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}">${twInstalled ? `已就绪${tw.frontDoorVersion ? ` v${tw.frontDoorVersion}` : ''}` : '待拉取'}</span>`;
+      const titleText = document.createElement('span');
+      titleText.textContent = '第 2 / 3 步 · 官方 TavernWeave 工作区';
+      const titleBadge = document.createElement('span');
+      titleBadge.className = `lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}`;
+      titleBadge.textContent = twInstalled
+        ? `已就绪${tw.frontDoorVersion ? ` v${tw.frontDoorVersion}` : ''}`
+        : '待拉取';
+      title.append(titleText, titleBadge);
       card.appendChild(title);
 
       const desc = document.createElement('p');
@@ -196,22 +209,26 @@ export function renderOnboardingView(container, {
         ? '正在直连 GitHub 拉取并纯 JS 异步解包...'
         : (twInstalled ? '重新拉取官方 TW（0 Token）' : '一键拉取官方 TW 工作区（0 Token）');
       pullBtn.addEventListener('click', async () => {
-        if (!apiClient?.pullTw) return;
+        if (!apiClient?.pullTw || destroyed) return;
         pullingTw = true;
         twPullMsg = '';
         twPullErr = false;
+        activePullCtrl = new AbortController();
         render();
         try {
-          const res = await apiClient.pullTw();
+          const res = await apiClient.pullTw(activePullCtrl.signal);
+          if (destroyed) return;
           twPullMsg = `官方 TW 拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，版本 v${res.version}` : ''}）。`;
           twPullErr = false;
           await onRecheckHealth?.();
         } catch (err) {
+          if (destroyed || err?.name === 'AbortError') return;
           twPullMsg = `拉取失败：${err?.message || err}（也可先跳过，稍后在首页「TW 工作区」重试）`;
           twPullErr = true;
         } finally {
+          activePullCtrl = null;
           pullingTw = false;
-          render();
+          if (!destroyed) render();
         }
       });
       pullRow.appendChild(pullBtn);
@@ -340,9 +357,16 @@ export function renderOnboardingView(container, {
 
   return {
     updateHealth(nextHealth, nextError) {
+      if (destroyed) return;
       health = nextHealth;
       healthError = nextError;
       render();
+    },
+    destroy() {
+      destroyed = true;
+      activePullCtrl?.abort('VIEW_UNMOUNTED');
+      activePullCtrl = null;
+      container.innerHTML = '';
     },
   };
 }

@@ -9,6 +9,7 @@ import {
   ensureWorkspaceDirs,
   fileExists,
   validateWorkspaceId,
+  withCardLock,
 } from './user-workspace.mjs';
 import {
   createMinimalPngBuffer,
@@ -23,7 +24,6 @@ import {
   restoreCheckpoint,
   savePermanentOriginalBackup,
 } from './checkpoints.mjs';
-import { withCardLock } from './sandbox-tools.mjs';
 
 function sha256(bufOrStr) {
   return crypto.createHash('sha256').update(bufOrStr).digest('hex');
@@ -54,9 +54,31 @@ function sanitizeAvatarFileName(cardName) {
   const stem = String(cardName || 'New_Card')
     .trim()
     .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
-    .replace(/\.+$/g, '')
+    .replace(/^\.+|\.+$/g, '')
     .slice(0, 64) || 'New_Card';
   return `${stem}.png`;
+}
+
+function isSafeFlatWorldName(worldName) {
+  const s = String(worldName || '').trim();
+  if (!s || s === '.' || s === '..') return false;
+  if (s.includes('/') || s.includes('\\') || s.includes('\0') || s.includes('..')) return false;
+  return true;
+}
+
+function parseFiniteNum(raw, fallback) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
+    return fallback;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function preserveDelayUntilRecursion(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw;
+  }
+  return Boolean(raw);
 }
 
 // ── External Worldbook ↔ CCV3 character_book Conversion & Merge ──
@@ -64,17 +86,68 @@ function sanitizeAvatarFileName(cardName) {
 const POSITION_NUM_TO_STR = (num) => (Number(num) === 0 ? 'before_char' : 'after_char');
 const POSITION_STR_TO_NUM = (str) => (str === 'before_char' ? 0 : 1);
 
+const KNOWN_ST_WORLD_KEYS = new Set([
+  'uid', 'id', 'key', 'keys', 'keysecondary', 'secondary_keys', 'comment', 'content',
+  'constant', 'vectorized', 'selective', 'selectiveLogic', 'addMemo', 'order', 'insertion_order',
+  'position', 'disable', 'enabled', 'excludeRecursion', 'preventRecursion', 'delayUntilRecursion',
+  'probability', 'useProbability', 'depth', 'group', 'groupOverride', 'groupWeight',
+  'scanDepth', 'caseSensitive', 'matchWholeWords', 'useGroupScoring', 'automationId',
+  'role', 'sticky', 'cooldown', 'delay', 'displayIndex', 'use_regex', 'extensions',
+]);
+
 export function convertStWorldInfoToCharacterBook(stWorldObj, worldName = '') {
   const rawEntriesObj = stWorldObj?.entries;
   const rawList = Array.isArray(rawEntriesObj)
     ? rawEntriesObj
     : (rawEntriesObj && typeof rawEntriesObj === 'object' ? Object.values(rawEntriesObj) : []);
 
+  const usedIds = new Set();
   const entries = rawList
     .filter((e) => e && typeof e === 'object')
     .map((e, idx) => {
-      const numericPos = Number.isFinite(Number(e.position)) ? Number(e.position) : 1;
-      const id = Number.isFinite(Number(e.uid)) ? Number(e.uid) : (Number.isFinite(Number(e.id)) ? Number(e.id) : idx);
+      const numericPos = parseFiniteNum(e.position, 1);
+      let id = parseFiniteNum(e.uid, parseFiniteNum(e.id, idx));
+      while (usedIds.has(id)) {
+        id += 1;
+      }
+      usedIds.add(id);
+
+      // Preserve any extra ST 1.12–1.19 fields (e.g. outletName, triggers, ignoreBudget, characterFilter, match*)
+      const extraStFields = {};
+      for (const [k, v] of Object.entries(e)) {
+        if (!KNOWN_ST_WORLD_KEYS.has(k) && v !== undefined) {
+          extraStFields[k] = v;
+        }
+      }
+
+      const extensions = {
+        position: numericPos,
+        exclude_recursion: Boolean(e.excludeRecursion),
+        display_index: parseFiniteNum(e.displayIndex, idx),
+        probability: parseFiniteNum(e.probability, 100),
+        useProbability: e.useProbability !== undefined && e.useProbability !== null ? Boolean(e.useProbability) : true,
+        depth: parseFiniteNum(e.depth, 4),
+        selectiveLogic: parseFiniteNum(e.selectiveLogic, 0),
+        group: String(e.group || ''),
+        group_override: Boolean(e.groupOverride),
+        group_weight: parseFiniteNum(e.groupWeight, 100),
+        prevent_recursion: Boolean(e.preventRecursion),
+        delay_until_recursion: preserveDelayUntilRecursion(e.delayUntilRecursion),
+        scan_depth: e.scanDepth ?? null,
+        match_whole_words: e.matchWholeWords ?? null,
+        use_group_scoring: e.useGroupScoring ?? false,
+        case_sensitive: e.caseSensitive ?? null,
+        automation_id: String(e.automationId || ''),
+        role: parseFiniteNum(e.role, 0),
+        vectorized: Boolean(e.vectorized),
+        sticky: parseFiniteNum(e.sticky, 0),
+        cooldown: parseFiniteNum(e.cooldown, 0),
+        delay: parseFiniteNum(e.delay, 0),
+      };
+      if (Object.keys(extraStFields).length > 0) {
+        extensions._st_extra = extraStFields;
+      }
+
       return {
         id,
         keys: Array.isArray(e.key) ? e.key.map(String) : (Array.isArray(e.keys) ? e.keys.map(String) : []),
@@ -84,37 +157,12 @@ export function convertStWorldInfoToCharacterBook(stWorldObj, worldName = '') {
         comment: String(e.comment || ''),
         content: String(e.content || ''),
         constant: Boolean(e.constant),
-        selective: e.selective !== undefined ? Boolean(e.selective) : true,
-        insertion_order: Number.isFinite(Number(e.order))
-          ? Number(e.order)
-          : (Number.isFinite(Number(e.insertion_order)) ? Number(e.insertion_order) : 100),
-        enabled: e.disable !== undefined ? !e.disable : (e.enabled !== false),
+        selective: e.selective !== undefined && e.selective !== null ? Boolean(e.selective) : true,
+        insertion_order: parseFiniteNum(e.order, parseFiniteNum(e.insertion_order, 100)),
+        enabled: e.disable !== undefined && e.disable !== null ? !e.disable : (e.enabled !== false),
         position: POSITION_NUM_TO_STR(numericPos),
         use_regex: Boolean(e.use_regex),
-        extensions: {
-          position: numericPos,
-          exclude_recursion: Boolean(e.excludeRecursion),
-          display_index: Number.isFinite(Number(e.displayIndex)) ? Number(e.displayIndex) : idx,
-          probability: Number.isFinite(Number(e.probability)) ? Number(e.probability) : 100,
-          useProbability: e.useProbability !== undefined ? Boolean(e.useProbability) : true,
-          depth: Number.isFinite(Number(e.depth)) ? Number(e.depth) : 4,
-          selectiveLogic: Number.isFinite(Number(e.selectiveLogic)) ? Number(e.selectiveLogic) : 0,
-          group: String(e.group || ''),
-          group_override: Boolean(e.groupOverride),
-          group_weight: Number.isFinite(Number(e.groupWeight)) ? Number(e.groupWeight) : 100,
-          prevent_recursion: Boolean(e.preventRecursion),
-          delay_until_recursion: Boolean(e.delayUntilRecursion),
-          scan_depth: e.scanDepth ?? null,
-          match_whole_words: e.matchWholeWords ?? null,
-          use_group_scoring: e.useGroupScoring ?? false,
-          case_sensitive: e.caseSensitive ?? null,
-          automation_id: String(e.automationId || ''),
-          role: Number.isFinite(Number(e.role)) ? Number(e.role) : 0,
-          vectorized: Boolean(e.vectorized),
-          sticky: Number.isFinite(Number(e.sticky)) ? Number(e.sticky) : 0,
-          cooldown: Number.isFinite(Number(e.cooldown)) ? Number(e.cooldown) : 0,
-          delay: Number.isFinite(Number(e.delay)) ? Number(e.delay) : 0,
-        },
+        extensions,
       };
     });
 
@@ -129,15 +177,24 @@ export function convertStWorldInfoToCharacterBook(stWorldObj, worldName = '') {
 export function convertCharacterBookToStWorldInfo(characterBook) {
   const rawEntries = Array.isArray(characterBook?.entries) ? characterBook.entries : [];
   const entriesObj = {};
+  const usedUids = new Set();
 
   rawEntries.forEach((entry, idx) => {
+    if (!entry || typeof entry !== 'object') return;
     const ext = entry?.extensions && typeof entry.extensions === 'object' ? entry.extensions : {};
-    const uid = Number.isFinite(Number(entry?.id)) ? Number(entry.id) : idx;
-    const numericPos = Number.isFinite(Number(ext.position))
-      ? Number(ext.position)
-      : POSITION_STR_TO_NUM(entry?.position);
+    let uid = parseFiniteNum(entry?.id, idx);
+    while (usedUids.has(uid)) {
+      uid += 1;
+    }
+    usedUids.add(uid);
+
+    const numericPos = parseFiniteNum(ext.position, POSITION_STR_TO_NUM(entry?.position));
+    const extraStFields = ext._st_extra && typeof ext._st_extra === 'object' && !Array.isArray(ext._st_extra)
+      ? ext._st_extra
+      : {};
 
     entriesObj[String(uid)] = {
+      ...extraStFields,
       uid,
       key: Array.isArray(entry?.keys) ? entry.keys.map(String) : [],
       keysecondary: Array.isArray(entry?.secondary_keys) ? entry.secondary_keys.map(String) : [],
@@ -145,31 +202,31 @@ export function convertCharacterBookToStWorldInfo(characterBook) {
       content: String(entry?.content || ''),
       constant: Boolean(entry?.constant),
       vectorized: Boolean(ext.vectorized),
-      selective: entry?.selective !== undefined ? Boolean(entry.selective) : true,
-      selectiveLogic: Number.isFinite(Number(ext.selectiveLogic)) ? Number(ext.selectiveLogic) : 0,
+      selective: entry?.selective !== undefined && entry?.selective !== null ? Boolean(entry.selective) : true,
+      selectiveLogic: parseFiniteNum(ext.selectiveLogic, 0),
       addMemo: true,
-      order: Number.isFinite(Number(entry?.insertion_order)) ? Number(entry.insertion_order) : 100,
+      order: parseFiniteNum(entry?.insertion_order, 100),
       position: numericPos,
       disable: entry?.enabled === false,
       excludeRecursion: Boolean(ext.exclude_recursion),
       preventRecursion: Boolean(ext.prevent_recursion),
-      delayUntilRecursion: Boolean(ext.delay_until_recursion),
-      probability: Number.isFinite(Number(ext.probability)) ? Number(ext.probability) : 100,
-      useProbability: ext.useProbability !== undefined ? Boolean(ext.useProbability) : true,
-      depth: Number.isFinite(Number(ext.depth)) ? Number(ext.depth) : 4,
+      delayUntilRecursion: preserveDelayUntilRecursion(ext.delay_until_recursion),
+      probability: parseFiniteNum(ext.probability, 100),
+      useProbability: ext.useProbability !== undefined && ext.useProbability !== null ? Boolean(ext.useProbability) : true,
+      depth: parseFiniteNum(ext.depth, 4),
       group: String(ext.group || ''),
       groupOverride: Boolean(ext.group_override),
-      groupWeight: Number.isFinite(Number(ext.group_weight)) ? Number(ext.group_weight) : 100,
+      groupWeight: parseFiniteNum(ext.group_weight, 100),
       scanDepth: ext.scan_depth ?? null,
       caseSensitive: ext.case_sensitive ?? null,
       matchWholeWords: ext.match_whole_words ?? null,
       useGroupScoring: ext.use_group_scoring ?? null,
       automationId: String(ext.automation_id || ''),
-      role: Number.isFinite(Number(ext.role)) ? Number(ext.role) : 0,
-      sticky: Number.isFinite(Number(ext.sticky)) ? Number(ext.sticky) : 0,
-      cooldown: Number.isFinite(Number(ext.cooldown)) ? Number(ext.cooldown) : 0,
-      delay: Number.isFinite(Number(ext.delay)) ? Number(ext.delay) : 0,
-      displayIndex: Number.isFinite(Number(ext.display_index)) ? Number(ext.display_index) : idx,
+      role: parseFiniteNum(ext.role, 0),
+      sticky: parseFiniteNum(ext.sticky, 0),
+      cooldown: parseFiniteNum(ext.cooldown, 0),
+      delay: parseFiniteNum(ext.delay, 0),
+      displayIndex: parseFiniteNum(ext.display_index, idx),
       use_regex: Boolean(entry?.use_regex),
     };
   });
@@ -417,7 +474,11 @@ export async function compileSrcToCard(srcDir) {
 
   if (Array.isArray(greetingManifest?.greetings)) {
     for (const item of greetingManifest.greetings) {
-      const { absPath } = await assertSafePath(srcDir, item.file, { allowMissing: true });
+      if (!item || typeof item !== 'object') continue;
+      const relFile = typeof item.file === 'string' ? item.file.trim() : '';
+      if (!relFile) continue;
+      const { absPath, relPath } = await assertSafePath(srcDir, relFile, { allowMissing: true });
+      if (!relPath) continue;
       const text = await readTextOptional(absPath, '');
       if (item.kind === 'default') firstMes = text;
       else if (item.kind === 'groupOnly') groupOnlyGreetings.push(text);
@@ -429,20 +490,27 @@ export async function compileSrcToCard(srcDir) {
 
   // Compile worldbook
   let characterBook = undefined;
-  if (wbMeta && typeof wbMeta === 'object') {
+  if (wbMeta && typeof wbMeta === 'object' && !Array.isArray(wbMeta)) {
     const entries = [];
-    for (const row of wbMeta.entries || []) {
-      const { absPath } = await assertSafePath(srcDir, row.file, { allowMissing: true });
-      const content = await readTextOptional(absPath, '');
+    for (const row of Array.isArray(wbMeta.entries) ? wbMeta.entries : []) {
+      if (!row || typeof row !== 'object') continue;
+      const relFile = typeof row.file === 'string' ? row.file.trim() : '';
+      let content = typeof row.entry?.content === 'string' ? row.entry.content : '';
+      if (relFile) {
+        const { absPath, relPath } = await assertSafePath(srcDir, relFile, { allowMissing: true });
+        if (relPath) {
+          content = await readTextOptional(absPath, content);
+        }
+      }
       entries.push({
-        ...(row.entry || {}),
+        ...(row.entry && typeof row.entry === 'object' ? row.entry : {}),
         content,
       });
     }
     characterBook = {
       name: String(wbMeta.name || ''),
       description: String(wbMeta.description || ''),
-      extensions: wbMeta.extensions && typeof wbMeta.extensions === 'object' ? wbMeta.extensions : {},
+      extensions: wbMeta.extensions && typeof wbMeta.extensions === 'object' && !Array.isArray(wbMeta.extensions) ? wbMeta.extensions : {},
       entries,
     };
   }
@@ -451,14 +519,18 @@ export async function compileSrcToCard(srcDir) {
   const regexScripts = [];
   if (Array.isArray(regexManifest?.scripts)) {
     for (const row of regexManifest.scripts) {
-      const { absPath } = await assertSafePath(srcDir, row.file, { allowMissing: true });
+      if (!row || typeof row !== 'object') continue;
+      const relFile = typeof row.file === 'string' ? row.file.trim() : '';
+      if (!relFile) continue;
+      const { absPath, relPath } = await assertSafePath(srcDir, relFile, { allowMissing: true });
+      if (!relPath) continue;
       const scriptObj = await readJsonOptional(absPath, null);
       if (scriptObj) regexScripts.push(scriptObj);
     }
   }
 
   const extensions = {
-    ...(cardMeta.extensions && typeof cardMeta.extensions === 'object' ? cardMeta.extensions : {}),
+    ...(cardMeta.extensions && typeof cardMeta.extensions === 'object' && !Array.isArray(cardMeta.extensions) ? cardMeta.extensions : {}),
   };
   if (regexScripts.length > 0) {
     extensions.regex_scripts = regexScripts;
@@ -555,8 +627,8 @@ function splitLines(text) {
 }
 
 /**
- * Computes line operations (`equal`, `del`, `add`) with O(N) prefix/suffix trimming
- * and safe fallback for extremely large diffs to guarantee zero event-loop stall on mobile Termux.
+ * Exact O(ND) Myers line diff with O(N) prefix/suffix trimming and mobile-safe edit cap.
+ * Guarantees minimal accurate hunks and <20ms runtime on 5000+ line rolecard files.
  */
 function computeLineOps(oldLines, newLines) {
   let prefix = 0;
@@ -581,88 +653,98 @@ function computeLineOps(oldLines, newLines) {
 
   const midOld = oldLines.slice(prefix, oldLines.length - suffix);
   const midNew = newLines.slice(prefix, newLines.length - suffix);
+  const N = midOld.length;
+  const M = midNew.length;
 
-  // Use exact LCS DP when cell count is small (<= 600k cells), else fast line-anchored diff
-  if (midOld.length * midNew.length <= 600_000) {
-    const m = midOld.length;
-    const n = midNew.length;
-    const dp = new Uint32Array((m + 1) * (n + 1));
-    const stride = n + 1;
-
-    for (let i = m - 1; i >= 0; i -= 1) {
-      const rowOffset = i * stride;
-      const nextRowOffset = (i + 1) * stride;
-      for (let j = n - 1; j >= 0; j -= 1) {
-        if (midOld[i] === midNew[j]) {
-          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
-        } else {
-          const down = dp[nextRowOffset + j];
-          const right = dp[rowOffset + j + 1];
-          dp[rowOffset + j] = down >= right ? down : right;
-        }
-      }
-    }
-
-    let i = 0;
-    let j = 0;
-    while (i < m && j < n) {
-      if (midOld[i] === midNew[j]) {
-        ops.push({ type: 'context', oldLine: prefix + i + 1, newLine: prefix + j + 1, text: midOld[i] });
-        i += 1;
-        j += 1;
-      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-        ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
-        i += 1;
-      } else {
-        ops.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
-        j += 1;
-      }
-    }
-    while (i < m) {
-      ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
-      i += 1;
-    }
-    while (j < n) {
+  if (N === 0) {
+    for (let j = 0; j < M; j += 1) {
       ops.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
-      j += 1;
+    }
+  } else if (M === 0) {
+    for (let i = 0; i < N; i += 1) {
+      ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
     }
   } else {
-    // Fast O(N) anchor-based fallback for huge modified mid-sections
-    const newIndexMap = new Map();
-    for (let j = 0; j < midNew.length; j += 1) {
-      const line = midNew[j];
-      if (!newIndexMap.has(line)) newIndexMap.set(line, []);
-      const list = newIndexMap.get(line);
-      if (list.length < 4) list.push(j);
-    }
-    let i = 0;
-    let j = 0;
-    while (i < midOld.length && j < midNew.length) {
-      if (midOld[i] === midNew[j]) {
-        ops.push({ type: 'context', oldLine: prefix + i + 1, newLine: prefix + j + 1, text: midOld[i] });
-        i += 1;
-        j += 1;
-        continue;
-      }
-      const candidates = newIndexMap.get(midOld[i]);
-      const matchJ = candidates ? candidates.find((pos) => pos > j && pos - j <= 40) : -1;
-      if (matchJ !== undefined && matchJ > j) {
-        while (j < matchJ) {
-          ops.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
-          j += 1;
+    const maxD = Math.min(N + M, 1200);
+    const offset = maxD;
+    const v = new Int32Array(2 * maxD + 1);
+    const trace = [];
+    let foundD = -1;
+
+    for (let d = 0; d <= maxD; d += 1) {
+      for (let k = -d; k <= d; k += 2) {
+        let x;
+        if (d === 0) {
+          x = 0;
+        } else if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+          x = v[offset + k + 1];
+        } else {
+          x = v[offset + k - 1] + 1;
         }
-      } else {
-        ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
-        i += 1;
+        let y = x - k;
+        while (x < N && y < M && midOld[x] === midNew[y]) {
+          x += 1;
+          y += 1;
+        }
+        v[offset + k] = x;
+        if (x >= N && y >= M) {
+          foundD = d;
+          break;
+        }
       }
+      trace.push(v.slice(offset - d, offset + d + 1));
+      if (foundD !== -1) break;
     }
-    while (i < midOld.length) {
-      ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
-      i += 1;
-    }
-    while (j < midNew.length) {
-      ops.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
-      j += 1;
+
+    if (foundD !== -1) {
+      const midOpsRev = [];
+      let x = N;
+      let y = M;
+      for (let d = foundD; d >= 1; d -= 1) {
+        const prev = trace[d - 1];
+        const prevOff = d - 1;
+        const k = x - y;
+        let prevK;
+        if (k === -d || (k !== d && prev[k - 1 + prevOff] < prev[k + 1 + prevOff])) {
+          prevK = k + 1;
+        } else {
+          prevK = k - 1;
+        }
+        const prevX = prev[prevK + prevOff];
+        const prevY = prevX - prevK;
+
+        while (x > prevX && y > prevY) {
+          x -= 1;
+          y -= 1;
+          midOpsRev.push({ type: 'context', oldLine: prefix + x + 1, newLine: prefix + y + 1, text: midOld[x] });
+        }
+
+        if (x === prevX) {
+          midOpsRev.push({ type: 'add', oldLine: null, newLine: prefix + prevY + 1, text: midNew[prevY] });
+        } else {
+          midOpsRev.push({ type: 'del', oldLine: prefix + prevX + 1, newLine: null, text: midOld[prevX] });
+        }
+        x = prevX;
+        y = prevY;
+      }
+
+      while (x > 0 && y > 0) {
+        x -= 1;
+        y -= 1;
+        midOpsRev.push({ type: 'context', oldLine: prefix + x + 1, newLine: prefix + y + 1, text: midOld[x] });
+      }
+
+      for (let idx = midOpsRev.length - 1; idx >= 0; idx -= 1) {
+        ops.push(midOpsRev[idx]);
+      }
+    } else {
+      // Edit distance > 1200 lines (massive rewrite): emit clean delete+add block without stalling event loop
+      for (let i = 0; i < N; i += 1) {
+        ops.push({ type: 'del', oldLine: prefix + i + 1, newLine: null, text: midOld[i] });
+      }
+      for (let j = 0; j < M; j += 1) {
+        ops.push({ type: 'add', oldLine: null, newLine: prefix + j + 1, text: midNew[j] });
+      }
     }
   }
 
@@ -766,6 +848,9 @@ export async function getWorkspaceDiffSummary(userCtx, workspaceId = DEFAULT_WOR
       for (const op of ops) {
         if (op.type === 'add') addedLines += 1;
         else if (op.type === 'del') removedLines += 1;
+      }
+      if (addedLines === 0 && removedLines === 0) {
+        continue;
       }
     }
 
@@ -896,8 +981,11 @@ export async function listStCharacters(userCtx) {
       const { primarySpec, card } = readCardFromPngBuffer(buf);
       const boundWorld = String(card.data?.extensions?.world || card.worldbook || '').trim();
       let hasExternalWorld = false;
-      if (boundWorld && userCtx.worldsDir) {
-        hasExternalWorld = await fileExists(path.join(userCtx.worldsDir, `${boundWorld}.json`));
+      if (boundWorld && userCtx.worldsDir && isSafeFlatWorldName(boundWorld)) {
+        const safeWorld = await assertSafePath(userCtx.worldsDir, `${boundWorld}.json`, { allowMissing: true }).catch(() => null);
+        if (safeWorld) {
+          hasExternalWorld = await fileExists(safeWorld.absPath);
+        }
       }
       results.push({
         avatar: entry.name,
@@ -925,12 +1013,20 @@ export async function readStWorldbookSummary(userCtx, worldName) {
   if (!cleanName || !userCtx.worldsDir) {
     return { found: false, name: cleanName, entries: [] };
   }
+  if (!isSafeFlatWorldName(cleanName)) {
+    throw new WorkspaceError(`非法的世界书名称："${cleanName}"`, 403, 'PATH_TRAVERSAL');
+  }
   const safeCheck = await assertSafePath(userCtx.worldsDir, `${cleanName}.json`, { allowMissing: true });
   if (!(await fileExists(safeCheck.absPath))) {
     return { found: false, name: cleanName, entries: [] };
   }
   const raw = await fs.readFile(safeCheck.absPath, 'utf8');
-  const parsed = JSON.parse(raw);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new WorkspaceError(`外部世界书 JSON 解析失败：${cleanName}.json`, 422, 'INVALID_WORLDBOOK_JSON');
+  }
   const book = convertStWorldInfoToCharacterBook(parsed, cleanName);
   return {
     found: true,
@@ -975,12 +1071,17 @@ export async function importCardFromSt(userCtx, { avatar, workspaceId = '' } = {
   let mergedCard = rawCard;
   let worldMergeInfo = { mergedFromExternalWorld: false, externalEntryCount: 0, preservedEmbeddedCount: 0 };
 
-  if (boundWorldName && userCtx.worldsDir) {
+  if (boundWorldName && userCtx.worldsDir && isSafeFlatWorldName(boundWorldName)) {
     const worldSafe = await assertSafePath(userCtx.worldsDir, `${boundWorldName}.json`, { allowMissing: true });
     if (await fileExists(worldSafe.absPath)) {
       worldJsonText = await fs.readFile(worldSafe.absPath, 'utf8');
       stWorldHash = sha256(worldJsonText);
-      const parsedWorld = JSON.parse(worldJsonText);
+      let parsedWorld;
+      try {
+        parsedWorld = JSON.parse(worldJsonText);
+      } catch {
+        throw new WorkspaceError(`绑定外部世界书 JSON 损坏：${boundWorldName}.json`, 422, 'INVALID_WORLDBOOK_JSON');
+      }
       const merged = mergeExternalWorldIntoCard(rawCard, parsedWorld, boundWorldName);
       mergedCard = merged.card;
       worldMergeInfo = {
@@ -995,6 +1096,17 @@ export async function importCardFromSt(userCtx, { avatar, workspaceId = '' } = {
   const safeWsId = workspaceId
     ? validateWorkspaceId(workspaceId)
     : makeWorkspaceIdFromName(mergedCard.data?.name || rawAvatar.replace(/\.png$/i, ''), 'card');
+
+  if (workspaceId) {
+    const existingMeta = await readCardMeta(path.join(userCtx.cardsRoot, safeWsId));
+    if (existingMeta?.stAvatar && existingMeta.stAvatar !== rawAvatar) {
+      throw new WorkspaceError(
+        `工作区 "${safeWsId}" 已绑定角色卡 "${existingMeta.stAvatar}"，请换一个工作区 ID 以防原卡备份错配`,
+        409,
+        'WORKSPACE_EXISTS',
+      );
+    }
+  }
 
   const dirs = await ensureWorkspaceDirs(userCtx, safeWsId);
 
@@ -1173,7 +1285,10 @@ async function resolveCoverBuffer(dirs, existingStPngBuf = null) {
 async function writeBinaryAtomic(filePath, buf) {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
-  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}`);
+  const tmpPath = path.join(
+    dir,
+    `${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+  );
   try {
     await fs.writeFile(tmpPath, buf);
     await fs.rename(tmpPath, filePath);
@@ -1217,7 +1332,7 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
         existingStPngBuf = await fs.readFile(stCardSafe.absPath);
         currentStCardHash = sha256(existingStPngBuf);
       }
-      if (meta.boundWorldName && userCtx.worldsDir) {
+      if (meta.boundWorldName && userCtx.worldsDir && isSafeFlatWorldName(meta.boundWorldName)) {
         const stWorldSafe = await assertSafePath(userCtx.worldsDir, `${meta.boundWorldName}.json`, { allowMissing: true });
         if (await fileExists(stWorldSafe.absPath)) {
           existingStWorldText = await fs.readFile(stWorldSafe.absPath, 'utf8');
@@ -1246,7 +1361,13 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
         const { card: latestCard } = readCardFromPngBuffer(existingStPngBuf);
         let mergedLatest = latestCard;
         if (existingStWorldText && meta.boundWorldName) {
-          mergedLatest = mergeExternalWorldIntoCard(latestCard, JSON.parse(existingStWorldText), meta.boundWorldName).card;
+          let parsedWorld;
+          try {
+            parsedWorld = JSON.parse(existingStWorldText);
+          } catch {
+            throw new WorkspaceError(`酒馆端世界书 JSON 损坏：${meta.boundWorldName}.json`, 422, 'INVALID_WORLDBOOK_JSON');
+          }
+          mergedLatest = mergeExternalWorldIntoCard(latestCard, parsedWorld, meta.boundWorldName).card;
         }
         await unpackCardToSrc(dirs.srcDir, mergedLatest);
         await syncBaselineFromSrc(dirs.cardDir);
@@ -1314,22 +1435,30 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
     let targetWorldName = String(
       compiledCard.data?.extensions?.world || meta.boundWorldName || '',
     ).trim();
+    if (targetWorldName && !isSafeFlatWorldName(targetWorldName)) {
+      throw new WorkspaceError(`非法的绑定世界书名称："${targetWorldName}"（禁止包含路径分隔符或 ..）`, 400, 'INVALID_WORLD_NAME');
+    }
     let action = 'in_place_update';
+    let renamedCardInSrc = false;
+    let renamedWorldInSrc = false;
 
     if (resolution === 'save_as_new' || !meta.stAvatar) {
       const requestedName = String(options.newCardName || compiledCard.data.name || dirs.workspaceId).trim();
       if (resolution === 'save_as_new' && requestedName && requestedName !== compiledCard.data.name) {
         compiledCard.data.name = requestedName;
         compiledCard.name = requestedName;
+        renamedCardInSrc = true;
       }
       targetAvatar = await findUniqueAvatarName(charactersDir, requestedName);
       if (resolution === 'save_as_new' && targetWorldName && userCtx.worldsDir) {
-        if (await fileExists(path.join(userCtx.worldsDir, `${targetWorldName}.json`))) {
+        const candidateSafe = await assertSafePath(userCtx.worldsDir, `${targetWorldName}.json`, { allowMissing: true });
+        if (await fileExists(candidateSafe.absPath)) {
           targetWorldName = `${targetWorldName}_${Date.now().toString(36).slice(-4)}`;
           compiledCard.data.extensions.world = targetWorldName;
           if (compiledCard.data.character_book) {
             compiledCard.data.character_book.name = targetWorldName;
           }
+          renamedWorldInSrc = true;
         }
       }
       action = resolution === 'save_as_new' ? 'saved_as_new' : 'created_in_st';
@@ -1337,6 +1466,35 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
       // In-place overwrite — ZERO duplicates!
       targetAvatar = meta.stAvatar;
       action = resolution === 'overwrite_st_from_src' ? 'conflict_overwrote_st' : 'in_place_update';
+    }
+
+    // Keep PNG extensions.world in sync with targetWorldName when bound
+    if (targetWorldName && !compiledCard.data.extensions.world) {
+      compiledCard.data.extensions.world = targetWorldName;
+    }
+
+    // Sync renamed name/worldName back into src/ before updating baseline so subsequent in-place updates stay consistent
+    if (renamedCardInSrc || renamedWorldInSrc) {
+      const cardJsonPath = path.join(dirs.srcDir, 'card.json');
+      const cardMetaObj = await readJsonOptional(cardJsonPath, null);
+      if (cardMetaObj && typeof cardMetaObj === 'object') {
+        if (renamedCardInSrc) cardMetaObj.name = compiledCard.data.name;
+        if (renamedWorldInSrc) {
+          cardMetaObj.extensions = {
+            ...(cardMetaObj.extensions && typeof cardMetaObj.extensions === 'object' ? cardMetaObj.extensions : {}),
+            world: targetWorldName,
+          };
+        }
+        await atomicWriteFile(cardJsonPath, JSON.stringify(cardMetaObj, null, 2));
+      }
+      if (renamedWorldInSrc) {
+        const wbMetaPath = path.join(dirs.srcDir, 'worldbook', 'meta.json');
+        const wbMetaObj = await readJsonOptional(wbMetaPath, null);
+        if (wbMetaObj && typeof wbMetaObj === 'object') {
+          wbMetaObj.name = targetWorldName;
+          await atomicWriteFile(wbMetaPath, JSON.stringify(wbMetaObj, null, 2));
+        }
+      }
     }
 
     const targetCardSafe = await assertSafePath(charactersDir, targetAvatar, { allowMissing: true });

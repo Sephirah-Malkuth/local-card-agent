@@ -459,6 +459,15 @@ export function removeCustomProfile(profileId) {
   if (settings.activeCustomProfileId === profileId) {
     settings.activeCustomProfileId = settings.customProfiles[0]?.id || '';
   }
+  // Clean up dangling references in sub-agent config
+  if (settings.subagent && typeof settings.subagent === 'object') {
+    if (settings.subagent.fixedProfileId === profileId) {
+      settings.subagent.fixedProfileId = 'st';
+    }
+    if (Array.isArray(settings.subagent.pool)) {
+      settings.subagent.pool = settings.subagent.pool.filter((item) => item?.profileId !== profileId);
+    }
+  }
   saveSettings();
   deleteProfileApiKey(profileId);
 }
@@ -490,10 +499,15 @@ export function importLocalConfigBundle(jsonText) {
     ? incoming.customProfiles.map((p) => normalizeCustomProfileMeta(p))
     : [];
 
+  const incomingActiveId = String(incoming.activeCustomProfileId || '');
+  const resolvedActiveId = safeProfiles.some((p) => p.id === incomingActiveId)
+    ? incomingActiveId
+    : (safeProfiles[0]?.id || '');
+
   updateSettings({
     channel: incoming.channel === CHANNEL_MODES.CUSTOM ? CHANNEL_MODES.CUSTOM : CHANNEL_MODES.ST,
     stParams: normalizeLlmParams(incoming.stParams),
-    activeCustomProfileId: String(incoming.activeCustomProfileId || ''),
+    activeCustomProfileId: resolvedActiveId,
     customProfiles: safeProfiles,
     selectedPresetPromptIds: Array.isArray(incoming.selectedPresetPromptIds)
       ? incoming.selectedPresetPromptIds.map(String)

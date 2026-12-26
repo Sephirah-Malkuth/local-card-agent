@@ -389,44 +389,51 @@ export function createHomeView(container, {
               })
             : null,
         ]),
-        twSmartStaged
+        (twSmartStaged || tw.stagingAvailable)
           ? el('div', { className: 'lca-callout is-warn' }, [
               el('div', {
                 style: { fontWeight: '600', marginBottom: '4px' },
-                textContent: `隔离暂存新版已就绪（${twSmartStaged.currentVersion || '未安装'} → ${twSmartStaged.incomingVersion || '最新'}：+${twSmartStaged.summary?.addedCount || 0} / ~${twSmartStaged.summary?.modifiedCount || 0} / -${twSmartStaged.summary?.removedCount || 0}）`,
+                textContent: twSmartStaged
+                  ? `隔离暂存新版已就绪（${twSmartStaged.currentVersion || '未安装'} → ${twSmartStaged.incomingVersion || '最新'}：+${twSmartStaged.summary?.addedCount || 0} / ~${twSmartStaged.summary?.modifiedCount || 0} / -${twSmartStaged.summary?.removedCount || 0}）`
+                  : '检测到已拉取的隔离暂存新版（tw-staging/），可继续应用或重新拉取对比。',
               }),
               el('div', { className: 'lca-row', style: { marginTop: '6px' } }, [
+                twSmartStaged
+                  ? el('button', {
+                      type: 'button',
+                      className: 'lca-btn is-sm is-primary',
+                      textContent: '发起一次性迁移会话（耗 Token）',
+                      onClick: () => {
+                        onStartSmartUpdateSession?.({
+                          workspaceId: activeWs,
+                          title: `TW 智能更新 ${twSmartStaged.incomingVersion || ''}`.trim(),
+                          initialPrompt: twSmartStaged.suggestedPrompt,
+                        });
+                      },
+                    })
+                  : null,
                 el('button', {
                   type: 'button',
-                  className: 'lca-btn is-sm is-primary',
-                  textContent: '发起一次性迁移会话（耗 Token）',
-                  onClick: () => {
-                    onStartSmartUpdateSession?.({
-                      workspaceId: activeWs,
-                      title: `TW 智能更新 ${twSmartStaged.incomingVersion || ''}`.trim(),
-                      initialPrompt: twSmartStaged.suggestedPrompt,
-                    });
-                  },
-                }),
-                el('button', {
-                  type: 'button',
-                  className: 'lca-btn is-sm',
+                  className: `lca-btn is-sm ${twSmartStaged ? '' : 'is-primary'}`,
                   disabled: twBusy,
                   textContent: '直接应用暂存新版（0 Token）',
                   onClick: async () => {
                     twBusy = true;
+                    render();
                     try {
                       const res = await apiClient.applySmartUpdateTw();
+                      if (destroyed) return;
                       twSmartStaged = null;
                       twActionMsg = `已将暂存新版应用到 TW 工作区（v${res.version || '最新'}）并通过自检。`;
                       twActionErr = false;
                       await onRecheckHealth?.();
                     } catch (err) {
+                      if (destroyed) return;
                       twActionMsg = `应用暂存失败：${err.message}`;
                       twActionErr = true;
                     } finally {
                       twBusy = false;
-                      render();
+                      if (!destroyed) render();
                     }
                   },
                 }),
@@ -598,6 +605,7 @@ export function createHomeView(container, {
               ]),
             ]));
             setTimeout(() => {
+              if (destroyed) return;
               try {
                 input.focus({ preventScroll: true });
               } catch {

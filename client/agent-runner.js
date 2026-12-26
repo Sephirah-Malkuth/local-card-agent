@@ -74,12 +74,40 @@ export function resolveSubagentTarget({
 
   if (sub.mode === SUBAGENT_MODES.MODEL_POOL && Array.isArray(sub.pool) && sub.pool.length > 0) {
     const req = String(requestedModelId || '').trim();
-    const matched = req
-      ? sub.pool.find((p) => p.profileId === req)
-      : null;
-    const chosenId = matched ? matched.profileId : sub.pool[0].profileId;
-    const resolved = resolveById(chosenId);
-    if (resolved) return resolved;
+    const reqLower = req.toLowerCase();
+
+    // 1. Try exact profileId match first, then match by model name or profile display name
+    if (req) {
+      const exact = sub.pool.find((p) => p?.profileId === req);
+      if (exact) {
+        const resolved = resolveById(exact.profileId);
+        if (resolved) return resolved;
+      }
+      for (const item of sub.pool) {
+        if (!item?.profileId || item.profileId === 'st') continue;
+        const prof = getCustomProfileFn(item.profileId);
+        if (
+          prof
+          && prof.baseUrl
+          && prof.model
+          && (prof.model.toLowerCase() === reqLower || prof.name.toLowerCase() === reqLower)
+        ) {
+          return {
+            channel: CHANNEL_MODES.CUSTOM,
+            profile: prof,
+            stParams: null,
+            label: `${prof.name} (${prof.model})`,
+          };
+        }
+      }
+    }
+
+    // 2. Fallback to the first valid entry in the pool (skipping deleted/incomplete profiles)
+    for (const item of sub.pool) {
+      if (!item?.profileId) continue;
+      const resolved = resolveById(item.profileId);
+      if (resolved) return resolved;
+    }
   }
 
   return {
@@ -243,6 +271,15 @@ export function createAgentRunner({
               childTouchedFiles.add(res.output.touched_file);
             }
             results.push(res);
+          }
+          if (parsed.errors.length > 0) {
+            results.push({
+              id: 'parse_warning',
+              name: 'protocol_parser',
+              ok: false,
+              error: `本轮部分工具块格式错误已被忽略：${parsed.errors.join('；')}`,
+              durationMs: 0,
+            });
           }
           childMessages.push({ role: 'user', content: formatToolResultsMessage(results) });
           continue;
@@ -444,6 +481,7 @@ export function createAgentRunner({
         durationMs,
       };
     } catch (error) {
+      if (error?.name === 'AbortError' || signal?.aborted) throw error;
       const durationMs = Date.now() - startedAt;
       diagnostics?.recordTool({
         name: call.name,
@@ -646,6 +684,20 @@ export function createAgentRunner({
             }
             toolResults.push(res);
             callbacks.onToolFinish?.({ stepIndex, call, result: res });
+          }
+
+          if (parsed.errors.length > 0) {
+            diagnostics?.recordParseFailure({
+              errors: parsed.errors,
+              rawSnippet: completion.text,
+            });
+            toolResults.push({
+              id: 'parse_warning',
+              name: 'protocol_parser',
+              ok: false,
+              error: `本轮中另有格式错误的工具调用块未能执行：${parsed.errors.join('；')}`,
+              durationMs: 0,
+            });
           }
 
           const toolResultMsg = {

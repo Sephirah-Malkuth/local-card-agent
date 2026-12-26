@@ -25,14 +25,34 @@ export function createConcurrencyLimiter(maxConcurrent = 1) {
   function drain() {
     while (active < limit && queue.length > 0) {
       const next = queue.shift();
+      if (next.cancelled) continue;
       active += 1;
-      next();
+      next.wake();
     }
   }
 
-  async function run(fn) {
+  async function run(fn, signal = null) {
+    if (signal?.aborted) {
+      throw new DOMException('请求已取消', 'AbortError');
+    }
     if (active >= limit) {
-      await new Promise((resolve) => queue.push(resolve));
+      await new Promise((resolve, reject) => {
+        const entry = {
+          cancelled: false,
+          wake: () => {
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+          },
+        };
+        const onAbort = () => {
+          entry.cancelled = true;
+          const idx = queue.indexOf(entry);
+          if (idx >= 0) queue.splice(idx, 1);
+          reject(new DOMException('请求已取消', 'AbortError'));
+        };
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+        queue.push(entry);
+      });
     } else {
       active += 1;
     }
@@ -78,9 +98,17 @@ export function extractSsePayloadDelta(obj) {
   if (Array.isArray(obj.choices) && obj.choices.length > 0) {
     const choice = obj.choices[0];
     const delta = choice.delta || choice.message || {};
-    const content = typeof delta.content === 'string'
-      ? delta.content
-      : (typeof choice.text === 'string' ? choice.text : '');
+    let content = '';
+    if (typeof delta.content === 'string') {
+      content = delta.content;
+    } else if (Array.isArray(delta.content)) {
+      content = delta.content
+        .filter((p) => p && typeof p.text === 'string' && !p.thought)
+        .map((p) => p.text)
+        .join('');
+    } else if (typeof choice.text === 'string') {
+      content = choice.text;
+    }
     const reasoning = typeof delta.reasoning_content === 'string'
       ? delta.reasoning_content
       : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
@@ -181,66 +209,92 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
+  let rawFallbackBuf = '';
+  let sawAnySseData = false;
+  let streamDone = false;
+
+  const processLine = (line) => {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('data:')) return;
+    sawAnySseData = true;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr) return;
+    if (dataStr === '[DONE]') {
+      streamDone = true;
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
+
+    if (onSseFrameSample && sampledFrames < 2) {
+      sampledFrames += 1;
+      onSseFrameSample(buildSseSkeleton(parsed));
+    }
+
+    const extracted = extractSsePayloadDelta(parsed);
+    if (extracted.error) {
+      throw new Error(extracted.error);
+    }
+    if (extracted.reasoning) {
+      fullReasoning += extracted.reasoning;
+      onReasoning?.(extracted.reasoning, fullReasoning);
+    }
+    if (extracted.content) {
+      const scan = scanner.push(extracted.content);
+      if (scan.newDelta) {
+        onDelta?.(scan.newDelta, scan.cleanSoFar);
+      }
+      if (scan.hitSentinel) {
+        abortedBySentinel = true;
+        internalController.abort('LCA_SENTINEL_HIT');
+        streamDone = true;
+        return;
+      }
+    }
+    if (extracted.done) {
+      if (extracted.abortedBySentinel) {
+        abortedBySentinel = true;
+      }
+      streamDone = true;
+    }
+  };
 
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) break;
-      sseBuffer += decoder.decode(value, { stream: true });
+      if (done) {
+        const tailDecoded = decoder.decode();
+        if (tailDecoded) {
+          sseBuffer += tailDecoded;
+          if (!sawAnySseData && rawFallbackBuf.length < 262_144) {
+            rawFallbackBuf += tailDecoded;
+          }
+        }
+        if (sseBuffer.trim()) {
+          for (const tailLine of sseBuffer.split(/\r?\n/)) {
+            processLine(tailLine);
+            if (streamDone) break;
+          }
+        }
+        break;
+      }
+      const chunkStr = decoder.decode(value, { stream: true });
+      sseBuffer += chunkStr;
+      if (!sawAnySseData && rawFallbackBuf.length < 262_144) {
+        rawFallbackBuf += chunkStr;
+      }
 
       const lines = sseBuffer.split(/\r?\n/);
       sseBuffer = lines.pop() || '';
 
-      let streamDone = false;
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr) continue;
-        if (dataStr === '[DONE]') {
-          streamDone = true;
-          break;
-        }
-
-        let parsed;
-        try {
-          parsed = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-
-        if (onSseFrameSample && sampledFrames < 2) {
-          sampledFrames += 1;
-          onSseFrameSample(buildSseSkeleton(parsed));
-        }
-
-        const extracted = extractSsePayloadDelta(parsed);
-        if (extracted.error) {
-          throw new Error(extracted.error);
-        }
-        if (extracted.reasoning) {
-          fullReasoning += extracted.reasoning;
-          onReasoning?.(extracted.reasoning, fullReasoning);
-        }
-        if (extracted.content) {
-          const scan = scanner.push(extracted.content);
-          if (scan.newDelta) {
-            onDelta?.(scan.newDelta, scan.cleanSoFar);
-          }
-          if (scan.hitSentinel) {
-            abortedBySentinel = true;
-            internalController.abort('LCA_SENTINEL_HIT');
-            streamDone = true;
-            break;
-          }
-        }
-        if (extracted.done) {
-          if (extracted.abortedBySentinel) {
-            abortedBySentinel = true;
-          }
-          streamDone = true;
-          break;
-        }
+        processLine(line);
+        if (streamDone) break;
       }
 
       if (streamDone) {
@@ -253,6 +307,35 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       throw error;
     }
     abortedBySentinel = true;
+  }
+
+  // Fallback when a proxy sends non-streaming JSON without application/json content-type
+  if (!sawAnySseData && rawFallbackBuf.trim().startsWith('{')) {
+    let fallbackJson = null;
+    try {
+      fallbackJson = JSON.parse(rawFallbackBuf.trim());
+    } catch {
+      fallbackJson = null;
+    }
+    if (fallbackJson) {
+      if (onSseFrameSample && sampledFrames < 2) {
+        sampledFrames += 1;
+        onSseFrameSample(buildSseSkeleton(fallbackJson));
+      }
+      const extracted = extractSsePayloadDelta(fallbackJson);
+      if (extracted.error) {
+        throw new Error(extracted.error);
+      }
+      if (extracted.reasoning) {
+        fullReasoning += extracted.reasoning;
+        onReasoning?.(extracted.reasoning, fullReasoning);
+      }
+      if (extracted.content) {
+        const scan = scanner.push(extracted.content);
+        if (scan.newDelta) onDelta?.(scan.newDelta, scan.cleanSoFar);
+        if (scan.hitSentinel) abortedBySentinel = true;
+      }
+    }
   }
 
   const finished = scanner.finish();
@@ -398,7 +481,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
       } finally {
         externalSignal?.removeEventListener?.('abort', onExternalAbort);
       }
-    });
+    }, externalSignal);
   }
 
   return {

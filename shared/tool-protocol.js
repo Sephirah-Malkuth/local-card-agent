@@ -149,6 +149,8 @@ function validateToolArgs(toolName, rawArgs, allowedTools) {
     const coerced = coerceScalarValue(rawVal, argDef);
     if (!coerced.ok) {
       errors.push(`工具 ${toolName} 参数 "${argName}" 无效：${coerced.error}`);
+    } else if (argDef.required && argDef.type === 'string' && coerced.value.length === 0) {
+      errors.push(`工具 ${toolName} 的必填参数 "${argName}" 不能为空`);
     } else {
       normalized[argName] = coerced.value;
     }

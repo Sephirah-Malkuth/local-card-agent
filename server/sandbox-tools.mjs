@@ -15,8 +15,12 @@ import {
   atomicWriteFile,
   ensureWorkspaceDirs,
   fileExists,
+  withCardLock,
 } from './user-workspace.mjs';
 import { validateCardStructure } from './png-card.mjs';
+import { compileSrcToCard } from './card-library.mjs';
+
+export { withCardLock };
 
 const execFile = promisify(execFileCb);
 
@@ -32,29 +36,6 @@ const SKIP_DIRS = new Set([
   'node_modules',
   '__pycache__',
 ]);
-
-/** Per-card async mutex preventing concurrent tw_card.py / destructive overlaps */
-const cardLocks = new Map();
-
-export async function withCardLock(lockKey, taskFn) {
-  const prev = cardLocks.get(lockKey) || Promise.resolve();
-  let release;
-  const next = new Promise((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.then(() => next);
-  cardLocks.set(lockKey, chained);
-
-  await prev;
-  try {
-    return await taskFn();
-  } finally {
-    release();
-    if (cardLocks.get(lockKey) === chained) {
-      cardLocks.delete(lockKey);
-    }
-  }
-}
 
 function isLikelyBinaryBuffer(buf) {
   const len = Math.min(buf.length, 4096);
@@ -79,7 +60,7 @@ export async function toolListFiles(userCtx, workspaceId, args = {}) {
   const scope = args.scope || 'card';
   const maxDepth = Math.max(1, Math.min(8, Number(args.max_depth) || 4));
   const { baseDir } = await resolveScopeRoot(userCtx, workspaceId, scope);
-  const { absPath: startDir } = await assertSafePath(baseDir, args.path || '', {
+  const { absPath: startDir, realBase } = await assertSafePath(baseDir, args.path || '', {
     allowMissing: false,
     forbidReserved: scope === 'card',
   });
@@ -104,7 +85,7 @@ export async function toolListFiles(userCtx, workspaceId, args = {}) {
       if (item.isSymbolicLink()) continue;
 
       const fullPath = path.join(currentDir, item.name);
-      const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
+      const relPath = path.relative(realBase, fullPath).replace(/\\/g, '/');
 
       if (item.isDirectory()) {
         entries.push({ path: `${relPath}/`, type: 'dir' });
@@ -298,7 +279,7 @@ export async function toolSearchFiles(userCtx, workspaceId, args = {}) {
   }
 
   const { baseDir } = await resolveScopeRoot(userCtx, workspaceId, scope);
-  const { absPath: startDir } = await assertSafePath(baseDir, args.path || '', {
+  const { absPath: startDir, realBase } = await assertSafePath(baseDir, args.path || '', {
     allowMissing: false,
     forbidReserved: scope === 'card',
   });
@@ -350,7 +331,7 @@ export async function toolSearchFiles(userCtx, workspaceId, args = {}) {
       const buf = await fs.readFile(fullPath).catch(() => null);
       if (!buf || isLikelyBinaryBuffer(buf)) continue;
 
-      const relPath = path.relative(baseDir, fullPath).replace(/\\/g, '/');
+      const relPath = path.relative(realBase, fullPath).replace(/\\/g, '/');
       const lines = buf.toString('utf8').replace(/\r\n?/g, '\n').split('\n');
       for (let i = 0; i < lines.length; i += 1) {
         if (lines[i].toLowerCase().includes(lowerQuery)) {
@@ -406,50 +387,36 @@ function validateTwCardExtraArgs(rawArgsJson) {
 }
 
 async function runNodeCardCheckFallback(dirs, subcommand, reasonNote) {
-  const cardJsonPath = path.join(dirs.srcDir, 'card.json');
-  const raw = await fs.readFile(cardJsonPath, 'utf8');
-  const cardMeta = JSON.parse(raw);
-  const firstMes = await fs.readFile(path.join(dirs.srcDir, 'greetings', '000-first_mes.md'), 'utf8').catch(() => '');
-  const description = await fs.readFile(path.join(dirs.srcDir, 'description.md'), 'utf8').catch(() => '');
-  const wbMetaRaw = await fs.readFile(path.join(dirs.srcDir, 'worldbook', 'meta.json'), 'utf8').catch(() => '');
-  let characterBook;
-  if (wbMetaRaw) {
-    const wbMeta = JSON.parse(wbMetaRaw);
-    const entries = [];
-    for (const row of wbMeta.entries || []) {
-      const entryContent = await fs.readFile(path.join(dirs.srcDir, row.file), 'utf8').catch(() => '');
-      entries.push({ ...(row.entry || {}), content: entryContent });
-    }
-    characterBook = {
-      name: wbMeta.name || '',
-      description: wbMeta.description || '',
-      extensions: wbMeta.extensions || {},
-      entries,
+  try {
+    const candidate = await compileSrcToCard(dirs.srcDir);
+    const validation = validateCardStructure(candidate);
+    return {
+      subcommand,
+      engine: 'node-fallback',
+      exit_code: validation.valid ? 0 : 1,
+      stdout: JSON.stringify({
+        ...validation,
+        fallbackReason: reasonNote,
+        termuxHint: '手机 Termux 如需完整 Python tw_card.py 工具链，可选运行 pkg install python。',
+      }, null, 2),
+      stderr: validation.valid ? '' : validation.errors.join('\n'),
+    };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    return {
+      subcommand,
+      engine: 'node-fallback',
+      exit_code: 1,
+      stdout: JSON.stringify({
+        valid: false,
+        engine: 'node-fallback',
+        errors: [msg],
+        warnings: [],
+        fallbackReason: reasonNote,
+      }, null, 2),
+      stderr: msg,
     };
   }
-
-  const candidate = {
-    spec: cardMeta.spec || 'chara_card_v3',
-    spec_version: cardMeta.spec_version || '3.0',
-    data: {
-      ...cardMeta,
-      description,
-      first_mes: firstMes,
-      ...(characterBook ? { character_book: characterBook } : {}),
-    },
-  };
-  const validation = validateCardStructure(candidate);
-  return {
-    subcommand,
-    engine: 'node-fallback',
-    exit_code: validation.valid ? 0 : 1,
-    stdout: JSON.stringify({
-      ...validation,
-      fallbackReason: reasonNote,
-      termuxHint: '手机 Termux 如需完整 Python tw_card.py 工具链，可选运行 pkg install python。',
-    }, null, 2),
-    stderr: validation.valid ? '' : validation.errors.join('\n'),
-  };
 }
 
 export async function toolRunTwCard(userCtx, workspaceId, args = {}) {

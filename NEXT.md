@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块与全套自动化门禁已一次性收官落地（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **50 / 50 全部通过**，下一步即可统一开展**全功能真机验收**。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块及真机实测前总检排雷（结构再审查 + 深度代码审查 + 全链路数字模拟与故障注入）均已完成收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **55 / 55 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
 
 ---
 
@@ -20,7 +20,8 @@
   - ✅ **Phase 1.5**：AGY 默认首页 + 可折叠跨工作区会话管理 + 分级/三级菜单设置 + 多方案 API / `/llm/models` 拉取模型 / 6 项空默认可调推理参数 + 常驻滚动防回顶 + 预设全选/全不选 + 兼容态破限穿透手机真机实测通过；
   - ✅ **Phase 2**：纯 JS 异步 `.tar.gz` 官方 TW 拉取器（零 npm、零 `git`/`tar`、零同步压缩，支持 PAX 长路径）+ 纯异步 Node.js PNG `chara`/`ccv3` 读写与结构校验兜底（解决 Termux 无 `python3`）+ 卡库双起点（已有卡入库永久只读原卡备份并自动合并外部绑定世界书 / 从零新建 CCV3 空白卡）+ 单卡 ≤10 个滚动检查点与时光倒流 + 懒加载红绿 Diff（>50KB/1500 行自动 ±5 行上下文折叠）+ HTTP 409 冲突三选一与原地热回写免 F5；
   - ✅ **Phase 3**：零平时负载按需前端视口体检（仅 2 个被动错误监听 30 条环形缓冲、零 `MutationObserver`、零平时 DOM 扫描）+ 完整 `@` 快捷激活菜单（`@选文件`/`@最近试玩`/`@前端报错`/`@当前世界书`/`@MVU状态`，全部只读并附 Token 估算）+ 主/子代理三模式多模型池（跟随 / 固定方案 / 多模型池，`spawn_subagent` 硬限深度 1 + 统一并发限流 + `AbortController` 级联熔断）+ 默认关闭的自配 `URL + API Key` 联网搜索（`web_search`，未开启不暴露、Key 仅存浏览器 `localStorage` 内存透传零落盘）；
-  - ✅ **Phase 4**：纯对话 ↔ IDE 一键双视图（手机顶部分段标签 `对话 | 文件 | Diff | 检查点`，宽屏经典三栏 + 源码编辑 + 检查点时光机）+ TW 官方直连双轨更新（轨道 1 默认 0 Token 含 `.tw-backup` 备份、`AGENTS.md` 用户区保留与 `check-client.mjs` 自检自动回滚；轨道 2 Agent 智能更新弹窗醒目提示耗 Token 并隔离暂存发起迁移会话）+ 全套红线静态审计与 50/50 自动化测试全绿。
+  - ✅ **Phase 4**：纯对话 ↔ IDE 一键双视图（手机顶部分段标签 `对话 | 文件 | Diff | 检查点`，宽屏经典三栏 + 源码编辑 + 检查点时光机）+ TW 官方直连双轨更新（轨道 1 默认 0 Token 含 `.tw-backup` 备份、`AGENTS.md` 用户区保留与 `check-client.mjs` 自检自动回滚；轨道 2 Agent 智能更新弹窗醒目提示耗 Token 并隔离暂存发起迁移会话）+ 全套红线静态审计；
+  - ✅ **真机实测前总检排雷（结构审查 + 代码深审 + 全链路数字模拟）**：修复了真实 Node 18/20+ Express 下 `req.on('close')` 提前掐断自定义 API SSE 流、`./.meta.json` 与 `./.backups/original.png` 绕过保护目录守卫、Termux/Docker 符号链接根目录 `list_files`/`search_files` 相对路径异常、5000 行大文件分散改动 Diff 退化（升级精确 Myers O(ND) 算法）、ST 世界书 `null` 变 `0`/重复 `uid`/扩展字段无损往返、PNG `iTXt` 块与对象型 `character_book.entries` 兼容、IDE 截断大文件只读锁防覆盖截断、TW 双目录布局与原子替换锁、子代理池容错与中止传播、`onboarding`/`settings`/`chat`/`ide` 销毁守卫与 XSS/循环 MVU 防护等 18 项实锤缺陷，新增 `tests/digital-simulation.test.mjs` 全链路数字模拟套件（**55 / 55 全绿**）。
 
 ---
 
@@ -67,7 +68,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（POST JSON / GET Query、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘、自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **11 套 `node:test` 自动化测试（50 项用例全部通过）**，含红线静态审计门禁 |
+| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（55 项用例全部通过）**，含红线静态审计门禁与全链路数字模拟/故障注入套件 |
 
 ---
 

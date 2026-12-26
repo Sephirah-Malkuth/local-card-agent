@@ -8,6 +8,7 @@ import {
   ensureWorkspaceDirs,
   validateSessionId,
   validateWorkspaceId,
+  withCardLock,
 } from './user-workspace.mjs';
 
 function makeSessionId() {
@@ -138,11 +139,23 @@ export async function createSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
   return session;
 }
 
+function parseSessionJsonSafe(raw, sessionId) {
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('session root is not object');
+    }
+    return data;
+  } catch {
+    throw new WorkspaceError(`会话文件损坏无法解析：${sessionId}`, 422, 'CORRUPTED_SESSION');
+  }
+}
+
 export async function getSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {
-  const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  const { filePath, sessionId: safeId } = await sessionFilePath(userCtx, workspaceId, sessionId);
   try {
     const raw = await fs.readFile(filePath, 'utf8');
-    const data = JSON.parse(raw);
+    const data = parseSessionJsonSafe(raw, safeId);
     if (typeof data.archived !== 'boolean') {
       data.archived = false;
     }
@@ -156,111 +169,117 @@ export async function getSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, se
 }
 
 export async function updateSessionMeta(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch = {}) {
-  const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
-  let session;
-  try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    session = JSON.parse(raw);
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+  const { dirs, sessionId: safeId, filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
+    let session;
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      session = parseSessionJsonSafe(raw, safeId);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+      }
+      throw error;
     }
-    throw error;
-  }
 
-  let changed = false;
-  if (typeof patch.title === 'string') {
-    const trimmed = patch.title.trim();
-    if (!trimmed) {
-      throw new WorkspaceError('会话标题不能为空', 400, 'INVALID_TITLE');
+    let changed = false;
+    if (typeof patch.title === 'string') {
+      const trimmed = patch.title.trim();
+      if (!trimmed) {
+        throw new WorkspaceError('会话标题不能为空', 400, 'INVALID_TITLE');
+      }
+      session.title = trimmed.slice(0, 80);
+      changed = true;
     }
-    session.title = trimmed.slice(0, 80);
-    changed = true;
-  }
-  if (typeof patch.archived === 'boolean') {
-    session.archived = patch.archived;
-    changed = true;
-  }
-  if (typeof session.archived !== 'boolean') {
-    session.archived = false;
-  }
+    if (typeof patch.archived === 'boolean') {
+      session.archived = patch.archived;
+      changed = true;
+    }
+    if (typeof session.archived !== 'boolean') {
+      session.archived = false;
+    }
 
-  if (changed) {
-    session.updatedAt = Date.now();
-    await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
-  }
-  return session;
+    if (changed) {
+      session.updatedAt = Date.now();
+      await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+    }
+    return session;
+  });
 }
 
 export async function persistSessionStep(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId, patch = {}) {
-  const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
-  let session;
-  try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    session = JSON.parse(raw);
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+  const { dirs, sessionId: safeId, filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
+    let session;
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      session = parseSessionJsonSafe(raw, safeId);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+      }
+      throw error;
     }
-    throw error;
-  }
 
-  if (typeof patch.title === 'string' && patch.title.trim()) {
-    session.title = patch.title.trim().slice(0, 80);
-  }
-  if (typeof patch.archived === 'boolean') {
-    session.archived = patch.archived;
-  } else if (typeof session.archived !== 'boolean') {
-    session.archived = false;
-  }
-  if (typeof patch.status === 'string') {
-    session.status = patch.status;
-  }
-  if (typeof patch.stepCount === 'number' && Number.isFinite(patch.stepCount)) {
-    session.stepCount = patch.stepCount;
-  }
-  if (Array.isArray(patch.messages)) {
-    session.messages = sanitizeMessages(patch.messages);
-  }
-  if (patch.appendStep && typeof patch.appendStep === 'object') {
-    if (!Array.isArray(session.steps)) session.steps = [];
-    session.steps.push({
-      ...patch.appendStep,
-      ts: Number(patch.appendStep.ts) || Date.now(),
-    });
-    if (session.steps.length > 200) {
-      session.steps = session.steps.slice(-200);
+    if (typeof patch.title === 'string' && patch.title.trim()) {
+      session.title = patch.title.trim().slice(0, 80);
     }
-  }
-  if (Array.isArray(patch.touchedFiles)) {
-    const merged = new Set([...(session.touchedFiles || []), ...patch.touchedFiles.map(String)]);
-    session.touchedFiles = [...merged].slice(0, 500);
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, 'resumeState')) {
-    session.resumeState = patch.resumeState
-      ? {
-          canResume: Boolean(patch.resumeState.canResume),
-          reason: String(patch.resumeState.reason || ''),
-          stepIndex: Number(patch.resumeState.stepIndex) || 0,
-          updatedAt: Date.now(),
-        }
-      : null;
-  }
+    if (typeof patch.archived === 'boolean') {
+      session.archived = patch.archived;
+    } else if (typeof session.archived !== 'boolean') {
+      session.archived = false;
+    }
+    if (typeof patch.status === 'string') {
+      session.status = patch.status;
+    }
+    if (typeof patch.stepCount === 'number' && Number.isFinite(patch.stepCount)) {
+      session.stepCount = patch.stepCount;
+    }
+    if (Array.isArray(patch.messages)) {
+      session.messages = sanitizeMessages(patch.messages);
+    }
+    if (patch.appendStep && typeof patch.appendStep === 'object') {
+      if (!Array.isArray(session.steps)) session.steps = [];
+      session.steps.push({
+        ...patch.appendStep,
+        ts: Number(patch.appendStep.ts) || Date.now(),
+      });
+      if (session.steps.length > 200) {
+        session.steps = session.steps.slice(-200);
+      }
+    }
+    if (Array.isArray(patch.touchedFiles)) {
+      const merged = new Set([...(session.touchedFiles || []), ...patch.touchedFiles.map(String)]);
+      session.touchedFiles = [...merged].slice(0, 500);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'resumeState')) {
+      session.resumeState = patch.resumeState
+        ? {
+            canResume: Boolean(patch.resumeState.canResume),
+            reason: String(patch.resumeState.reason || ''),
+            stepIndex: Number(patch.resumeState.stepIndex) || 0,
+            updatedAt: Date.now(),
+          }
+        : null;
+    }
 
-  session.updatedAt = Date.now();
-  await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
-  return session;
+    session.updatedAt = Date.now();
+    await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+    return session;
+  });
 }
 
 export async function deleteSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {
-  const { filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
-  try {
-    await fs.unlink(filePath);
-    return { deleted: true, sessionId };
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+  const { dirs, sessionId: safeId, filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
+    try {
+      await fs.unlink(filePath);
+      return { deleted: true, sessionId: safeId };
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+      }
+      throw error;
     }
-    throw error;
-  }
+  });
 }

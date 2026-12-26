@@ -77,9 +77,14 @@ export async function savePermanentOriginalBackup(userCtx, workspaceId, {
   }
 
   if (Buffer.isBuffer(cardPngBuffer)) {
-    const tmpPath = path.join(backupsDir, `original.png.tmp.${Date.now()}`);
-    await fs.writeFile(tmpPath, cardPngBuffer);
-    await fs.rename(tmpPath, originalPngPath);
+    const tmpPath = path.join(backupsDir, `original.png.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`);
+    try {
+      await fs.writeFile(tmpPath, cardPngBuffer);
+      await fs.rename(tmpPath, originalPngPath);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
   }
 
   if (typeof worldJsonText === 'string' && worldJsonText.length > 0) {
@@ -274,9 +279,31 @@ export async function restoreCheckpoint(userCtx, workspaceId = DEFAULT_WORKSPACE
     label: `回滚至 ${checkpointId} 前自动快照`,
   });
 
-  // Replace src/ cleanly from checkpoint snapshot
-  await fs.rm(dirs.srcDir, { recursive: true, force: true });
-  const restoredFileCount = await copyDirRecursive(cpSrcDir, dirs.srcDir);
+  // Stage copy into sibling temp dir first so partial copy failures never wipe live src/
+  const tmpRestoreDir = path.join(dirs.cardDir, `.src-restore-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const oldBackupDir = path.join(dirs.cardDir, `.src-prev-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  let restoredFileCount = 0;
+  try {
+    restoredFileCount = await copyDirRecursive(cpSrcDir, tmpRestoreDir);
+    const hadSrc = await fileExists(dirs.srcDir);
+    if (hadSrc) {
+      await fs.rename(dirs.srcDir, oldBackupDir);
+    }
+    try {
+      await fs.rename(tmpRestoreDir, dirs.srcDir);
+    } catch (swapErr) {
+      if (hadSrc) {
+        await fs.rename(oldBackupDir, dirs.srcDir).catch(() => {});
+      }
+      throw swapErr;
+    }
+    if (hadSrc) {
+      await fs.rm(oldBackupDir, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch (err) {
+    await fs.rm(tmpRestoreDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 
   return {
     ok: true,

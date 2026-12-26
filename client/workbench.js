@@ -191,12 +191,32 @@ export function createWorkbench() {
     navGroup.className = 'lca-sidebar-nav';
 
     const navItems = [
-      { id: 'home', label: '首页总览', onClick: () => showView('home') },
-      { id: 'library', label: '卡库与工作区', onClick: () => showView('library') },
-      { id: 'chat', label: '写卡对话', onClick: () => openPreferredChatOrIde() },
-      { id: 'ide', label: 'IDE 工作台', onClick: () => showView('ide') },
-      { id: 'diff', label: 'Diff 与检查点', onClick: () => showView('diff') },
-      { id: 'settings', label: '设置与诊断', onClick: () => showView('settings') },
+      { id: 'home', label: '首页总览', onClick: () => { if (!agentRunner.isRunning()) showView('home'); } },
+      { id: 'library', label: '卡库与工作区', onClick: () => { if (!agentRunner.isRunning()) showView('library'); } },
+      {
+        id: 'chat',
+        label: '写卡对话',
+        onClick: () => {
+          if (agentRunner.isRunning()) return;
+          const sid = chatViewInstance?.getActiveSessionId?.() || '';
+          const draft = chatViewInstance?.getDraftText?.() || '';
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
+          showView('chat', { workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID, sessionId: sid, draftText: draft });
+        },
+      },
+      {
+        id: 'ide',
+        label: 'IDE 工作台',
+        onClick: () => {
+          if (agentRunner.isRunning()) return;
+          const sid = chatViewInstance?.getActiveSessionId?.() || '';
+          const draft = chatViewInstance?.getDraftText?.() || '';
+          updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
+          showView('ide', { workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID, sessionId: sid, draftText: draft });
+        },
+      },
+      { id: 'diff', label: 'Diff 与检查点', onClick: () => { if (!agentRunner.isRunning()) showView('diff'); } },
+      { id: 'settings', label: '设置与诊断', onClick: () => { if (!agentRunner.isRunning()) showView('settings'); } },
     ];
     for (const item of navItems) {
       const btn = document.createElement('button');
@@ -223,8 +243,9 @@ export function createWorkbench() {
     newBtn.title = '新建写卡会话';
     newBtn.disabled = !health?.ok;
     newBtn.addEventListener('click', () => {
+      if (agentRunner.isRunning()) return;
       const ws = getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
-      showView('chat', { workspaceId: ws, createNew: true });
+      openPreferredChatOrIde({ workspaceId: ws, createNew: true });
     });
     sessHead.append(sessTitle, newBtn);
     sessionsWrap.appendChild(sessHead);
@@ -251,7 +272,8 @@ export function createWorkbench() {
         m.textContent = s.workspaceId;
         btn.append(t, m);
         btn.addEventListener('click', () => {
-          showView('chat', { workspaceId: s.workspaceId, sessionId: s.id });
+          if (agentRunner.isRunning()) return;
+          openPreferredChatOrIde({ workspaceId: s.workspaceId, sessionId: s.id });
         });
         listEl.appendChild(btn);
       }
@@ -344,6 +366,7 @@ export function createWorkbench() {
         onOpenSettings: () => showView('settings'),
         onFinishOnboarding: () => showView('home'),
       });
+      activeViewInstance = onboardingInstance;
       return;
     }
 
@@ -415,9 +438,9 @@ export function createWorkbench() {
         frontendInspector,
         onBackHome: () => showView('home'),
         onOpenSettings: () => showView('settings'),
-        onSwitchToPureChat: ({ workspaceId, sessionId }) => {
+        onSwitchToPureChat: ({ workspaceId, sessionId, draftText }) => {
           updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
-          showView('chat', { workspaceId, sessionId });
+          showView('chat', { workspaceId, sessionId, draftText });
         },
         onSessionArchived: () => {
           refreshSidebarSessions();
@@ -433,7 +456,7 @@ export function createWorkbench() {
     }
 
     if (viewName === 'settings') {
-      renderSettingsPanel(mainPane, {
+      activeViewInstance = renderSettingsPanel(mainPane, {
         apiClient,
         health,
         diagnostics,
@@ -461,10 +484,13 @@ export function createWorkbench() {
       onOpenSettings: () => showView('settings'),
       onBackHome: () => showView('home'),
       onToggleIde: () => {
+        const sid = chatViewInstance?.getActiveSessionId?.() || '';
+        const draft = chatViewInstance?.getDraftText?.() || '';
         updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
         showView('ide', {
           workspaceId: getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID,
-          sessionId: chatViewInstance?.getActiveSessionId?.() || '',
+          sessionId: sid,
+          draftText: draft,
         });
       },
       onSessionArchived: () => {

@@ -43,10 +43,79 @@ function renderSafeMarkdownHtml(markdownText) {
   if (libs.DOMPurify?.sanitize) {
     return libs.DOMPurify.sanitize(html);
   }
-  // Safe fallback if DOMPurify unavailable outside ST runtime
+  // Safe fallback if DOMPurify unavailable outside ST runtime (strictly text-escaped, preserves line breaks)
   const div = document.createElement('div');
   div.textContent = raw;
-  return div.innerHTML;
+  return div.innerHTML.replace(/\n/g, '<br>');
+}
+
+/**
+ * Cycle-safe, BigInt-safe, bounded JSON serializer so huge or circular MVU objects
+ * never throw TypeError or freeze mobile WebView.
+ */
+function safeJsonPreview(value, maxChars = 6000, maxDepth = 6) {
+  const seen = new WeakSet();
+  let budget = maxChars + 200;
+
+  function cloneBounded(val, depth) {
+    if (budget <= 0) return '[...已截断]';
+    if (val === null || val === undefined) return val;
+    const t = typeof val;
+    if (t === 'bigint') return `${val.toString()}n`;
+    if (t === 'string') {
+      const slice = val.length > 800 ? `${val.slice(0, 800)}...(len=${val.length})` : val;
+      budget -= slice.length + 4;
+      return slice;
+    }
+    if (t === 'number' || t === 'boolean') {
+      budget -= 8;
+      return val;
+    }
+    if (t !== 'object') return `[${t}]`;
+    if (seen.has(val)) return '[Circular]';
+    if (depth >= maxDepth) return Array.isArray(val) ? `[Array(${val.length})]` : '[Object]';
+    seen.add(val);
+    if (Array.isArray(val)) {
+      const out = [];
+      const cap = Math.min(val.length, 40);
+      for (let i = 0; i < cap; i += 1) {
+        if (budget <= 0) {
+          out.push(`...(+${val.length - i} items)`);
+          break;
+        }
+        out.push(cloneBounded(val[i], depth + 1));
+      }
+      if (val.length > cap && budget > 0) {
+        out.push(`...(+${val.length - cap} items)`);
+      }
+      return out;
+    }
+    const keys = Object.keys(val);
+    const out = {};
+    const cap = Math.min(keys.length, 60);
+    for (let i = 0; i < cap; i += 1) {
+      if (budget <= 0) {
+        out.__truncated__ = `+${keys.length - i} keys`;
+        break;
+      }
+      const k = keys[i];
+      budget -= k.length + 4;
+      out[k] = cloneBounded(val[k], depth + 1);
+    }
+    if (keys.length > cap && budget > 0) {
+      out.__truncated__ = `+${keys.length - cap} keys`;
+    }
+    return out;
+  }
+
+  try {
+    const serialized = JSON.stringify(cloneBounded(value, 0), null, 2) || '';
+    return serialized.length > maxChars
+      ? `${serialized.slice(0, maxChars)}\n...(已截断)`
+      : serialized;
+  } catch {
+    return String(value ?? '').slice(0, maxChars);
+  }
 }
 
 function updateBubbleContentIncremental(bubbleEl, markdownText) {
@@ -148,6 +217,8 @@ export function createChatView(container, {
   let throttleTimer = null;
   let rafId = null;
   let destroyed = false;
+  let diffCardSeq = 0;
+  let cancelPendingConfirmModal = null;
 
   // Build static chrome once
   container.innerHTML = '';
@@ -340,6 +411,7 @@ export function createChatView(container, {
         scope: 'card',
         max_depth: 4,
       });
+      if (destroyed || !atPopoverOpen || atPopoverMode !== 'files') return;
       const files = (resp?.output?.entries || []).filter((e) => e.type === 'file');
       atPopover.innerHTML = '';
       const backItem = document.createElement('button');
@@ -377,6 +449,7 @@ export function createChatView(container, {
               start_line: 1,
               line_count: DEFAULT_LIMITS.READ_DEFAULT_LINES,
             });
+            if (destroyed) return;
             const out = readRes.output;
             attachments.push({
               path: out.path,
@@ -387,7 +460,7 @@ export function createChatView(container, {
             renderAttachments();
             textarea.focus();
           } catch (err) {
-            appendSystemNotice(`读取引用文件失败：${err.message}`, true);
+            if (!destroyed) appendSystemNotice(`读取引用文件失败：${err.message}`, true);
           }
         });
         atPopover.appendChild(btn);
@@ -501,9 +574,10 @@ export function createChatView(container, {
       }
 
       if (!summaryText) {
-        appendSystemNotice('未检测到当前角色绑定的外部世界书或工作区世界书。', true);
+        if (!destroyed) appendSystemNotice('未检测到当前角色绑定的外部世界书或工作区世界书。', true);
         return;
       }
+      if (destroyed) return;
 
       attachments.push({
         kind: 'worldbook',
@@ -516,7 +590,7 @@ export function createChatView(container, {
       renderAttachments();
       textarea.focus();
     } catch (err) {
-      appendSystemNotice(`读取当前世界书失败：${err.message}`, true);
+      if (!destroyed) appendSystemNotice(`读取当前世界书失败：${err.message}`, true);
     }
   }
 
@@ -527,8 +601,7 @@ export function createChatView(container, {
       appendSystemNotice(snap.note || '当前聊天未检测到 MVU 变量状态。', true);
       return;
     }
-    const rawJson = JSON.stringify(snap, null, 2);
-    const trimmed = rawJson.length > 6000 ? `${rawJson.slice(0, 6000)}\n...(已截断)` : rawJson;
+    const trimmed = safeJsonPreview(snap, 6000, 6);
     attachments.push({
       kind: 'mvu_state',
       path: 'MVU状态',
@@ -650,7 +723,7 @@ export function createChatView(container, {
         const wrap = document.createElement('div');
         wrap.className = 'lca-msg is-assistant';
 
-        const parsed = parseAssistantTurn(msg.content);
+        const parsed = parseAssistantTurn(msg.content, { allowedTools: Object.values(TOOL_NAMES) });
         if (parsed.prose) {
           const bubble = document.createElement('div');
           bubble.className = 'lca-bubble';
@@ -741,9 +814,23 @@ export function createChatView(container, {
   }
 
   function showStrictConfirmModal(call) {
+    if (destroyed) return Promise.resolve(false);
     return new Promise((resolve) => {
+      let settled = false;
       const overlay = document.createElement('div');
       overlay.className = 'lca-confirm-modal';
+
+      const finish = (decision) => {
+        if (settled) return;
+        settled = true;
+        if (cancelPendingConfirmModal === finishFalse) {
+          cancelPendingConfirmModal = null;
+        }
+        overlay.remove();
+        resolve(decision);
+      };
+      const finishFalse = () => finish(false);
+      cancelPendingConfirmModal = finishFalse;
 
       const dialog = document.createElement('div');
       dialog.className = 'lca-confirm-dialog';
@@ -769,19 +856,13 @@ export function createChatView(container, {
       rejectBtn.type = 'button';
       rejectBtn.className = 'lca-btn is-sm is-danger';
       rejectBtn.textContent = '拒绝';
-      rejectBtn.addEventListener('click', () => {
-        overlay.remove();
-        resolve(false);
-      });
+      rejectBtn.addEventListener('click', () => finish(false));
 
       const okBtn = document.createElement('button');
       okBtn.type = 'button';
       okBtn.className = 'lca-btn is-sm is-primary';
       okBtn.textContent = '允许执行';
-      okBtn.addEventListener('click', () => {
-        overlay.remove();
-        resolve(true);
-      });
+      okBtn.addEventListener('click', () => finish(true));
 
       row.append(rejectBtn, okBtn);
       dialog.append(title, pre, row);
@@ -792,9 +873,8 @@ export function createChatView(container, {
 
   async function appendChangeSummaryCardIfDirty() {
     const ws = getWorkspaceId();
-    if (!apiClient?.getCardDiffSummary) return;
-    // Remove any previous summary card before appending updated one
-    messagesEl.querySelectorAll('.lca-change-summary-card').forEach((n) => n.remove());
+    if (!apiClient?.getCardDiffSummary || destroyed) return;
+    const seq = ++diffCardSeq;
     try {
       const cardEl = await createChatChangeSummaryCard({
         apiClient,
@@ -805,7 +885,9 @@ export function createChatView(container, {
           onSessionMutated?.();
         },
       });
-      if (!destroyed && cardEl) {
+      if (destroyed || seq !== diffCardSeq) return;
+      messagesEl.querySelectorAll('.lca-change-summary-card').forEach((n) => n.remove());
+      if (cardEl) {
         messagesEl.appendChild(cardEl);
         scrollToBottom(true);
       }
@@ -817,16 +899,20 @@ export function createChatView(container, {
   function buildRunnerCallbacks() {
     return {
       onStatusChange: () => {
+        if (destroyed) return;
         updateSendButtonState();
         updateResumeBanner();
       },
       onTurnStart: () => {
+        if (destroyed) return;
         ensureLiveTurnContainers();
       },
       onStreamDelta: ({ cleanSoFar }) => {
+        if (destroyed) return;
         scheduleStreamRender(cleanSoFar);
       },
       onTurnParsed: ({ parsed }) => {
+        if (destroyed) return;
         if (throttleTimer) {
           clearTimeout(throttleTimer);
           throttleTimer = null;
@@ -842,7 +928,7 @@ export function createChatView(container, {
         }
       },
       onToolStart: ({ call }) => {
-        if (!liveStepsContainer) return;
+        if (destroyed || !liveStepsContainer) return;
         const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
         const pill = makeStepPill({
           name: call.name,
@@ -855,6 +941,7 @@ export function createChatView(container, {
         scrollToBottom(false);
       },
       onToolFinish: ({ call, result }) => {
+        if (destroyed) return;
         const oldPill = liveToolPills.get(call.id);
         const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
         const outputText = result.ok
@@ -878,11 +965,13 @@ export function createChatView(container, {
       },
       onConfirmTool: (call) => showStrictConfirmModal(call),
       onStepUpdate: ({ type, attempt, errors }) => {
+        if (destroyed) return;
         if (type === 'format_retry') {
           appendSystemNotice(`检测到工具格式小瑕疵，正在自动纠错重试（第 ${attempt} 次）：${errors.join('；')}`);
         }
       },
       onComplete: () => {
+        if (destroyed) return;
         if (throttleTimer) {
           clearTimeout(throttleTimer);
           throttleTimer = null;
@@ -895,6 +984,7 @@ export function createChatView(container, {
         appendChangeSummaryCardIfDirty();
       },
       onAborted: () => {
+        if (destroyed) return;
         syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice('已停止当前生成，进度已落盘，随时可点击上方【继续执行】续接。');
@@ -902,6 +992,7 @@ export function createChatView(container, {
         onSessionMutated?.();
       },
       onMaxStepsReached: ({ maxSteps }) => {
+        if (destroyed) return;
         syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice(`已达到单次任务步数上限（${maxSteps} 步），可点击上方【继续执行】推进后续步骤。`);
@@ -909,6 +1000,7 @@ export function createChatView(container, {
         onSessionMutated?.();
       },
       onError: (err) => {
+        if (destroyed) return;
         syncToolbarMeta();
         renderSessionMessages();
         appendSystemNotice(`执行出错：${err?.message || err}`, true);
@@ -1106,18 +1198,32 @@ export function createChatView(container, {
     }
   });
 
+  const onDocClickOutside = (e) => {
+    if (!atPopoverOpen) return;
+    if (composerWrap.contains(e.target)) return;
+    closeAtPopover();
+  };
+  document.addEventListener('click', onDocClickOutside);
+
   return {
     async activate(opts = {}) {
       updateSendButtonState();
       await ensureActiveSession(opts);
+      if (destroyed) return;
       if (opts.initialPrompt && typeof opts.initialPrompt === 'string') {
         textarea.value = opts.initialPrompt;
+        autoResizeTextarea();
+      } else if (typeof opts.draftText === 'string' && opts.draftText) {
+        textarea.value = opts.draftText;
         autoResizeTextarea();
       }
       await appendChangeSummaryCardIfDirty();
     },
     getActiveSessionId() {
       return activeSession?.id || '';
+    },
+    getDraftText() {
+      return textarea.value || '';
     },
     getActiveSessionMeta() {
       if (!activeSession) return null;
@@ -1137,6 +1243,9 @@ export function createChatView(container, {
     },
     destroy() {
       destroyed = true;
+      cancelPendingConfirmModal?.();
+      cancelPendingConfirmModal = null;
+      document.removeEventListener('click', onDocClickOutside);
       if (throttleTimer) clearTimeout(throttleTimer);
       if (rafId !== null) cancelAnimationFrame(rafId);
       container.innerHTML = '';

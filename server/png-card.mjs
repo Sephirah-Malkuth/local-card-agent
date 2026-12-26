@@ -97,14 +97,46 @@ export function parsePngChunks(buf, { verifyCrc = false } = {}) {
 }
 
 function getTextChunkKeyword(chunk) {
-  if (chunk.type !== 'tEXt') return null;
+  if (chunk.type !== 'tEXt' && chunk.type !== 'iTXt' && chunk.type !== 'zTXt') return null;
   const zeroIdx = chunk.data.indexOf(0);
   if (zeroIdx <= 0) return null;
   return chunk.data.subarray(0, zeroIdx).toString('latin1').toLowerCase();
 }
 
+function extractTextChunkPayloadString(chunk, keyword) {
+  const zeroIdx = chunk.data.indexOf(0);
+  if (zeroIdx <= 0) return null;
+
+  if (chunk.type === 'tEXt') {
+    return chunk.data.subarray(zeroIdx + 1).toString('ascii');
+  }
+
+  if (chunk.type === 'iTXt') {
+    // PNG iTXt layout: keyword \0 compressionFlag(1) compressionMethod(1) langTag \0 translatedKeyword \0 text
+    if (zeroIdx + 3 > chunk.data.length) {
+      throw new WorkspaceError(`PNG iTXt "${keyword}" 块格式不完整`, 400, 'INVALID_PNG');
+    }
+    const compressionFlag = chunk.data[zeroIdx + 1];
+    if (compressionFlag !== 0) {
+      throw new WorkspaceError(`暂不支持压缩型 PNG iTXt "${keyword}" 载荷，请先在酒馆重新导出为标准 PNG`, 400, 'UNSUPPORTED_COMPRESSED_ITXT');
+    }
+    const langEnd = chunk.data.indexOf(0, zeroIdx + 3);
+    if (langEnd === -1) {
+      throw new WorkspaceError(`PNG iTXt "${keyword}" 块缺少语言结束符`, 400, 'INVALID_PNG');
+    }
+    const transEnd = chunk.data.indexOf(0, langEnd + 1);
+    if (transEnd === -1) {
+      throw new WorkspaceError(`PNG iTXt "${keyword}" 块缺少关键字结束符`, 400, 'INVALID_PNG');
+    }
+    return chunk.data.subarray(transEnd + 1).toString('utf8');
+  }
+
+  return null;
+}
+
 /**
  * Pure Node.js PNG character card reader (`ccv3` preferred, `chara` fallback).
+ * Supports both standard `tEXt` and uncompressed `iTXt` chunks (case-insensitive keyword).
  */
 export function readCardFromPngBuffer(buf) {
   const chunks = parsePngChunks(buf);
@@ -113,14 +145,24 @@ export function readCardFromPngBuffer(buf) {
   for (const chunk of chunks) {
     const keyword = getTextChunkKeyword(chunk);
     if (!keyword || !PAYLOAD_KEYWORDS.has(keyword)) continue;
+    if (chunk.type === 'zTXt') continue;
 
-    const zeroIdx = chunk.data.indexOf(0);
-    const b64Raw = chunk.data.subarray(zeroIdx + 1).toString('ascii').trim();
-    const decoded = Buffer.from(b64Raw, 'base64');
-    if (decoded.length > MAX_CARD_JSON_BYTES) {
-      throw new WorkspaceError(`PNG ${keyword} 载荷超过 24MB 限制`, 413, 'CARD_TOO_LARGE');
+    const rawText = extractTextChunkPayloadString(chunk, keyword);
+    if (rawText === null) continue;
+
+    const trimmed = rawText.trim();
+    let jsonText = '';
+    if (trimmed.startsWith('{')) {
+      jsonText = trimmed.replace(/^\uFEFF/, '');
+    } else {
+      const b64Clean = trimmed.replace(/\s+/g, '');
+      const decoded = Buffer.from(b64Clean, 'base64');
+      if (decoded.length > MAX_CARD_JSON_BYTES) {
+        throw new WorkspaceError(`PNG ${keyword} 载荷超过 24MB 限制`, 413, 'CARD_TOO_LARGE');
+      }
+      jsonText = decoded.toString('utf8').replace(/^\uFEFF/, '');
     }
-    const jsonText = decoded.toString('utf8').replace(/^\uFEFF/, '');
+
     let parsed;
     try {
       parsed = JSON.parse(jsonText);
@@ -130,7 +172,10 @@ export function readCardFromPngBuffer(buf) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new WorkspaceError(`PNG 内的 ${keyword} 块必须是 JSON 对象`, 400, 'INVALID_CARD_JSON');
     }
-    payloads[keyword] = parsed;
+    // Prefer tEXt over iTXt if both exist for the same keyword
+    if (!payloads[keyword] || chunk.type === 'tEXt') {
+      payloads[keyword] = parsed;
+    }
   }
 
   if (!payloads.ccv3 && !payloads.chara) {
@@ -190,11 +235,15 @@ export function normalizeCardObject(rawCard) {
   }
 
   if (data.character_book && typeof data.character_book === 'object') {
-    if (!data.character_book.extensions || typeof data.character_book.extensions !== 'object') {
+    if (!data.character_book.extensions || typeof data.character_book.extensions !== 'object' || Array.isArray(data.character_book.extensions)) {
       data.character_book.extensions = {};
     }
     if (!Array.isArray(data.character_book.entries)) {
-      data.character_book.entries = [];
+      if (data.character_book.entries && typeof data.character_book.entries === 'object') {
+        data.character_book.entries = Object.values(data.character_book.entries).filter((e) => e && typeof e === 'object');
+      } else {
+        data.character_book.entries = [];
+      }
     }
   }
 

@@ -6,9 +6,21 @@ import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Readable } from 'node:stream';
 import { DEFAULT_LIMITS, TW_OFFICIAL } from '../shared/constants.js';
-import { WorkspaceError, atomicWriteFile, fileExists } from './user-workspace.mjs';
+import { WorkspaceError, atomicWriteFile, fileExists, withCardLock } from './user-workspace.mjs';
 
 const execFile = promisify(execFileCb);
+const activeTwControllers = new Set();
+
+export function abortAllTwRequests() {
+  for (const ctrl of activeTwControllers) {
+    try {
+      ctrl.abort('SERVER_EXIT');
+    } catch {
+      // ignore
+    }
+  }
+  activeTwControllers.clear();
+}
 
 const FRONT_DOOR_BEGIN_RE = /^<!-- tavernweave-host-front-door:begin version=([^\s]+) -->\s*$/m;
 const FRONT_DOOR_END_MARKER = '<!-- tavernweave-host-front-door:end -->';
@@ -84,7 +96,7 @@ function parsePaxRecords(dataBuf) {
     if (spaceIdx === -1) break;
     const lenStr = dataBuf.subarray(offset, spaceIdx).toString('ascii').trim();
     const recordLen = Number.parseInt(lenStr, 10);
-    if (!Number.isFinite(recordLen) || recordLen <= 0 || offset + recordLen > dataBuf.length) {
+    if (!Number.isFinite(recordLen) || recordLen <= 0 || offset + recordLen > dataBuf.length || spaceIdx >= offset + recordLen) {
       break;
     }
     const recordBuf = dataBuf.subarray(spaceIdx + 1, offset + recordLen);
@@ -132,7 +144,7 @@ export function parseTarBuffer(tarBuf) {
     const typeFlag = typeFlagByte === 0 ? '0' : String.fromCharCode(typeFlagByte);
     let size = readTarSize(header, 124, 12);
 
-    const isMetaHeader = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L';
+    const isMetaHeader = typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L' || typeFlag === 'K';
     const activePax = isMetaHeader ? null : { ...globalPax, ...(nextPax || {}) };
     if (activePax && activePax.size !== undefined) {
       const paxSize = Number.parseInt(activePax.size, 10);
@@ -160,6 +172,10 @@ export function parseTarBuffer(tarBuf) {
     }
     if (typeFlag === 'L') {
       nextGnuLongName = contentBuf.toString('utf8').replace(/\0+$/, '');
+      continue;
+    }
+    if (typeFlag === 'K') {
+      // GNU LongLink metadata for a subsequent symlink; skip without clobbering nextPax
       continue;
     }
 
@@ -207,7 +223,21 @@ export function mapAllowedTwRelativePath(rawArchivePath, { hasDotAgentsSkills = 
     return null;
   }
 
-  if (rel === 'AGENTS.md' || rel === 'LICENSE' || rel === 'tavernweave-install-manifest.json' || rel === '.tavernweave-language.json' || rel === 'plugin.json') {
+  if (
+    rel === 'AGENTS.md'
+    || rel === 'LICENSE'
+    || rel === 'tavernweave-install-manifest.json'
+    || rel === '.tavernweave-language.json'
+    || rel === 'plugin.json'
+    || rel === '.agents/.tavernweave-language.json'
+    || rel === '.agents/tavernweave-install-manifest.json'
+    || rel === '.agents/plugin.json'
+    || rel === 'assets/front-door.md'
+    || rel === '.codex-plugin/plugin.json'
+    || rel === '.claude-plugin/plugin.json'
+    || rel === '.zcode-plugin/plugin.json'
+    || rel === '.antigravity-plugin/plugin.json'
+  ) {
     return rel;
   }
   if (rel.startsWith('.agents/skills/')) {
@@ -257,8 +287,17 @@ export function mergeAgentsMdPreservingUserContent(existingText, incomingText) {
     return `${before}${incomingBlock}${after}`;
   }
 
-  // Existing file has no TW markers — keep all user custom content below the official front-door block
-  return `${incomingBlock}\n\n${existing}`;
+  // Strip any orphan/corrupted TW marker lines in existing text so check-client never jams on duplicate markers
+  const cleanedExisting = existing
+    .replace(/^<!-- tavernweave-host-front-door:[^\n]*-->\s*$/gm, '')
+    .trim();
+
+  if (!cleanedExisting) {
+    return incomingBlock;
+  }
+
+  // Existing file has no valid TW marker pair — keep all user custom content below the official front-door block
+  return `${incomingBlock}\n\n${cleanedExisting}`;
 }
 
 async function copyDirAsync(srcDir, destDir) {
@@ -395,7 +434,11 @@ export async function runTwSelfCheck(twWorkspaceDir) {
         'guide-files-do-not-match-own-manifest',
       ]);
       for (const issue of rootCheck?.issues || []) {
-        if (criticalIssues.has(issue) || String(issue).startsWith('invalid-marker')) {
+        if (
+          criticalIssues.has(issue)
+          || String(issue).startsWith('invalid-marker')
+          || String(issue).startsWith('unreadable:')
+        ) {
           errors.push(`check-client 校验失败：${issue}`);
         } else {
           warnings.push(`check-client 提示：${issue}`);
@@ -421,6 +464,40 @@ export async function runTwSelfCheck(twWorkspaceDir) {
   };
 }
 
+async function readBoundedResponseBuffer(resp, maxBytes) {
+  const clHeader = Number(resp.headers?.get?.('content-length'));
+  if (Number.isFinite(clHeader) && clHeader > maxBytes) {
+    throw new WorkspaceError('下载的 TW 归档超出体积安全限制', 413, 'ARCHIVE_TOO_LARGE');
+  }
+  if (!resp.body || typeof resp.body.getReader !== 'function') {
+    const arrayBuf = await resp.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    if (buf.length > maxBytes) {
+      throw new WorkspaceError('下载的 TW 归档超出体积安全限制', 413, 'ARCHIVE_TOO_LARGE');
+    }
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value);
+      total += buf.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new WorkspaceError('下载的 TW 归档超出体积安全限制', 413, 'ARCHIVE_TOO_LARGE');
+      }
+      chunks.push(buf);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  return Buffer.concat(chunks);
+}
+
 async function fetchOfficialTwTarball({ fetchImpl = globalThis.fetch, tarballUrl = '', tarballBuffer = null } = {}) {
   if (Buffer.isBuffer(tarballBuffer)) {
     return { buffer: tarballBuffer, sourceUrl: 'in-memory-buffer' };
@@ -431,7 +508,10 @@ async function fetchOfficialTwTarball({ fetchImpl = globalThis.fetch, tarballUrl
 
   for (const url of urls) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort('TW_FETCH_TIMEOUT'), DEFAULT_LIMITS.TW_FETCH_TIMEOUT_MS);
+    activeTwControllers.add(controller);
+    const timer = setTimeout(() => {
+      if (!controller.signal.aborted) controller.abort('TW_FETCH_TIMEOUT');
+    }, DEFAULT_LIMITS.TW_FETCH_TIMEOUT_MS);
     try {
       const resp = await fetchImpl(url, {
         method: 'GET',
@@ -448,18 +528,20 @@ async function fetchOfficialTwTarball({ fetchImpl = globalThis.fetch, tarballUrl
         continue;
       }
 
-      const arrayBuf = await resp.arrayBuffer();
-      const buf = Buffer.from(arrayBuf);
-      if (buf.length > DEFAULT_LIMITS.TW_TARBALL_MAX_BYTES) {
-        throw new WorkspaceError('下载的 TW 归档超出体积安全限制', 413, 'ARCHIVE_TOO_LARGE');
-      }
+      const buf = await readBoundedResponseBuffer(resp, DEFAULT_LIMITS.TW_TARBALL_MAX_BYTES);
       return { buffer: buf, sourceUrl: url };
     } catch (err) {
-      lastError = err instanceof WorkspaceError
-        ? err
-        : new WorkspaceError(`拉取官方 TavernWeave 网络失败：${err?.message || err}`, 502, 'TW_FETCH_FAILED');
+      if (err instanceof WorkspaceError) {
+        lastError = err;
+        if (err.statusCode === 413) throw err;
+      } else if (controller.signal.aborted && controller.signal.reason === 'TW_FETCH_TIMEOUT') {
+        lastError = new WorkspaceError('拉取官方 TavernWeave 归档超时（60 秒），请检查网络连接。', 504, 'TW_FETCH_TIMEOUT');
+      } else {
+        lastError = new WorkspaceError(`拉取官方 TavernWeave 网络失败：${err?.message || err}`, 502, 'TW_FETCH_FAILED');
+      }
     } finally {
       clearTimeout(timer);
+      activeTwControllers.delete(controller);
     }
   }
 
@@ -480,14 +562,23 @@ async function extractTwArchiveToDir(gzipBuffer, targetDir) {
 
   await fs.mkdir(targetDir, { recursive: true });
   const extractedFiles = [];
-  let rulesFallbackAgentsMd = null;
+  const extractedSet = new Set();
+  const frontDoorFallbacks = {
+    rules: null,
+    hostAdapter: null,
+    assets: null,
+  };
 
   for (const entry of rawEntries) {
     const mapped = mapAllowedTwRelativePath(entry.rawPath, { hasDotAgentsSkills });
     if (!mapped) continue;
 
     if (mapped === 'rules/AGENTS.md') {
-      rulesFallbackAgentsMd = entry.content;
+      frontDoorFallbacks.rules = entry.content;
+    } else if (mapped === 'host-adapters/tavernweave-front-door.md') {
+      frontDoorFallbacks.hostAdapter = entry.content;
+    } else if (mapped === 'assets/front-door.md') {
+      frontDoorFallbacks.assets = entry.content;
     }
 
     const destPath = path.join(targetDir, mapped);
@@ -501,15 +592,56 @@ async function extractTwArchiveToDir(gzipBuffer, targetDir) {
     await fs.mkdir(path.dirname(resolvedDest), { recursive: true });
     await fs.writeFile(resolvedDest, entry.content);
     extractedFiles.push(mapped);
+    extractedSet.add(mapped);
   }
 
-  // Fallback: if repo ships front-door at `rules/AGENTS.md` without top-level `AGENTS.md`
-  if (!extractedFiles.includes('AGENTS.md') && rulesFallbackAgentsMd) {
-    await fs.writeFile(path.join(targetDir, 'AGENTS.md'), rulesFallbackAgentsMd);
-    extractedFiles.push('AGENTS.md');
+  // Fallback: if repo ships front-door at rules/AGENTS.md, host-adapters/tavernweave-front-door.md, or assets/front-door.md
+  if (!extractedSet.has('AGENTS.md')) {
+    const fallbackBuf = frontDoorFallbacks.rules || frontDoorFallbacks.hostAdapter || frontDoorFallbacks.assets;
+    if (fallbackBuf) {
+      await fs.writeFile(path.join(targetDir, 'AGENTS.md'), fallbackBuf);
+      extractedFiles.push('AGENTS.md');
+      extractedSet.add('AGENTS.md');
+    }
+  }
+
+  // When top-level `skills/` was remapped into `.agents/skills/`, mirror root metadata into `.agents/`
+  // so `check-client.mjs` (which resolves base = dirname(skills) = `.agents/`) reads version cleanly.
+  if (!hasDotAgentsSkills) {
+    const dotAgentsDir = path.join(targetDir, '.agents');
+    await fs.mkdir(dotAgentsDir, { recursive: true });
+    for (const metaRel of ['.tavernweave-language.json', 'tavernweave-install-manifest.json', 'plugin.json']) {
+      if (extractedSet.has(metaRel) && !extractedSet.has(`.agents/${metaRel}`)) {
+        await fs.copyFile(path.join(targetDir, metaRel), path.join(dotAgentsDir, metaRel)).catch(() => {});
+      }
+    }
   }
 
   return extractedFiles;
+}
+
+async function swapDirWithRollback(sourceDir, targetDir, fallbackBackupDir = null) {
+  const prevTmpDir = `${targetDir}.swap-old-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const hadTarget = await fileExists(targetDir);
+  if (hadTarget) {
+    await fs.rename(targetDir, prevTmpDir);
+  }
+  try {
+    await copyDirAsync(sourceDir, targetDir);
+  } catch (copyErr) {
+    await fs.rm(targetDir, { recursive: true, force: true }).catch(() => {});
+    if (hadTarget) {
+      await fs.rename(prevTmpDir, targetDir).catch(async () => {
+        if (fallbackBackupDir && (await fileExists(fallbackBackupDir))) {
+          await copyDirAsync(fallbackBackupDir, targetDir).catch(() => {});
+        }
+      });
+    }
+    throw copyErr;
+  }
+  if (hadTarget) {
+    await fs.rm(prevTmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
@@ -520,115 +652,115 @@ async function extractTwArchiveToDir(gzipBuffer, targetDir) {
  * - NEVER touches `cards/` or `.sessions/`
  */
 export async function pullOrDirectUpdateTw(userCtx, options = {}) {
-  const { fetchImpl, tarballUrl, tarballBuffer, simulateSelfCheckFail = false } = options;
-  const twDir = userCtx.twWorkspaceDir;
-  const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
-  const tmpExtractDir = path.join(userCtx.pluginRoot, `.tw-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  return withCardLock(`${userCtx.handle}:__tw__`, async () => {
+    const { fetchImpl, tarballUrl, tarballBuffer, simulateSelfCheckFail = false } = options;
+    const twDir = userCtx.twWorkspaceDir;
+    const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
+    const tmpExtractDir = path.join(userCtx.pluginRoot, `.tw-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
 
-  await fs.mkdir(userCtx.pluginRoot, { recursive: true });
+    await fs.mkdir(userCtx.pluginRoot, { recursive: true });
 
-  const hadExistingTw = await fileExists(path.join(twDir, 'AGENTS.md'));
-  const existingAgentsMd = hadExistingTw
-    ? await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '')
-    : '';
+    const hadExistingTw = await fileExists(path.join(twDir, 'AGENTS.md'));
+    const existingAgentsMd = hadExistingTw
+      ? await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '')
+      : '';
 
-  const { buffer: gzipBuf, sourceUrl } = await fetchOfficialTwTarball({
-    fetchImpl,
-    tarballUrl,
-    tarballBuffer,
-  });
+    const { buffer: gzipBuf, sourceUrl } = await fetchOfficialTwTarball({
+      fetchImpl,
+      tarballUrl,
+      tarballBuffer,
+    });
 
-  try {
-    const extractedFiles = await extractTwArchiveToDir(gzipBuf, tmpExtractDir);
-    if (extractedFiles.length === 0) {
-      throw new WorkspaceError('下载的归档中未找到有效的 TavernWeave 规则或技能文件', 422, 'TW_ARCHIVE_EMPTY');
-    }
-
-    // Preserve user custom content outside TW front-door markers in AGENTS.md
-    const incomingAgentsPath = path.join(tmpExtractDir, 'AGENTS.md');
-    if (hadExistingTw && (await fileExists(incomingAgentsPath))) {
-      const incomingText = await fs.readFile(incomingAgentsPath, 'utf8');
-      const merged = mergeAgentsMdPreservingUserContent(existingAgentsMd, incomingText);
-      await atomicWriteFile(incomingAgentsPath, merged);
-    }
-
-    // Backup existing TW workspace before swapping
-    if (hadExistingTw) {
-      await fs.rm(backupDir, { recursive: true, force: true });
-      await copyDirAsync(twDir, backupDir);
-    }
-
-    // Replace tw-workspace atomically (never touches cards/ or .sessions/)
-    await fs.rm(twDir, { recursive: true, force: true });
-    await copyDirAsync(tmpExtractDir, twDir);
-
-    // Run self-check (auto-rollback on failure)
-    const selfCheck = simulateSelfCheckFail
-      ? { ok: false, errors: ['模拟自检失败（测试自动回滚）'], warnings: [] }
-      : await runTwSelfCheck(twDir);
-
-    if (!selfCheck.ok) {
-      let rolledBack = false;
-      if (hadExistingTw && (await fileExists(path.join(backupDir, 'AGENTS.md')))) {
-        await fs.rm(twDir, { recursive: true, force: true });
-        await copyDirAsync(backupDir, twDir);
-        rolledBack = true;
-      } else {
-        await fs.rm(twDir, { recursive: true, force: true });
-        await fs.mkdir(twDir, { recursive: true });
+    try {
+      const extractedFiles = await extractTwArchiveToDir(gzipBuf, tmpExtractDir);
+      if (extractedFiles.length === 0) {
+        throw new WorkspaceError('下载的归档中未找到有效的 TavernWeave 规则或技能文件', 422, 'TW_ARCHIVE_EMPTY');
       }
-      const err = new WorkspaceError(
-        `TW 自检未通过${rolledBack ? '，已自动回滚至更新前备份' : ''}：${selfCheck.errors.join('；')}`,
-        422,
-        'TW_SELF_CHECK_FAILED',
+
+      // Preserve user custom content outside TW front-door markers in AGENTS.md
+      const incomingAgentsPath = path.join(tmpExtractDir, 'AGENTS.md');
+      if (hadExistingTw && (await fileExists(incomingAgentsPath))) {
+        const incomingText = await fs.readFile(incomingAgentsPath, 'utf8');
+        const merged = mergeAgentsMdPreservingUserContent(existingAgentsMd, incomingText);
+        await atomicWriteFile(incomingAgentsPath, merged);
+      }
+
+      // Backup existing TW workspace safely via swap before replacing live twDir
+      if (hadExistingTw) {
+        await swapDirWithRollback(twDir, backupDir);
+      }
+
+      // Replace tw-workspace safely (never touches cards/ or .sessions/; auto-recovers on copy failure)
+      await swapDirWithRollback(tmpExtractDir, twDir, hadExistingTw ? backupDir : null);
+
+      // Run self-check (auto-rollback on failure)
+      const selfCheck = simulateSelfCheckFail
+        ? { ok: false, errors: ['模拟自检失败（测试自动回滚）'], warnings: [] }
+        : await runTwSelfCheck(twDir);
+
+      if (!selfCheck.ok) {
+        let rolledBack = false;
+        if (hadExistingTw && (await fileExists(path.join(backupDir, 'AGENTS.md')))) {
+          await swapDirWithRollback(backupDir, twDir);
+          rolledBack = true;
+        } else {
+          await fs.rm(twDir, { recursive: true, force: true });
+          await fs.mkdir(twDir, { recursive: true });
+        }
+        const err = new WorkspaceError(
+          `TW 自检未通过${rolledBack ? '，已自动回滚至更新前备份' : ''}：${selfCheck.errors.join('；')}`,
+          422,
+          'TW_SELF_CHECK_FAILED',
+        );
+        err.details = { rolledBack, selfCheck };
+        throw err;
+      }
+
+      const updatedAgentsMd = await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '');
+      const version = extractFrontDoorVersion(updatedAgentsMd);
+
+      await atomicWriteFile(
+        path.join(twDir, '.lca-tw-meta.json'),
+        JSON.stringify({
+          updatedAt: Date.now(),
+          track: hadExistingTw ? 'direct_update' : 'initial_pull',
+          version,
+          extractedCount: extractedFiles.length,
+          source: TW_OFFICIAL.REPO,
+        }, null, 2),
       );
-      err.details = { rolledBack, selfCheck };
-      throw err;
-    }
 
-    const updatedAgentsMd = await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '');
-    const version = extractFrontDoorVersion(updatedAgentsMd);
-
-    await atomicWriteFile(
-      path.join(twDir, '.lca-tw-meta.json'),
-      JSON.stringify({
-        updatedAt: Date.now(),
+      const status = await getTwStatus(userCtx);
+      return {
+        ok: true,
         track: hadExistingTw ? 'direct_update' : 'initial_pull',
-        version,
         extractedCount: extractedFiles.length,
-        source: TW_OFFICIAL.REPO,
-      }, null, 2),
-    );
-
-    const status = await getTwStatus(userCtx);
-    return {
-      ok: true,
-      track: hadExistingTw ? 'direct_update' : 'initial_pull',
-      extractedCount: extractedFiles.length,
-      version,
-      backupCreated: hadExistingTw,
-      selfCheck,
-      sourceUrl: sourceUrl === 'in-memory-buffer' ? 'buffer' : TW_OFFICIAL.REPO_URL,
-      status,
-    };
-  } finally {
-    await fs.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
-  }
+        version,
+        backupCreated: hadExistingTw,
+        selfCheck,
+        sourceUrl: sourceUrl === 'in-memory-buffer' ? 'buffer' : TW_OFFICIAL.REPO_URL,
+        status,
+      };
+    } finally {
+      await fs.rm(tmpExtractDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 }
 
 /**
  * Manual rollback to `.tw-backup/`.
  */
 export async function rollbackTwFromBackup(userCtx) {
-  const twDir = userCtx.twWorkspaceDir;
-  const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
-  if (!(await fileExists(path.join(backupDir, 'AGENTS.md')))) {
-    throw new WorkspaceError('当前没有可回滚的 TW 备份（.tw-backup 不存在）', 404, 'TW_BACKUP_MISSING');
-  }
-  await fs.rm(twDir, { recursive: true, force: true });
-  await copyDirAsync(backupDir, twDir);
-  const status = await getTwStatus(userCtx);
-  return { ok: true, rolledBack: true, status };
+  return withCardLock(`${userCtx.handle}:__tw__`, async () => {
+    const twDir = userCtx.twWorkspaceDir;
+    const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
+    if (!(await fileExists(path.join(backupDir, 'AGENTS.md')))) {
+      throw new WorkspaceError('当前没有可回滚的 TW 备份（.tw-backup 不存在）', 404, 'TW_BACKUP_MISSING');
+    }
+    await swapDirWithRollback(backupDir, twDir);
+    const status = await getTwStatus(userCtx);
+    return { ok: true, rolledBack: true, status };
+  });
 }
 
 /**
@@ -637,128 +769,152 @@ export async function rollbackTwFromBackup(userCtx) {
  * can start a dedicated one-time Agent migration session (after explicit Token cost confirmation).
  */
 export async function stageTwSmartUpdate(userCtx, options = {}) {
-  const { fetchImpl, tarballUrl, tarballBuffer } = options;
-  const twDir = userCtx.twWorkspaceDir;
-  const stagingDir = path.join(userCtx.pluginRoot, 'tw-staging');
+  return withCardLock(`${userCtx.handle}:__tw__`, async () => {
+    const { fetchImpl, tarballUrl, tarballBuffer } = options;
+    const twDir = userCtx.twWorkspaceDir;
+    const stagingDir = path.join(userCtx.pluginRoot, 'tw-staging');
+    const tmpStageDir = path.join(userCtx.pluginRoot, `.tw-stage-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
 
-  await fs.mkdir(userCtx.pluginRoot, { recursive: true });
-  const { buffer: gzipBuf } = await fetchOfficialTwTarball({ fetchImpl, tarballUrl, tarballBuffer });
+    await fs.mkdir(userCtx.pluginRoot, { recursive: true });
+    const { buffer: gzipBuf } = await fetchOfficialTwTarball({ fetchImpl, tarballUrl, tarballBuffer });
 
-  await fs.rm(stagingDir, { recursive: true, force: true });
-  const extractedFiles = await extractTwArchiveToDir(gzipBuf, stagingDir);
-  if (extractedFiles.length === 0) {
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    throw new WorkspaceError('下载的新版 TW 归档不包含有效文件', 422, 'TW_ARCHIVE_EMPTY');
-  }
+    let extractedFiles;
+    try {
+      extractedFiles = await extractTwArchiveToDir(gzipBuf, tmpStageDir);
+      if (extractedFiles.length === 0) {
+        throw new WorkspaceError('下载的新版 TW 归档不包含有效文件', 422, 'TW_ARCHIVE_EMPTY');
+      }
+      await swapDirWithRollback(tmpStageDir, stagingDir);
+    } finally {
+      await fs.rm(tmpStageDir, { recursive: true, force: true }).catch(() => {});
+    }
 
-  const [currentHashes, stagingHashes, currentAgents, stagingAgents] = await Promise.all([
-    collectFileHashes(twDir),
-    collectFileHashes(stagingDir),
-    fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => ''),
-    fs.readFile(path.join(stagingDir, 'AGENTS.md'), 'utf8').catch(() => ''),
-  ]);
+    const [currentHashes, stagingHashes, currentAgents, stagingAgents] = await Promise.all([
+      collectFileHashes(twDir),
+      collectFileHashes(stagingDir),
+      fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => ''),
+      fs.readFile(path.join(stagingDir, 'AGENTS.md'), 'utf8').catch(() => ''),
+    ]);
 
-  const added = [];
-  const modified = [];
-  const removed = [];
+    const added = [];
+    const modified = [];
+    const removed = [];
 
-  for (const [rel, info] of stagingHashes.entries()) {
-    if (rel === '.lca-tw-meta.json') continue;
-    const prev = currentHashes.get(rel);
-    if (!prev) added.push(rel);
-    else if (prev.hash !== info.hash) modified.push(rel);
-  }
-  for (const rel of currentHashes.keys()) {
-    if (rel === '.lca-tw-meta.json') continue;
-    if (!stagingHashes.has(rel)) removed.push(rel);
-  }
+    for (const [rel, info] of stagingHashes.entries()) {
+      if (rel === '.lca-tw-meta.json') continue;
+      const prev = currentHashes.get(rel);
+      if (!prev) added.push(rel);
+      else if (prev.hash !== info.hash) modified.push(rel);
+    }
+    for (const rel of currentHashes.keys()) {
+      if (rel === '.lca-tw-meta.json') continue;
+      if (!stagingHashes.has(rel)) removed.push(rel);
+    }
 
-  added.sort();
-  modified.sort();
-  removed.sort();
+    added.sort();
+    modified.sort();
+    removed.sort();
 
-  const currentVersion = extractFrontDoorVersion(currentAgents);
-  const incomingVersion = extractFrontDoorVersion(stagingAgents);
+    const currentVersion = extractFrontDoorVersion(currentAgents);
+    const incomingVersion = extractFrontDoorVersion(stagingAgents);
 
-  const suggestedPrompt = [
-    '【TW Agent 智能更新迁移任务】',
-    `官方 TavernWeave 新版已拉取至隔离暂存目录（当前版本：${currentVersion || '未知'} → 新版：${incomingVersion || '未知'}）。`,
-    `变更统计：新增 ${added.length} 项、修改 ${modified.length} 项、移除 ${removed.length} 项。`,
-    modified.length > 0 ? `重点修改文件（前 15 项）：\n${modified.slice(0, 15).map((f) => `- ${f}`).join('\n')}` : '',
-    added.length > 0 ? `重点新增文件（前 10 项）：\n${added.slice(0, 10).map((f) => `- ${f}`).join('\n')}` : '',
-    '',
-    '请你先只读检查当前 `scope: tw` 中的 `AGENTS.md` 与主要技能差异，总结本次版本升级对当前工作区写卡规范与已有角色卡源码的影响，给出安全迁移清单；确认无误后提示我点击「应用暂存新版」完成落盘。',
-  ].filter(Boolean).join('\n');
+    const suggestedPrompt = [
+      '【TW Agent 智能更新迁移任务】',
+      `官方 TavernWeave 新版已拉取至隔离暂存目录（当前版本：${currentVersion || '未知'} → 新版：${incomingVersion || '未知'}）。`,
+      `变更统计：新增 ${added.length} 项、修改 ${modified.length} 项、移除 ${removed.length} 项。`,
+      modified.length > 0 ? `重点修改文件（前 15 项）：\n${modified.slice(0, 15).map((f) => `- ${f}`).join('\n')}` : '',
+      added.length > 0 ? `重点新增文件（前 10 项）：\n${added.slice(0, 10).map((f) => `- ${f}`).join('\n')}` : '',
+      '',
+      '请你先只读检查当前 `scope: tw` 中的 `AGENTS.md` 与主要技能差异，总结本次版本升级对当前工作区写卡规范与已有角色卡源码的影响，给出安全迁移清单；确认无误后提示我点击「应用暂存新版」完成落盘。',
+    ].filter(Boolean).join('\n');
 
-  return {
-    ok: true,
-    track: 'smart_stage',
-    currentVersion,
-    incomingVersion,
-    extractedCount: extractedFiles.length,
-    summary: {
-      addedCount: added.length,
-      modifiedCount: modified.length,
-      removedCount: removed.length,
-      added: added.slice(0, 50),
-      modified: modified.slice(0, 50),
-      removed: removed.slice(0, 50),
-    },
-    suggestedPrompt,
-  };
+    return {
+      ok: true,
+      track: 'smart_stage',
+      currentVersion,
+      incomingVersion,
+      extractedCount: extractedFiles.length,
+      summary: {
+        addedCount: added.length,
+        modifiedCount: modified.length,
+        removedCount: removed.length,
+        added: added.slice(0, 50),
+        modified: modified.slice(0, 50),
+        removed: removed.slice(0, 50),
+      },
+      suggestedPrompt,
+    };
+  });
 }
 
 /**
  * Promotes verified `tw-staging/` to `tw-workspace/` (with backup, marker merge, and self-check rollback).
  */
 export async function applyStagedTwUpdate(userCtx) {
-  const twDir = userCtx.twWorkspaceDir;
-  const stagingDir = path.join(userCtx.pluginRoot, 'tw-staging');
-  const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
+  return withCardLock(`${userCtx.handle}:__tw__`, async () => {
+    const twDir = userCtx.twWorkspaceDir;
+    const stagingDir = path.join(userCtx.pluginRoot, 'tw-staging');
+    const backupDir = path.join(userCtx.pluginRoot, '.tw-backup');
+    const tmpApplyDir = path.join(userCtx.pluginRoot, `.tw-apply-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
 
-  if (!(await fileExists(path.join(stagingDir, 'AGENTS.md')))) {
-    throw new WorkspaceError('没有可应用的 TW 暂存新版（请先执行 Agent 智能更新拉取）', 404, 'TW_STAGING_MISSING');
-  }
-
-  const hadExisting = await fileExists(path.join(twDir, 'AGENTS.md'));
-  const existingAgents = hadExisting
-    ? await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '')
-    : '';
-
-  if (hadExisting) {
-    const incomingAgents = await fs.readFile(path.join(stagingDir, 'AGENTS.md'), 'utf8');
-    const merged = mergeAgentsMdPreservingUserContent(existingAgents, incomingAgents);
-    await atomicWriteFile(path.join(stagingDir, 'AGENTS.md'), merged);
-
-    await fs.rm(backupDir, { recursive: true, force: true });
-    await copyDirAsync(twDir, backupDir);
-  }
-
-  await fs.rm(twDir, { recursive: true, force: true });
-  await copyDirAsync(stagingDir, twDir);
-
-  const selfCheck = await runTwSelfCheck(twDir);
-  if (!selfCheck.ok) {
-    if (hadExisting && (await fileExists(path.join(backupDir, 'AGENTS.md')))) {
-      await fs.rm(twDir, { recursive: true, force: true });
-      await copyDirAsync(backupDir, twDir);
+    if (!(await fileExists(path.join(stagingDir, 'AGENTS.md')))) {
+      throw new WorkspaceError('没有可应用的 TW 暂存新版（请先执行 Agent 智能更新拉取）', 404, 'TW_STAGING_MISSING');
     }
-    throw new WorkspaceError(`暂存新版自检失败，已自动回滚：${selfCheck.errors.join('；')}`, 422, 'TW_SELF_CHECK_FAILED');
-  }
 
-  const updatedAgents = await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '');
-  const version = extractFrontDoorVersion(updatedAgents);
-  await atomicWriteFile(
-    path.join(twDir, '.lca-tw-meta.json'),
-    JSON.stringify({
-      updatedAt: Date.now(),
-      track: 'smart_update',
-      version,
-      source: TW_OFFICIAL.REPO,
-    }, null, 2),
-  );
+    const hadExisting = await fileExists(path.join(twDir, 'AGENTS.md'));
+    const existingAgents = hadExisting
+      ? await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '')
+      : '';
 
-  await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-  const status = await getTwStatus(userCtx);
-  return { ok: true, track: 'smart_update', version, selfCheck, status };
+    try {
+      // Prepare merged copy inside temporary dir without mutating tw-staging in-place
+      await copyDirAsync(stagingDir, tmpApplyDir);
+
+      if (hadExisting) {
+        const incomingAgents = await fs.readFile(path.join(tmpApplyDir, 'AGENTS.md'), 'utf8');
+        const merged = mergeAgentsMdPreservingUserContent(existingAgents, incomingAgents);
+        await atomicWriteFile(path.join(tmpApplyDir, 'AGENTS.md'), merged);
+        await swapDirWithRollback(twDir, backupDir);
+      }
+
+      await swapDirWithRollback(tmpApplyDir, twDir, hadExisting ? backupDir : null);
+
+      const selfCheck = await runTwSelfCheck(twDir);
+      if (!selfCheck.ok) {
+        let rolledBack = false;
+        if (hadExisting && (await fileExists(path.join(backupDir, 'AGENTS.md')))) {
+          await swapDirWithRollback(backupDir, twDir);
+          rolledBack = true;
+        } else {
+          await fs.rm(twDir, { recursive: true, force: true });
+          await fs.mkdir(twDir, { recursive: true });
+        }
+        const err = new WorkspaceError(
+          `暂存新版自检失败${rolledBack ? '，已自动回滚' : ''}：${selfCheck.errors.join('；')}`,
+          422,
+          'TW_SELF_CHECK_FAILED',
+        );
+        err.details = { rolledBack, selfCheck };
+        throw err;
+      }
+
+      const updatedAgents = await fs.readFile(path.join(twDir, 'AGENTS.md'), 'utf8').catch(() => '');
+      const version = extractFrontDoorVersion(updatedAgents);
+      await atomicWriteFile(
+        path.join(twDir, '.lca-tw-meta.json'),
+        JSON.stringify({
+          updatedAt: Date.now(),
+          track: 'smart_update',
+          version,
+          source: TW_OFFICIAL.REPO,
+        }, null, 2),
+      );
+
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      const status = await getTwStatus(userCtx);
+      return { ok: true, track: 'smart_update', version, selfCheck, status };
+    } finally {
+      await fs.rm(tmpApplyDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 }

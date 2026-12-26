@@ -410,6 +410,7 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
   }
 
   // 2. Refresh ST worldbook list & cached world data
+  let loadedWorldData = null;
   if (worldName) {
     try {
       const updateWiList = ctx?.updateWorldInfoList || globalThis.updateWorldInfoList;
@@ -423,7 +424,10 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
     try {
       const loadWi = ctx?.loadWorldInfo || globalThis.loadWorldInfo;
       if (typeof loadWi === 'function') {
-        await loadWi(worldName);
+        const loaded = await loadWi(worldName);
+        if (loaded && typeof loaded === 'object') {
+          loadedWorldData = loaded;
+        }
         result.refreshedWorldInfo = true;
       }
     } catch {
@@ -446,7 +450,11 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
         }
       }
       if (worldName && eventTypes.WORLDINFO_UPDATED) {
-        await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName);
+        if (loadedWorldData) {
+          await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName, loadedWorldData);
+        } else {
+          await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName);
+        }
         result.emittedEvents.push('WORLDINFO_UPDATED');
       }
     }

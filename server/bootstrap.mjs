@@ -2,6 +2,7 @@ import { DEFAULT_LIMITS } from '../shared/constants.js';
 import { WorkspaceError, resolveUserContext } from './user-workspace.mjs';
 import { abortAllProxyRequests } from './llm-proxy.mjs';
 import { abortAllSearchRequests } from './web-search.mjs';
+import { abortAllTwRequests } from './tw-updater.mjs';
 import { registerHealthRoutes } from './routes/health.mjs';
 import { registerWorkspaceRoutes } from './routes/workspaces.mjs';
 import { registerSessionRoutes } from './routes/sessions.mjs';
@@ -14,19 +15,31 @@ function readJsonBodyFallback(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
 
     req.on('data', (chunk) => {
+      if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += buf.length;
       if (totalBytes > DEFAULT_LIMITS.MAX_JSON_BODY_BYTES) {
-        reject(new WorkspaceError('请求体超过大小限制（4MB）', 413, 'PAYLOAD_TOO_LARGE'));
-        req.destroy();
+        chunks.length = 0;
+        fail(new WorkspaceError('请求体超过大小限制（4MB）', 413, 'PAYLOAD_TOO_LARGE'));
+        // Drain remaining incoming bytes without destroying the socket so HTTP 413 JSON flushes cleanly
+        if (typeof req.resume === 'function') req.resume();
         return;
       }
       chunks.push(buf);
     });
 
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       if (chunks.length === 0) {
         resolve({});
         return;
@@ -43,7 +56,7 @@ function readJsonBodyFallback(req) {
       }
     });
 
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => fail(err));
   });
 }
 
@@ -85,8 +98,13 @@ function errorHandlerMiddleware(error, _req, res, _next) {
     if (!res.writableEnded) res.end();
     return;
   }
-  const status = error instanceof WorkspaceError ? error.statusCode : 500;
-  const code = error instanceof WorkspaceError ? error.code : 'INTERNAL_ERROR';
+  const rawStatus = error instanceof WorkspaceError
+    ? error.statusCode
+    : Number(error?.statusCode ?? error?.status);
+  const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+  const code = error instanceof WorkspaceError
+    ? error.code
+    : (status === 413 ? 'PAYLOAD_TOO_LARGE' : (status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR'));
   const payload = {
     ok: false,
     code,
@@ -116,4 +134,5 @@ export async function init(router) {
 export async function exit() {
   abortAllProxyRequests();
   abortAllSearchRequests();
+  abortAllTwRequests();
 }

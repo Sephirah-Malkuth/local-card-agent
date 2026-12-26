@@ -12,6 +12,7 @@ import {
   restoreCardCheckpoint,
 } from '../card-library.mjs';
 import { createCheckpoint, listCheckpoints } from '../checkpoints.mjs';
+import { validateWorkspaceId, withCardLock } from '../user-workspace.mjs';
 
 export function registerCardRoutes(router) {
   router.get('/cards/st-characters', async (req, res, next) => {
@@ -127,11 +128,11 @@ export function registerCardRoutes(router) {
 
   router.post('/cards/:workspaceId/checkpoints', async (req, res, next) => {
     try {
-      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
-      const result = await createCheckpoint(req.lcaUser, ws, {
+      const ws = validateWorkspaceId(req.params.workspaceId || DEFAULT_WORKSPACE_ID);
+      const result = await withCardLock(`${req.lcaUser.handle}:${ws}`, () => createCheckpoint(req.lcaUser, ws, {
         reason: 'manual',
         label: req.body?.label || '手动检查点',
-      });
+      }));
       res.status(201).json({ ok: true, ...result });
     } catch (error) {
       next(error);
