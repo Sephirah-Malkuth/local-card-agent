@@ -1,0 +1,405 @@
+import {
+  API_BASE,
+  CHANNEL_MODES,
+  DEFAULT_LIMITS,
+} from '../shared/constants.js';
+import { PROTOCOL_MARKERS, createSentinelScanner } from '../shared/tool-protocol.js';
+import { buildSseSkeleton } from './diagnostics.js';
+import { buildStGeneratePayload, getRequestHeadersSafe } from './st-bridge.js';
+
+/**
+ * Simple async concurrency semaphore (used to enforce serial=1 on ST channel
+ * and default=2 on custom independent API channel).
+ */
+export function createConcurrencyLimiter(maxConcurrent = 1) {
+  let limit = Math.max(1, Number(maxConcurrent) || 1);
+  let active = 0;
+  const queue = [];
+
+  function setLimit(nextLimit) {
+    limit = Math.max(1, Number(nextLimit) || 1);
+    drain();
+  }
+
+  function drain() {
+    while (active < limit && queue.length > 0) {
+      const next = queue.shift();
+      active += 1;
+      next();
+    }
+  }
+
+  async function run(fn) {
+    if (active >= limit) {
+      await new Promise((resolve) => queue.push(resolve));
+    } else {
+      active += 1;
+    }
+    try {
+      return await fn();
+    } finally {
+      active -= 1;
+      drain();
+    }
+  }
+
+  return {
+    run,
+    setLimit,
+    getActiveCount: () => active,
+    getPendingCount: () => queue.length,
+  };
+}
+
+/**
+ * Extracts text/reasoning deltas across OpenAI, Anthropic, Gemini, ST, and LCA proxy SSE payloads.
+ */
+export function extractSsePayloadDelta(obj) {
+  if (!obj || typeof obj !== 'object') {
+    return { content: '', reasoning: '', done: false, error: null, abortedBySentinel: false };
+  }
+
+  // LCA custom proxy normalized format
+  if (obj.type === 'delta') {
+    return { content: String(obj.delta || ''), reasoning: '', done: false, error: null, abortedBySentinel: false };
+  }
+  if (obj.type === 'reasoning') {
+    return { content: '', reasoning: String(obj.delta || ''), done: false, error: null, abortedBySentinel: false };
+  }
+  if (obj.type === 'done') {
+    return { content: '', reasoning: '', done: true, error: null, abortedBySentinel: Boolean(obj.abortedBySentinel) };
+  }
+  if (obj.type === 'error') {
+    return { content: '', reasoning: '', done: true, error: String(obj.error || '上游错误'), abortedBySentinel: false };
+  }
+
+  // OpenAI / OpenRouter / DeepSeek / Custom / ST normalized SSE
+  if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+    const choice = obj.choices[0];
+    const delta = choice.delta || choice.message || {};
+    const content = typeof delta.content === 'string'
+      ? delta.content
+      : (typeof choice.text === 'string' ? choice.text : '');
+    const reasoning = typeof delta.reasoning_content === 'string'
+      ? delta.reasoning_content
+      : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+    return { content, reasoning, done: false, error: null, abortedBySentinel: false };
+  }
+
+  // Anthropic SSE
+  if (obj.type === 'content_block_delta' && obj.delta) {
+    if (obj.delta.type === 'text_delta') {
+      return { content: String(obj.delta.text || ''), reasoning: '', done: false, error: null, abortedBySentinel: false };
+    }
+    if (obj.delta.type === 'thinking_delta') {
+      return { content: '', reasoning: String(obj.delta.thinking || ''), done: false, error: null, abortedBySentinel: false };
+    }
+  }
+  if (Array.isArray(obj.content)) {
+    const text = obj.content
+      .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+      .map((part) => part.text)
+      .join('');
+    if (text) {
+      return { content: text, reasoning: '', done: false, error: null, abortedBySentinel: false };
+    }
+  }
+
+  // Gemini / MakerSuite SSE
+  if (Array.isArray(obj.candidates) && obj.candidates.length > 0) {
+    const parts = obj.candidates[0]?.content?.parts;
+    if (Array.isArray(parts)) {
+      let content = '';
+      let reasoning = '';
+      for (const part of parts) {
+        if (typeof part?.text !== 'string') continue;
+        if (part.thought) reasoning += part.text;
+        else content += part.text;
+      }
+      return { content, reasoning, done: false, error: null, abortedBySentinel: false };
+    }
+  }
+
+  if (obj.error) {
+    const msg = typeof obj.error === 'string' ? obj.error : (obj.error.message || JSON.stringify(obj.error));
+    return { content: '', reasoning: '', done: true, error: msg, abortedBySentinel: false };
+  }
+
+  return { content: '', reasoning: '', done: false, error: null, abortedBySentinel: false };
+}
+
+/**
+ * Consumes an HTTP Response (SSE or JSON fallback) with real-time sentinel abort protection.
+ */
+async function consumeStreamResponse(response, internalController, { onDelta, onReasoning, onSseFrameSample }) {
+  const scanner = createSentinelScanner(PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL);
+  let fullReasoning = '';
+  let abortedBySentinel = false;
+  let sampledFrames = 0;
+
+  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+
+  // Non-streaming JSON fallback
+  if (contentType.includes('application/json')) {
+    const json = await response.json();
+    if (onSseFrameSample && sampledFrames < 2) {
+      sampledFrames += 1;
+      onSseFrameSample(buildSseSkeleton(json));
+    }
+    const extracted = extractSsePayloadDelta(json);
+    if (extracted.error) {
+      throw new Error(extracted.error);
+    }
+    if (extracted.reasoning) {
+      fullReasoning += extracted.reasoning;
+      onReasoning?.(extracted.reasoning, fullReasoning);
+    }
+    const pushRes = scanner.push(extracted.content);
+    const fin = scanner.finish();
+    const text = fin.fullText;
+    if (pushRes.newDelta || fin.tailDelta) {
+      onDelta?.(pushRes.newDelta + fin.tailDelta, text);
+    }
+    return {
+      text,
+      reasoning: fullReasoning,
+      abortedBySentinel: fin.hitSentinel,
+    };
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const rawText = await response.text();
+    const pushRes = scanner.push(rawText);
+    const fin = scanner.finish();
+    if (pushRes.newDelta || fin.tailDelta) {
+      onDelta?.(pushRes.newDelta + fin.tailDelta, fin.fullText);
+    }
+    return { text: fin.fullText, reasoning: '', abortedBySentinel: fin.hitSentinel };
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      sseBuffer += decoder.decode(value, { stream: true });
+
+      const lines = sseBuffer.split(/\r?\n/);
+      sseBuffer = lines.pop() || '';
+
+      let streamDone = false;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('data:')) continue;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr) continue;
+        if (dataStr === '[DONE]') {
+          streamDone = true;
+          break;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(dataStr);
+        } catch {
+          continue;
+        }
+
+        if (onSseFrameSample && sampledFrames < 2) {
+          sampledFrames += 1;
+          onSseFrameSample(buildSseSkeleton(parsed));
+        }
+
+        const extracted = extractSsePayloadDelta(parsed);
+        if (extracted.error) {
+          throw new Error(extracted.error);
+        }
+        if (extracted.reasoning) {
+          fullReasoning += extracted.reasoning;
+          onReasoning?.(extracted.reasoning, fullReasoning);
+        }
+        if (extracted.content) {
+          const scan = scanner.push(extracted.content);
+          if (scan.newDelta) {
+            onDelta?.(scan.newDelta, scan.cleanSoFar);
+          }
+          if (scan.hitSentinel) {
+            abortedBySentinel = true;
+            internalController.abort('LCA_SENTINEL_HIT');
+            streamDone = true;
+            break;
+          }
+        }
+        if (extracted.done) {
+          if (extracted.abortedBySentinel) {
+            abortedBySentinel = true;
+          }
+          streamDone = true;
+          break;
+        }
+      }
+
+      if (streamDone) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } catch (error) {
+    if (!abortedBySentinel && internalController.signal.reason !== 'LCA_SENTINEL_HIT') {
+      throw error;
+    }
+    abortedBySentinel = true;
+  }
+
+  const finished = scanner.finish();
+  if (finished.tailDelta) {
+    onDelta?.(finished.tailDelta, finished.fullText);
+  }
+
+  return {
+    text: finished.fullText,
+    reasoning: fullReasoning,
+    abortedBySentinel: abortedBySentinel || finished.hitSentinel,
+  };
+}
+
+/**
+ * Unified LLM dispatcher supporting both ST-compatible window.fetch channel
+ * and custom independent API Server Plugin proxy channel.
+ * Designed so Phase 3 sub-agents reuse the exact same scheduler & concurrency limits.
+ */
+export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics } = {}) {
+  const stLimiter = createConcurrencyLimiter(DEFAULT_LIMITS.ST_CHANNEL_CONCURRENCY);
+  const customLimiter = createConcurrencyLimiter(
+    customConcurrency || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
+  );
+
+  function getFetch() {
+    if (typeof fetchImpl === 'function') return fetchImpl;
+    // IMPORTANT: invoke globalThis.fetch (`window.fetch`) directly so ST browser-level
+    // jailbreak extensions wrapping `window.fetch` naturally intercept ST-channel calls.
+    return (...args) => globalThis.fetch(...args);
+  }
+
+  async function runCompletion({
+    channel = CHANNEL_MODES.ST,
+    profile = null,
+    messages = [],
+    onDelta,
+    onReasoning,
+    signal: externalSignal,
+  }) {
+    const limiter = channel === CHANNEL_MODES.CUSTOM ? customLimiter : stLimiter;
+
+    return limiter.run(async () => {
+      if (externalSignal?.aborted) {
+        const abortErr = new DOMException('请求已取消', 'AbortError');
+        throw abortErr;
+      }
+
+      const startedAt = Date.now();
+      const endpoint = channel === CHANNEL_MODES.CUSTOM
+        ? `${API_BASE}/llm/stream`
+        : '/api/backends/chat-completions/generate';
+      const sseFrames = [];
+      let respStatus = null;
+      let respContentType = '';
+
+      const internalController = new AbortController();
+      const onExternalAbort = () => {
+        internalController.abort(externalSignal?.reason || 'USER_ABORT');
+      };
+      externalSignal?.addEventListener?.('abort', onExternalAbort, { once: true });
+
+      try {
+        const doFetch = getFetch();
+        let response;
+
+        if (channel === CHANNEL_MODES.CUSTOM) {
+          if (!profile || !profile.baseUrl || !profile.model) {
+            throw new Error('请先在设置面板中配置完整的自定义 API（Base URL 与模型名）。');
+          }
+          response = await doFetch(endpoint, {
+            method: 'POST',
+            headers: getRequestHeadersSafe(),
+            body: JSON.stringify({
+              baseUrl: profile.baseUrl,
+              apiKey: profile.apiKey || '',
+              model: profile.model,
+              messages,
+              temperature: profile.temperature,
+              topP: profile.topP,
+              maxTokens: profile.maxTokens,
+            }),
+            signal: internalController.signal,
+          });
+        } else {
+          // ST-compatible channel: strictly NO dryRun, NO type:'quiet', NO body.tools
+          const payload = buildStGeneratePayload(messages);
+          response = await doFetch(endpoint, {
+            method: 'POST',
+            headers: getRequestHeadersSafe(),
+            body: JSON.stringify(payload),
+            signal: internalController.signal,
+          });
+        }
+
+        respStatus = response.status;
+        respContentType = String(response.headers?.get?.('content-type') || '');
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          throw new Error(`模型接口返回 HTTP ${response.status}${errText ? `：${errText.slice(0, 300)}` : ''}`);
+        }
+
+        const result = await consumeStreamResponse(response, internalController, {
+          onDelta,
+          onReasoning,
+          onSseFrameSample: (frame) => sseFrames.push(frame),
+        });
+
+        diagnostics?.recordRequest({
+          channel,
+          endpoint,
+          status: respStatus,
+          contentType: respContentType,
+          durationMs: Date.now() - startedAt,
+          ok: true,
+          abortedBySentinel: result.abortedBySentinel,
+          sseFrames,
+        });
+
+        return result;
+      } catch (error) {
+        const abortedByUser = Boolean(externalSignal?.aborted);
+        diagnostics?.recordRequest({
+          channel,
+          endpoint,
+          status: respStatus,
+          contentType: respContentType,
+          durationMs: Date.now() - startedAt,
+          ok: false,
+          abortedByUser,
+          sseFrames,
+          error: abortedByUser ? '用户手动停止' : (error?.message || String(error)),
+        });
+        if (!abortedByUser) {
+          diagnostics?.recordError('llm-dispatcher', error);
+        }
+        throw error;
+      } finally {
+        externalSignal?.removeEventListener?.('abort', onExternalAbort);
+      }
+    });
+  }
+
+  return {
+    runCompletion,
+    setCustomConcurrency: (n) => customLimiter.setLimit(
+      Math.max(1, Math.min(DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY, Number(n) || 2)),
+    ),
+  };
+}

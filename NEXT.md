@@ -1,7 +1,7 @@
 # NEXT · 项目续接记录
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一进度与续接指针。
-> **新会话开机必读**：先完整阅读本文件与 `项目计划书.md`（v3.4）。所有已拍板架构、推演封堵方案、隐私零上传与负载红线直接沿用，勿重复讨论、勿擅自推翻或加戏。
+> **新会话开机必读**：先完整阅读本文件与 `项目计划书.md`（v3.5）。所有已拍板架构、推演封堵方案、隐私零上传与负载红线直接沿用，勿重复讨论、勿擅自推翻或加戏。
 
 ---
 
@@ -11,12 +11,12 @@
 - **项目根目录**：`/root/workspace/基于TW的酒馆内Agent写卡插件/`
 - **开源协议**：**PolyForm Noncommercial License 1.0.0**（与官方 `LiarMTTT/TavernWeave` 同款标准非商业开源许可）
 - **本地 Git 状态**：已初始化在 `main` 分支（含 `.gitignore`，尚未绑定远程仓库）；**严禁擅自 `git push`，等待用户后续提供远程仓库地址再推送**。
-- **当前阶段**：`项目计划书.md`（**v3.4 最终完备定稿版**）已通过全链路沙盘推演与手机/后端负载审查，尚未编写任何业务代码；**无独立 Phase 0，直接进入 Phase 1（最小可运行骨架搭建 + 顺手实测破限穿透）**。
+- **当前阶段**：**Phase 1 编码、开发排错诊断导出补强与自动化验证已全部完成**（24/24 单测与集成测试全绿、33 个 JS/MJS 语法校验与 81 条相对导入校验通过、27 个生产文件静态红线审计通过）；**当前等待在目标 ST 1.19+ 真机实例完成 Phase 1 实机冒烟与破限穿透实测**，通过后即可进入 Phase 2。
 - **只读参考工作区**：仅只读参考 `/root/workspace/TW写卡/`（**严禁修改原工作区任何文件**）。
 
 ---
 
-## 2. 已拍板的全部核心架构（v3.4 最终基线）
+## 2. 已拍板的全部核心架构（v3.5 最终基线）
 
 1. **单一纯净路线（全平台通吃）**：
    - 聚焦 **「ST 1.19+ 原生 UI 扩展 + ST `Server Plugin` 自研轻量 Agent 引擎」**；
@@ -40,6 +40,9 @@
    - 复刻 AGY 美术；全形态入口与窗口形态自选；`visualViewport` 软键盘抬升；纯对话 ↔ IDE 双视图，复用 `SillyTavern.libs`；
    - **严格联网边界**：除 ST 插件更新、TW 官方工作区更新、用户发消息的模型推理请求、以及用户主动开启并自配 `URL + API` 的可选搜索（默认关闭，不开启不挂载 `web_search` 工具）外，**严禁任何其他联网或上传行为**；
    - 内建前端体检纯原创零常驻负载；TW 直连双轨更新（直接拉取 0 Token / Agent 智能更新醒目提示消耗 Token）。
+7. **存储路径锁定（方案 1A）与双导出彻底分家**：
+   - **工作区存储位置固定锁死在 `<req.user.directories.root>/local-card-agent/`**，设置面板仅只读展示脱敏路径，**严禁在前端 UI 开放任意服务器路径选择**（保障云酒馆多用户隔离、Docker 持久卷安全与 Termux 文件权限稳定）；
+   - **导出 1（配置迁移备份）** 与 **导出 2（开发排错诊断报告）** 彻底分家：排错诊断采用纯内存固定环形缓冲（请求 15 / 工具 15 / 异常 30），支持一键复制 Markdown 或下载 `.md`/`.json`，**强制永久脱敏（严禁含密钥、Token、URL Query、卡正文、对话正文与破限原文）**，仅记录 ST 能力矩阵、健康快照、去内容 SSE 骨架、工具错误码与异常栈（含默认关闭的 ≤500 字解析失败截断片段选项）。
 
 ---
 
@@ -52,7 +55,7 @@
 2. **严禁拆回模式 A/B 或把自定义 API 改用原生 `body.tools`**：全链路统一防碰撞纯文本工具协议。
 3. **发 `/api/backends/chat-completions/generate` 严禁带 `dryRun: true` 或 `type: 'quiet'`**：否则破限插件直接跳过；必须带 `getRequestHeaders()` 并检测 `main_api === 'openai'`。
 4. **严禁调用 ST 主聊天 `Generate()`**；**严禁开放通用 Shell（`bash`）**；**严禁内嵌 TW 原文件与复制墨月写卡（AFPL v9）**；**严禁任何遥测、埋点、自动上传或未授权后台联网**；**严禁将用户 API Key 落盘到后端服务器或打印进日志**（统一存浏览器 `localStorage`，后端转发仅内存透传用完即弃）。
-5. **严禁加回已砍旧需求**：无独立 Phase 0、无 DSH Go / `pi` / 无头 AGY、无附赠空白壳预设、无冲突插件勾选弹窗、**不要把预设勾选塞回对话输入栏（放设置面板）**。
+5. **严禁加回已砍旧需求**：无独立 Phase 0、无 DSH Go / `pi` / 无头 AGY、无附赠空白壳预设、无冲突插件勾选弹窗、**不要把预设勾选塞回对话输入栏（放设置面板）**、**严禁在前端 UI 开放任意服务器工作区路径选择**、**排错诊断导出严禁提供“含密钥”选项或自动上传**。
 6. **区分两个 `NEXT.md`**：本文件是插件源码根进度指针；运行时 `cards/<卡ID>/NEXT.md` 是单卡创作进度摘要。
 
 ### B. 沙盘推演揪出的 6 项实操封堵 + 5 项负载红线
@@ -70,12 +73,23 @@
 
 ---
 
-## 4. 下一步行动（直接进入 Phase 1）
+## 4. 下一步行动（Phase 1 实机验收 → Phase 2）
 
-1. 先按只读参考区 `/root/workspace/TW写卡/.agents/skills/consult-tavernweave-library/references/st-guides/D5_ST扩展开发完整指南.md` 核对 ST 1.19 UI Extension 与 `Server Plugin` 规范；
-2. 搭建 **Phase 1 最小可运行骨架**（含 `LICENSE` PolyForm NC 1.0.0、`README.md`、0 状态前端壳、设置面板与极简输入栏、全形态入口与 `visualViewport` 软键盘抬升、全异步多用户隔离 `Server Plugin`、沙箱工具集、兼容态统一调度与哨兵截停纯文本工具协议）；
-3. 装入目标 ST 1.19+ 实例顺手实测：`Server Plugin` 双路径挂载 + 浏览器 `window.fetch('/api/backends/chat-completions/generate')` 穿透破限插件放行行为与零主聊天污染；
-4. 跑通 Phase 1 闭环后，进入 Phase 2（TW 纯 JS 拉取 + 卡库新建/入库合并外部世界书 + 原地热回写免 F5 实测）。
+1. **Phase 1 已落地模块（自动化证据已就绪，待 ST 1.19+ 真机证据补齐）**：
+   - 合规与清单：`LICENSE`（PolyForm NC 1.0.0 官方全文）、`README.md`、`manifest.json`（ST 1.19+ hooks）；
+   - 共享协议：`shared/constants.js`、`shared/tool-protocol.js`（行锚定防碰撞纯文本工具协议 + 原始非转义块 + 跨分片 `<<<LCA_WAIT_TOOL>>>` 流式哨兵截停）；
+   - 全异步多用户隔离后端：`server/index.js`（CJS 引导壳）、`server/bootstrap.mjs`、`server/user-workspace.mjs`、`server/session-store.mjs`、`server/sandbox-tools.mjs`、`server/llm-proxy.mjs`、`server/routes/*`；
+   - 双路径自动探测脚本：`scripts/enable-server-plugin.mjs`（同时探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，生成免软链 CJS 垫片并备份更新 `config.yaml`，支持 `--disable`）；
+   - 0 状态 AGY 前端壳与引擎：`index.js`、`style.css`、`client/st-bridge.js`（含 ST 宿主能力矩阵探针）、`client/storage.js`（非敏感偏好与浏览器 `localStorage` 密钥严格分仓）、`client/diagnostics.js`（纯内存环形缓冲 + 去内容 SSE 骨架 + 永久脱敏 7 区块 Markdown/JSON 排错报告）、`client/api-client.js`、`client/prompt-assembler.js`、`client/llm-dispatcher.js`、`client/agent-runner.js`、`client/viewport.js`、`client/entries.js`、`client/onboarding.js`（第 1 步连接失败时亦提供一键复制排错报告）、`client/settings-panel.js`（含方案 1A 只读路径展示 + 双导出分家）、`client/chat-view.js`、`client/workbench.js`；
+   - 自动化测试：`tests/tool-protocol.test.mjs`、`tests/sandbox-tools.test.mjs`、`tests/server-routes.test.mjs`、`tests/enable-script.test.mjs`、`tests/client-engine.test.mjs`、`tests/diagnostics.test.mjs`（共 24 项用例全绿）。
+2. **当前关卡（Phase 1 真机验收门）**：装入目标 ST 1.19+ 实例实测：
+   - 双路径启用脚本挂载 `plugins/local-card-agent/index.js` 与 `GET /api/plugins/local-card-agent/health` 多用户隔离；
+   - 浏览器 `window.fetch('/api/backends/chat-completions/generate')` 穿透双马尾等破限插件放行行为、`<<<LCA_WAIT_TOOL>>>` 截停、主聊天 100% 零污染；
+   - 手机端软键盘 `visualViewport` 抬升、流式不卡顿与切屏续接。
+3. **Phase 1 真机闭环通过后，进入 Phase 2**：
+   - Node.js 原生 `fetch` + 异步 `zlib.gunzip` + 纯 JS POSIX tar 解析器直拉官方 TW 工作区；
+   - 卡库双起点（已有卡入库永久备份 + 合并外部世界书 `worlds/<name>.json`；从零新建空白卡）；
+   - 异步 `tw_card.py` 拆包校验 + 懒加载红绿 Diff + 滚动检查点（最多 10 个）+ 原地热回写并免 F5 刷新 ST 角色/世界书内存缓存。
 
 ---
 
@@ -83,4 +97,4 @@
 
 开启纯净新会话并打开工作区 `/root/workspace/基于TW的酒馆内Agent写卡插件/` 后，直接发送：
 
-> 继续「本地Agent写卡器（`local-card-agent`）」。请先完整阅读 `NEXT.md` 与 `项目计划书.md`（v3.4），严格遵守其中的全部已拍板架构、防踩坑红线、沙盘封堵方案、零额外联网上传红线与手机/后端负载铁律（勿重复讨论已定方案，勿加回已砍需求）。我们现在直接进入 **Phase 1（最小可运行骨架 + 兼容态自研引擎 + 极简纯对话闭环）**，请先查只读参考区的 `D5_ST扩展开发完整指南.md` 确认 ST 1.19 扩展与 `Server Plugin` 规范，给出目录结构方案后直接开始编码。
+> 继续「本地Agent写卡器（`local-card-agent`）」。请先完整阅读 `NEXT.md` 与 `项目计划书.md`（v3.5），严格遵守全部已拍板架构、防踩坑红线、零额外联网上传与负载铁律。Phase 1 代码（含方案 1A 路径锁定与永久脱敏开发排错诊断导出）与 24 项自动化测试已完成，请根据我接下来的 ST 1.19 实机测试反馈（或附上的排错诊断报告）修复兼容细节，或在实机通过后直接规划并推进 **Phase 2（TW 纯 JS 拉取 + 卡库新建/入库合并外部世界书 + 原地热回写免 F5）**。

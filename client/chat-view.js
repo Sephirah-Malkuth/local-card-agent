@@ -1,0 +1,887 @@
+import {
+  DEFAULT_LIMITS,
+  DEFAULT_WORKSPACE_ID,
+  TOOL_NAMES,
+} from '../shared/constants.js';
+import {
+  extractStreamingPreview,
+  parseAssistantTurn,
+} from '../shared/tool-protocol.js';
+import { getLibsSafe } from './st-bridge.js';
+
+let showdownConverter = null;
+
+function renderSafeMarkdownHtml(markdownText) {
+  const libs = getLibsSafe();
+  const raw = String(markdownText || '');
+  let html;
+  if (libs.showdown?.Converter) {
+    if (!showdownConverter) {
+      showdownConverter = new libs.showdown.Converter({
+        tables: true,
+        simplifiedAutoLink: true,
+        strikethrough: true,
+        tasklists: true,
+        openLinksInNewWindow: true,
+      });
+    }
+    html = showdownConverter.makeHtml(raw);
+  } else {
+    const escaped = raw
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+    html = `<p>${escaped.replace(/\n/g, '<br>')}</p>`;
+  }
+
+  if (libs.DOMPurify?.sanitize) {
+    return libs.DOMPurify.sanitize(html);
+  }
+  // Safe fallback if DOMPurify unavailable outside ST runtime
+  const div = document.createElement('div');
+  div.textContent = raw;
+  return div.innerHTML;
+}
+
+function updateBubbleContentIncremental(bubbleEl, markdownText) {
+  const safeHtml = renderSafeMarkdownHtml(markdownText);
+  const { morphdom } = getLibsSafe();
+  if (typeof morphdom === 'function') {
+    const template = document.createElement('div');
+    template.className = bubbleEl.className;
+    template.innerHTML = safeHtml;
+    morphdom(bubbleEl, template);
+  } else {
+    bubbleEl.innerHTML = safeHtml;
+  }
+}
+
+function estimateTokens(text) {
+  return Math.max(1, Math.ceil(String(text || '').length / 3));
+}
+
+function makeStepPill({ name, target, status = 'ok', durationMs, args, outputText }) {
+  const details = document.createElement('details');
+  details.className = 'lca-step-pill';
+
+  const summary = document.createElement('summary');
+  const left = document.createElement('div');
+  left.className = 'lca-step-summary-left';
+
+  const statusDot = document.createElement('span');
+  statusDot.className = `lca-pill ${status === 'running' ? 'is-accent' : status === 'error' ? 'is-danger' : 'is-ok'}`;
+  statusDot.textContent = status === 'running' ? '执行中' : status === 'error' ? '失败' : '完成';
+
+  const nameSpan = document.createElement('span');
+  nameSpan.className = 'lca-step-name';
+  nameSpan.textContent = name;
+
+  const targetSpan = document.createElement('span');
+  targetSpan.className = 'lca-step-target';
+  targetSpan.textContent = target || '';
+
+  left.append(statusDot, nameSpan, targetSpan);
+
+  const right = document.createElement('span');
+  right.className = 'lca-muted';
+  right.textContent = typeof durationMs === 'number' ? `${durationMs}ms` : '';
+
+  summary.append(left, right);
+  details.appendChild(summary);
+
+  const body = document.createElement('div');
+  body.className = 'lca-step-body';
+  const parts = [];
+  if (args && Object.keys(args).length > 0) {
+    const compactArgs = {};
+    for (const [k, v] of Object.entries(args)) {
+      const str = typeof v === 'string' ? v : JSON.stringify(v);
+      compactArgs[k] = str.length > 300 ? `${str.slice(0, 300)}... (${str.length} chars)` : v;
+    }
+    parts.push(`参数:\n${JSON.stringify(compactArgs, null, 2)}`);
+  }
+  if (outputText) {
+    parts.push(`结果:\n${outputText.slice(0, 2000)}`);
+  }
+  body.textContent = parts.join('\n\n') || '(无详细输出)';
+  details.appendChild(body);
+  return details;
+}
+
+/**
+ * Minimal Pure-Chat Workbench View:
+ * - Compact session bar + resume banner
+ * - Message list with AGY collapsible step pills
+ * - Throttled (100ms + rAF) morphdom streaming updates on ONLY the trailing bubble
+ * - Ultra-clean input bar: ONLY textarea + @ trigger + send/stop button
+ */
+export function createChatView(container, {
+  apiClient,
+  agentRunner,
+  getSettings,
+  getHealth,
+  onOpenSettings,
+}) {
+  let sessions = [];
+  let activeSession = null;
+  let attachments = [];
+  let atPopoverOpen = false;
+  let atPopoverMode = 'root'; // 'root' | 'files'
+  let liveStreamMsgEl = null;
+  let liveStreamBubbleEl = null;
+  let liveStepsContainer = null;
+  let liveToolPills = new Map();
+  let pendingStreamText = null;
+  let throttleTimer = null;
+  let rafId = null;
+  let destroyed = false;
+
+  // Build static chrome once
+  container.innerHTML = '';
+
+  const toolbar = document.createElement('div');
+  toolbar.className = 'lca-chat-toolbar';
+  const toolbarLeft = document.createElement('div');
+  toolbarLeft.className = 'lca-chat-toolbar-left';
+
+  const sessionSelect = document.createElement('select');
+  sessionSelect.className = 'lca-select lca-session-select';
+  sessionSelect.setAttribute('aria-label', '选择对话会话');
+
+  const workspacePill = document.createElement('span');
+  workspacePill.className = 'lca-pill';
+  workspacePill.textContent = DEFAULT_WORKSPACE_ID;
+
+  toolbarLeft.append(sessionSelect, workspacePill);
+
+  const newSessionBtn = document.createElement('button');
+  newSessionBtn.type = 'button';
+  newSessionBtn.className = 'lca-btn is-sm';
+  newSessionBtn.textContent = '+ 新会话';
+
+  toolbar.append(toolbarLeft, newSessionBtn);
+
+  const resumeBanner = document.createElement('div');
+  resumeBanner.className = 'lca-resume-banner';
+  resumeBanner.style.display = 'none';
+  const resumeText = document.createElement('span');
+  const resumeBtn = document.createElement('button');
+  resumeBtn.type = 'button';
+  resumeBtn.className = 'lca-btn is-sm is-primary';
+  resumeBtn.textContent = '继续执行';
+  resumeBanner.append(resumeText, resumeBtn);
+
+  const messagesEl = document.createElement('div');
+  messagesEl.className = 'lca-messages';
+
+  // Ultra-clean input bar (ONLY input + @ + send/stop)
+  const composerWrap = document.createElement('div');
+  composerWrap.className = 'lca-composer-wrap';
+
+  const atPopover = document.createElement('div');
+  atPopover.className = 'lca-at-popover';
+  atPopover.style.display = 'none';
+
+  const attachChipsEl = document.createElement('div');
+  attachChipsEl.className = 'lca-attach-chips';
+  attachChipsEl.style.display = 'none';
+
+  const composer = document.createElement('div');
+  composer.className = 'lca-composer';
+
+  const atBtn = document.createElement('button');
+  atBtn.type = 'button';
+  atBtn.className = 'lca-at-btn';
+  atBtn.title = '使用 @ 快捷引用工作区文件';
+  atBtn.setAttribute('aria-label', '激活 @ 快捷功能');
+  atBtn.textContent = '@';
+
+  const textarea = document.createElement('textarea');
+  textarea.className = 'lca-composer-input';
+  textarea.rows = 1;
+  textarea.placeholder = '输入写卡指令，或输入 @ 引用工作区文件...';
+
+  const sendBtn = document.createElement('button');
+  sendBtn.type = 'button';
+  sendBtn.className = 'lca-send-btn';
+  sendBtn.textContent = '发送';
+
+  composer.append(atBtn, textarea, sendBtn);
+  composerWrap.append(atPopover, attachChipsEl, composer);
+
+  container.append(toolbar, resumeBanner, messagesEl, composerWrap);
+
+  function getWorkspaceId() {
+    return getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+  }
+
+  function isNearBottom() {
+    const gap = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+    return gap < 80;
+  }
+
+  function scrollToBottom(force = false) {
+    if (force || isNearBottom()) {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+  }
+
+  function autoResizeTextarea() {
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(140, Math.max(38, textarea.scrollHeight))}px`;
+  }
+
+  function updateSendButtonState() {
+    const running = agentRunner.isRunning();
+    sendBtn.classList.toggle('is-stop', running);
+    sendBtn.textContent = running ? '停止' : '发送';
+    sendBtn.disabled = false;
+    sessionSelect.disabled = running;
+    newSessionBtn.disabled = running;
+  }
+
+  function updateResumeBanner() {
+    const canResume = Boolean(activeSession?.resumeState?.canResume) && !agentRunner.isRunning();
+    resumeBanner.style.display = canResume ? 'flex' : 'none';
+    if (canResume) {
+      const stepIdx = activeSession.resumeState.stepIndex || activeSession.stepCount || 0;
+      resumeText.textContent = `上次任务在第 ${stepIdx} 步中断或暂停，进度已落盘保存。`;
+    }
+  }
+
+  function renderAttachments() {
+    attachChipsEl.innerHTML = '';
+    if (attachments.length === 0) {
+      attachChipsEl.style.display = 'none';
+      return;
+    }
+    attachChipsEl.style.display = 'flex';
+    for (let i = 0; i < attachments.length; i += 1) {
+      const att = attachments[i];
+      const chip = document.createElement('span');
+      chip.className = 'lca-chip';
+      const label = document.createElement('span');
+      label.textContent = `@${att.path} (~${att.tokens} tok)`;
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.setAttribute('aria-label', '移除附件');
+      rmBtn.textContent = '×';
+      rmBtn.addEventListener('click', () => {
+        attachments.splice(i, 1);
+        renderAttachments();
+      });
+      chip.append(label, rmBtn);
+      attachChipsEl.appendChild(chip);
+    }
+  }
+
+  function closeAtPopover() {
+    atPopoverOpen = false;
+    atPopoverMode = 'root';
+    atPopover.style.display = 'none';
+  }
+
+  async function openAtFilePicker() {
+    atPopoverMode = 'files';
+    atPopover.innerHTML = '<div class="lca-muted" style="padding:8px;">正在列出当前工作区文件...</div>';
+    try {
+      const resp = await apiClient.executeTool(getWorkspaceId(), TOOL_NAMES.LIST_FILES, {
+        scope: 'card',
+        max_depth: 4,
+      });
+      const files = (resp?.output?.entries || []).filter((e) => e.type === 'file');
+      atPopover.innerHTML = '';
+      const backItem = document.createElement('button');
+      backItem.type = 'button';
+      backItem.className = 'lca-at-item';
+      backItem.textContent = '← 返回快捷菜单';
+      backItem.addEventListener('click', () => openAtRootMenu());
+      atPopover.appendChild(backItem);
+
+      if (files.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'lca-muted';
+        empty.style.padding = '8px';
+        empty.textContent = '当前工作区暂无文件，你可以直接让 Agent 创建新文件。';
+        atPopover.appendChild(empty);
+        return;
+      }
+
+      for (const f of files.slice(0, 60)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lca-at-item';
+        const left = document.createElement('span');
+        left.textContent = f.path;
+        const right = document.createElement('span');
+        right.className = 'lca-muted';
+        right.textContent = `${f.size || 0} B`;
+        btn.append(left, right);
+        btn.addEventListener('click', async () => {
+          closeAtPopover();
+          try {
+            const readRes = await apiClient.executeTool(getWorkspaceId(), TOOL_NAMES.READ_FILE, {
+              scope: 'card',
+              path: f.path,
+              start_line: 1,
+              line_count: DEFAULT_LIMITS.READ_DEFAULT_LINES,
+            });
+            const out = readRes.output;
+            attachments.push({
+              path: out.path,
+              range: `L${out.start_line}-${out.end_line}/${out.total_lines}`,
+              content: out.content,
+              tokens: estimateTokens(out.content),
+            });
+            renderAttachments();
+            textarea.focus();
+          } catch (err) {
+            appendSystemNotice(`读取引用文件失败：${err.message}`, true);
+          }
+        });
+        atPopover.appendChild(btn);
+      }
+    } catch (err) {
+      atPopover.innerHTML = '';
+      const errDiv = document.createElement('div');
+      errDiv.className = 'lca-callout is-danger';
+      errDiv.textContent = `无法读取文件列表（请确认 Server Plugin 已连通）：${err.message}`;
+      atPopover.appendChild(errDiv);
+    }
+  }
+
+  function openAtRootMenu() {
+    atPopoverOpen = true;
+    atPopoverMode = 'root';
+    atPopover.style.display = 'block';
+    atPopover.innerHTML = '';
+
+    const items = [
+      {
+        label: '@选文件',
+        hint: '引用当前工作区源码文件（附 Token 估算）',
+        enabled: true,
+        onClick: () => openAtFilePicker(),
+      },
+      {
+        label: '@最近试玩',
+        hint: 'Phase 3 接入',
+        enabled: false,
+      },
+      {
+        label: '@前端报错',
+        hint: 'Phase 3 按需体检快照',
+        enabled: false,
+      },
+      {
+        label: '@当前世界书',
+        hint: 'Phase 3 接入',
+        enabled: false,
+      },
+      {
+        label: '@MVU状态',
+        hint: 'Phase 3 接入',
+        enabled: false,
+      },
+    ];
+
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'lca-at-item';
+      btn.disabled = !item.enabled;
+      const left = document.createElement('strong');
+      left.textContent = item.label;
+      const right = document.createElement('span');
+      right.className = 'lca-muted';
+      right.textContent = item.hint;
+      btn.append(left, right);
+      if (item.enabled && item.onClick) {
+        btn.addEventListener('click', item.onClick);
+      }
+      atPopover.appendChild(btn);
+    }
+  }
+
+  function appendSystemNotice(text, isError = false) {
+    const div = document.createElement('div');
+    div.className = `lca-callout ${isError ? 'is-danger' : 'is-info'}`;
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    scrollToBottom(true);
+  }
+
+  function renderSessionMessages() {
+    messagesEl.innerHTML = '';
+    const msgs = activeSession?.messages || [];
+
+    if (msgs.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'lca-empty-state';
+      const title = document.createElement('div');
+      title.style.fontWeight = '600';
+      title.style.color = 'var(--lca-text)';
+      title.style.marginBottom = '6px';
+      title.textContent = '准备就绪 · 纯对话写卡模式';
+      const hint = document.createElement('div');
+      hint.textContent =
+        '直接输入你的写卡或改文件指令（例如：“在 src/ 下创建一个角色状态栏测试 HTML，然后读取并修改其中标题”）。所有工具调用均在当前账号隔离工作区执行，绝不污染酒馆主聊天。';
+      empty.append(title, hint);
+      messagesEl.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < msgs.length; i += 1) {
+      const msg = msgs[i];
+      const kind = msg?.meta?.kind;
+
+      // Skip internal tool_result / format_correction user turns; they are attached to preceding tool pills
+      if (kind === 'tool_result' || kind === 'format_correction') {
+        continue;
+      }
+
+      if (msg.role === 'user') {
+        const wrap = document.createElement('div');
+        wrap.className = 'lca-msg is-user';
+        const bubble = document.createElement('div');
+        bubble.className = 'lca-bubble';
+        bubble.textContent = msg.content;
+        wrap.appendChild(bubble);
+        messagesEl.appendChild(wrap);
+        continue;
+      }
+
+      if (msg.role === 'assistant') {
+        const wrap = document.createElement('div');
+        wrap.className = 'lca-msg is-assistant';
+
+        const parsed = parseAssistantTurn(msg.content);
+        if (parsed.prose) {
+          const bubble = document.createElement('div');
+          bubble.className = 'lca-bubble';
+          updateBubbleContentIncremental(bubble, parsed.prose);
+          wrap.appendChild(bubble);
+        }
+
+        const toolCalls = msg.meta?.toolCalls || parsed.toolCalls;
+        if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+          // Pair with the following tool_result message if present
+          const nextMsg = msgs[i + 1];
+          const resultsById = new Map(
+            (nextMsg?.meta?.kind === 'tool_result' ? nextMsg.meta.toolResults || [] : []).map((r) => [r.id, r]),
+          );
+          const group = document.createElement('div');
+          group.className = 'lca-steps-group';
+          for (const call of toolCalls) {
+            const res = resultsById.get(call.id);
+            const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+            group.appendChild(makeStepPill({
+              name: call.name,
+              target,
+              status: res ? (res.ok ? 'ok' : 'error') : 'ok',
+              durationMs: res?.durationMs,
+              args: call.args,
+              outputText: res?.error || res?.summary || '',
+            }));
+          }
+          wrap.appendChild(group);
+        } else if (!parsed.prose && msg.content.trim()) {
+          const bubble = document.createElement('div');
+          bubble.className = 'lca-bubble';
+          updateBubbleContentIncremental(bubble, msg.content);
+          wrap.appendChild(bubble);
+        }
+
+        messagesEl.appendChild(wrap);
+      }
+    }
+
+    scrollToBottom(true);
+  }
+
+  function flushStreamRender() {
+    throttleTimer = null;
+    if (destroyed || pendingStreamText === null || !liveStreamBubbleEl) return;
+    const textToRender = pendingStreamText;
+    pendingStreamText = null;
+
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+    }
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      if (destroyed || !liveStreamBubbleEl) return;
+      const preview = extractStreamingPreview(textToRender);
+      const display = preview.visibleProse || (preview.inToolBlock ? '正在准备工具调用...' : '...');
+      updateBubbleContentIncremental(liveStreamBubbleEl, display);
+      scrollToBottom(false);
+    });
+  }
+
+  function scheduleStreamRender(cleanSoFar) {
+    pendingStreamText = cleanSoFar;
+    if (throttleTimer === null) {
+      throttleTimer = setTimeout(flushStreamRender, DEFAULT_LIMITS.STREAM_RENDER_THROTTLE_MS);
+    }
+  }
+
+  function ensureLiveTurnContainers() {
+    const emptyEl = messagesEl.querySelector('.lca-empty-state');
+    if (emptyEl) emptyEl.remove();
+
+    liveStreamMsgEl = document.createElement('div');
+    liveStreamMsgEl.className = 'lca-msg is-assistant';
+
+    liveStreamBubbleEl = document.createElement('div');
+    liveStreamBubbleEl.className = 'lca-bubble';
+    liveStreamBubbleEl.textContent = '思考中...';
+
+    liveStepsContainer = document.createElement('div');
+    liveStepsContainer.className = 'lca-steps-group';
+
+    liveStreamMsgEl.append(liveStreamBubbleEl, liveStepsContainer);
+    messagesEl.appendChild(liveStreamMsgEl);
+    liveToolPills = new Map();
+    scrollToBottom(true);
+  }
+
+  function showStrictConfirmModal(call) {
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div');
+      overlay.className = 'lca-confirm-modal';
+
+      const dialog = document.createElement('div');
+      dialog.className = 'lca-confirm-dialog';
+
+      const title = document.createElement('div');
+      title.className = 'lca-card-title';
+      title.textContent = `严格模式确认：执行 ${call.name}`;
+
+      const pre = document.createElement('pre');
+      pre.className = 'lca-code-box';
+      const previewArgs = {};
+      for (const [k, v] of Object.entries(call.args || {})) {
+        const s = typeof v === 'string' ? v : JSON.stringify(v);
+        previewArgs[k] = s.length > 400 ? `${s.slice(0, 400)}... (${s.length} chars)` : v;
+      }
+      pre.textContent = JSON.stringify(previewArgs, null, 2);
+
+      const row = document.createElement('div');
+      row.className = 'lca-row';
+      row.style.justifyContent = 'flex-end';
+
+      const rejectBtn = document.createElement('button');
+      rejectBtn.type = 'button';
+      rejectBtn.className = 'lca-btn is-sm is-danger';
+      rejectBtn.textContent = '拒绝';
+      rejectBtn.addEventListener('click', () => {
+        overlay.remove();
+        resolve(false);
+      });
+
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'lca-btn is-sm is-primary';
+      okBtn.textContent = '允许执行';
+      okBtn.addEventListener('click', () => {
+        overlay.remove();
+        resolve(true);
+      });
+
+      row.append(rejectBtn, okBtn);
+      dialog.append(title, pre, row);
+      overlay.appendChild(dialog);
+      container.appendChild(overlay);
+    });
+  }
+
+  function buildRunnerCallbacks() {
+    return {
+      onStatusChange: () => {
+        updateSendButtonState();
+        updateResumeBanner();
+      },
+      onTurnStart: () => {
+        ensureLiveTurnContainers();
+      },
+      onStreamDelta: ({ cleanSoFar }) => {
+        scheduleStreamRender(cleanSoFar);
+      },
+      onTurnParsed: ({ parsed }) => {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        pendingStreamText = null;
+        if (liveStreamBubbleEl) {
+          if (parsed.prose) {
+            updateBubbleContentIncremental(liveStreamBubbleEl, parsed.prose);
+          } else {
+            liveStreamBubbleEl.remove();
+            liveStreamBubbleEl = null;
+          }
+        }
+      },
+      onToolStart: ({ call }) => {
+        if (!liveStepsContainer) return;
+        const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+        const pill = makeStepPill({
+          name: call.name,
+          target,
+          status: 'running',
+          args: call.args,
+        });
+        liveToolPills.set(call.id, pill);
+        liveStepsContainer.appendChild(pill);
+        scrollToBottom(false);
+      },
+      onToolFinish: ({ call, result }) => {
+        const oldPill = liveToolPills.get(call.id);
+        const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+        const outputText = result.ok
+          ? (typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2))
+          : (result.error || '执行失败');
+        const nextPill = makeStepPill({
+          name: call.name,
+          target,
+          status: result.ok ? 'ok' : 'error',
+          durationMs: result.durationMs,
+          args: call.args,
+          outputText,
+        });
+        if (oldPill && oldPill.parentNode) {
+          oldPill.replaceWith(nextPill);
+        } else if (liveStepsContainer) {
+          liveStepsContainer.appendChild(nextPill);
+        }
+        liveToolPills.set(call.id, nextPill);
+        scrollToBottom(false);
+      },
+      onConfirmTool: (call) => showStrictConfirmModal(call),
+      onStepUpdate: ({ type, attempt, errors }) => {
+        if (type === 'format_retry') {
+          appendSystemNotice(`检测到工具格式小瑕疵，正在自动纠错重试（第 ${attempt} 次）：${errors.join('；')}`);
+        }
+      },
+      onComplete: () => {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        pendingStreamText = null;
+        renderSessionMessages();
+        refreshSessionList();
+      },
+      onAborted: () => {
+        renderSessionMessages();
+        appendSystemNotice('已停止当前生成，进度已落盘，随时可点击上方【继续执行】续接。');
+        updateResumeBanner();
+      },
+      onMaxStepsReached: ({ maxSteps }) => {
+        renderSessionMessages();
+        appendSystemNotice(`已达到单次任务步数上限（${maxSteps} 步），可点击上方【继续执行】推进后续步骤。`);
+        updateResumeBanner();
+      },
+      onError: (err) => {
+        renderSessionMessages();
+        appendSystemNotice(`执行出错：${err?.message || err}`, true);
+        updateResumeBanner();
+      },
+    };
+  }
+
+  async function refreshSessionList(selectId = null) {
+    const ws = getWorkspaceId();
+    workspacePill.textContent = ws;
+    try {
+      const resp = await apiClient.listSessions(ws);
+      sessions = resp?.sessions || [];
+    } catch {
+      sessions = [];
+    }
+
+    sessionSelect.innerHTML = '';
+    for (const s of sessions) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = `${s.title} (${s.messageCount || 0})`;
+      sessionSelect.appendChild(opt);
+    }
+
+    const desiredId = selectId || activeSession?.id || sessions[0]?.id;
+    if (desiredId) {
+      sessionSelect.value = desiredId;
+    }
+  }
+
+  async function ensureActiveSession() {
+    const health = getHealth?.();
+    if (!health?.ok) {
+      return null;
+    }
+    const ws = getWorkspaceId();
+    if (activeSession && activeSession.workspaceId === ws) {
+      return activeSession;
+    }
+
+    await refreshSessionList();
+    if (sessions.length > 0) {
+      const resp = await apiClient.getSession(ws, sessions[0].id);
+      activeSession = resp.session;
+    } else {
+      const resp = await apiClient.createSession(ws, '写卡对话');
+      activeSession = resp.session;
+      await refreshSessionList(activeSession.id);
+    }
+    sessionSelect.value = activeSession.id;
+    renderSessionMessages();
+    updateResumeBanner();
+    return activeSession;
+  }
+
+  async function handleSendOrStop() {
+    if (agentRunner.isRunning()) {
+      agentRunner.stop();
+      return;
+    }
+
+    const text = textarea.value.trim();
+    if (!text) return;
+
+    const health = getHealth?.();
+    if (!health?.ok) {
+      appendSystemNotice('Server Plugin 尚未连通，请先在引导或设置中启用后端插件。', true);
+      onOpenSettings?.();
+      return;
+    }
+
+    closeAtPopover();
+    const session = await ensureActiveSession();
+    if (!session) return;
+
+    const sendingAttachments = attachments.slice();
+    attachments = [];
+    renderAttachments();
+    textarea.value = '';
+    autoResizeTextarea();
+
+    // Immediately render user message in UI
+    const emptyEl = messagesEl.querySelector('.lca-empty-state');
+    if (emptyEl) emptyEl.remove();
+    const userWrap = document.createElement('div');
+    userWrap.className = 'lca-msg is-user';
+    const userBubble = document.createElement('div');
+    userBubble.className = 'lca-bubble';
+    userBubble.textContent = sendingAttachments.length > 0
+      ? `${text}\n\n[已附 ${sendingAttachments.map((a) => a.path).join(', ')}]`
+      : text;
+    userWrap.appendChild(userBubble);
+    messagesEl.appendChild(userWrap);
+    scrollToBottom(true);
+
+    try {
+      await agentRunner.sendUserMessage(
+        session,
+        { text, attachments: sendingAttachments },
+        buildRunnerCallbacks(),
+      );
+    } catch {
+      // handled in onError callback
+    }
+  }
+
+  // Event bindings
+  atBtn.addEventListener('click', () => {
+    if (atPopoverOpen) closeAtPopover();
+    else openAtRootMenu();
+  });
+
+  textarea.addEventListener('input', () => {
+    autoResizeTextarea();
+    if (textarea.value.endsWith('@') && !atPopoverOpen) {
+      openAtRootMenu();
+    }
+  });
+
+  textarea.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && atPopoverOpen) {
+      e.preventDefault();
+      closeAtPopover();
+      return;
+    }
+    // Desktop Enter to send (Shift+Enter newline); on touch devices let Enter insert newline naturally
+    const isCoarse = globalThis.matchMedia?.('(pointer: coarse)')?.matches;
+    if (e.key === 'Enter' && !e.shiftKey && !isCoarse && !e.isComposing) {
+      e.preventDefault();
+      handleSendOrStop();
+    }
+  });
+
+  sendBtn.addEventListener('click', () => handleSendOrStop());
+
+  resumeBtn.addEventListener('click', async () => {
+    if (!activeSession || agentRunner.isRunning()) return;
+    try {
+      await agentRunner.resumeSession(activeSession, buildRunnerCallbacks());
+    } catch {
+      // handled in onError
+    }
+  });
+
+  newSessionBtn.addEventListener('click', async () => {
+    if (agentRunner.isRunning()) return;
+    try {
+      const resp = await apiClient.createSession(getWorkspaceId(), '写卡对话');
+      activeSession = resp.session;
+      await refreshSessionList(activeSession.id);
+      renderSessionMessages();
+      updateResumeBanner();
+      textarea.focus();
+    } catch (err) {
+      appendSystemNotice(`创建新会话失败：${err.message}`, true);
+    }
+  });
+
+  sessionSelect.addEventListener('change', async () => {
+    if (agentRunner.isRunning()) return;
+    const id = sessionSelect.value;
+    if (!id) return;
+    try {
+      const resp = await apiClient.getSession(getWorkspaceId(), id);
+      activeSession = resp.session;
+      renderSessionMessages();
+      updateResumeBanner();
+    } catch (err) {
+      appendSystemNotice(`切换会话失败：${err.message}`, true);
+    }
+  });
+
+  return {
+    async activate() {
+      updateSendButtonState();
+      await ensureActiveSession();
+    },
+    getActiveSessionMeta() {
+      if (!activeSession) return null;
+      return {
+        status: activeSession.status || 'idle',
+        stepCount: Number(activeSession.stepCount) || 0,
+        messageCount: Array.isArray(activeSession.messages) ? activeSession.messages.length : 0,
+        touchedFileCount: Array.isArray(activeSession.touchedFiles) ? activeSession.touchedFiles.length : 0,
+        canResume: Boolean(activeSession.resumeState?.canResume),
+        resumeReason: activeSession.resumeState?.reason || null,
+      };
+    },
+    onKeyboardStateChange({ keyboardLikelyOpen }) {
+      if (keyboardLikelyOpen) {
+        scrollToBottom(true);
+      }
+    },
+    destroy() {
+      destroyed = true;
+      if (throttleTimer) clearTimeout(throttleTimer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      container.innerHTML = '';
+    },
+  };
+}

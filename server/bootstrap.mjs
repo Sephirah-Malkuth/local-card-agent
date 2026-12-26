@@ -1,0 +1,107 @@
+import { DEFAULT_LIMITS } from '../shared/constants.js';
+import { WorkspaceError, resolveUserContext } from './user-workspace.mjs';
+import { abortAllProxyRequests } from './llm-proxy.mjs';
+import { registerHealthRoutes } from './routes/health.mjs';
+import { registerSessionRoutes } from './routes/sessions.mjs';
+import { registerToolRoutes } from './routes/tools.mjs';
+import { registerLlmRoutes } from './routes/llm.mjs';
+
+function readJsonBodyFallback(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+
+    req.on('data', (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > DEFAULT_LIMITS.MAX_JSON_BODY_BYTES) {
+        reject(new WorkspaceError('请求体超过大小限制（4MB）', 413, 'PAYLOAD_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new WorkspaceError('无效的 JSON 请求体', 400, 'INVALID_JSON'));
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
+async function ensureJsonBodyMiddleware(req, res, next) {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
+  }
+  if (req.body && typeof req.body === 'object') {
+    next();
+    return;
+  }
+  const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
+  if (!contentType.includes('application/json')) {
+    req.body = {};
+    next();
+    return;
+  }
+  try {
+    req.body = await readJsonBodyFallback(req);
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function requireUserContextMiddleware(req, res, next) {
+  try {
+    req.lcaUser = resolveUserContext(req);
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function errorHandlerMiddleware(error, _req, res, _next) {
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  const status = error instanceof WorkspaceError ? error.statusCode : 500;
+  const code = error instanceof WorkspaceError ? error.code : 'INTERNAL_ERROR';
+  res.status(status).json({
+    ok: false,
+    code,
+    error: error?.message || '服务端内部错误',
+  });
+}
+
+export async function init(router) {
+  router.use(ensureJsonBodyMiddleware);
+  router.use(requireUserContextMiddleware);
+
+  registerHealthRoutes(router);
+  registerSessionRoutes(router);
+  registerToolRoutes(router);
+  registerLlmRoutes(router);
+
+  router.use(errorHandlerMiddleware);
+}
+
+export async function exit() {
+  abortAllProxyRequests();
+}

@@ -1,0 +1,54 @@
+# 本地Agent写卡器 (`local-card-agent`)
+
+寄生在 **SillyTavern 1.19+** 内部的 Mobile-First 自研 Agent 写卡工作室。
+
+- **单一纯净架构**：ST 1.19+ 原生 UI Extension + 全异步多用户隔离 ST `Server Plugin`（零额外后台进程、零重型 npm 依赖）。
+- **兼容态主管道**：默认经由浏览器 `window.fetch('/api/backends/chat-completions/generate')` 复用酒馆同款 API，天然兼容静态预设破限条目与已装破限插件；同时支持切换自定义独立 API；**绝不调用酒馆主聊天 `Generate()`，主聊天 100% 零楼层污染**。
+- **防碰撞纯文本工具协议**：不占 `body.tools` / `response_format`，原始非转义正文块直接写 HTML/CSS/JS/EJS，流式命中结束哨兵 `<<<LCA_WAIT_TOOL>>>` 即刻截停防幻觉。
+- **严格零上传与密钥本地化**：无遥测、无埋点、无自动上传；所有自定义独立 API Key 仅保存于浏览器 `localStorage`，后端零落盘、零日志打印。
+
+---
+
+## 安装与启用（一次配置，日常只需启动酒馆）
+
+### 1. 安装前端 UI 扩展
+在 SillyTavern 中打开 **扩展（Extensions）→ 安装扩展（Install Extension）**，填入本仓库地址完成安装。
+
+### 2. 启用内置 `Server Plugin`（仅需执行一次）
+在你的 SillyTavern 根目录（包含 `config.yaml` 与 `server.js` 的目录）运行下面一行命令（自动双路径探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入加载垫片并自动备份 `config.yaml` 后开启 `enableServerPlugins: true`）：
+
+```bash
+node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)"
+```
+
+完成后**重启一次 SillyTavern** 即可。此后在手机 Termux 或云酒馆中正常启动酒馆即可直接使用，无需再启动任何额外后台程序。
+
+如需卸载/停用服务端垫片：
+
+```bash
+node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)" --disable
+```
+
+---
+
+## 预设勾选提醒
+
+> 如果你启用了酒馆预设，**请在插件「设置面板」内只勾选破限相关条目，不要勾选写作 / 角色扮演（RP）类条目**，避免串戏与浪费 Token。本插件无需切换酒馆预设，也绝不会污染当前角色聊天记录。
+
+---
+
+## 安全与联网边界声明
+
+1. **安全说明**：本插件包含 ST `Server Plugin`（Node.js 服务端扩展，仅应由实例所有者或管理员启用）。后端严禁开放通用 Shell（`bash`），所有文件与脚本操作均严格限制在当前登录账号（`req.user.directories.root`）的隔离工作区白名单内。
+2. **严格零额外联网 / 零上传**：插件内不存在任何遥测、统计埋点或后台自动上传。对外网络请求仅限用户主动触发的模型推理请求（及后续阶段用户手动点击的官方 TavernWeave 工作区拉取/更新、用户主动开启并自配 `URL + API` 的可选搜索）。
+3. **API Key 零服务端落盘**：独立模型 API Key 仅保存在当前浏览器本地存储（`localStorage`）。通过 `Server Plugin` 转发以绕过 CORS 时，Key 仅在当次请求内存中透传、用完即弃，绝不写盘、绝不记录日志。
+4. **双导出分家（配置备份 vs 排错诊断）**：
+   - **本地配置备份导出**：用于换设备迁移配置（可由用户显式勾选是否包含本机 API Key，零联网同步）。
+   - **开发排错诊断导出**：用于在手机无 F12 环境下向开发者/AI 反馈插件 Bug，一键复制 Markdown 或下载 `.md`/`.json`，**永久强制脱敏**（绝不含 API Key、Token、角色卡正文、对话内容与破限原文）。
+
+---
+
+## 开源协议与致谢
+
+- 本项目原创代码采用 **PolyForm Noncommercial License 1.0.0**（非商业开源许可，禁止商业整合包倒卖），详见 [LICENSE](./LICENSE)。
+- 写卡工作流规范面向纯血 **TavernWeave（`LiarMTTT/TavernWeave`）** 生态设计；本仓库**零内嵌**任何 TavernWeave 原文件，工作区规则与工具将由用户在插件内直连官方仓库按需拉取，并遵守 TavernWeave 非商业开源许可。

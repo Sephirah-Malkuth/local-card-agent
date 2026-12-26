@@ -1,0 +1,5 @@
+{
+  "name": "local-card-agent-shared",
+  "private": true,
+  "type": "module"
+}

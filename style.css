@@ -1,0 +1,854 @@
+/* 本地Agent写卡器 (local-card-agent) — AGY-inspired Mobile-First Dark UI
+ * Strictly scoped under .lca-* / #lca-* to avoid leaking into SillyTavern host styles.
+ * Zero heavy backdrop-filter blur on mobile per D7 P5 performance rule.
+ */
+
+:root {
+  --lca-bg: #0f1117;
+  --lca-surface: #161923;
+  --lca-surface-elevated: #1e2230;
+  --lca-surface-hover: #262b3d;
+  --lca-border: rgba(255, 255, 255, 0.09);
+  --lca-border-strong: rgba(255, 255, 255, 0.16);
+  --lca-text: #e8ecf5;
+  --lca-text-muted: #9aa3b8;
+  --lca-accent: #6c8cff;
+  --lca-accent-strong: #4f73ff;
+  --lca-accent-soft: rgba(108, 140, 255, 0.14);
+  --lca-ok: #34d399;
+  --lca-ok-soft: rgba(52, 211, 153, 0.14);
+  --lca-warn: #fbbf24;
+  --lca-warn-soft: rgba(251, 191, 36, 0.14);
+  --lca-danger: #f87171;
+  --lca-danger-soft: rgba(248, 113, 113, 0.14);
+  --lca-radius-sm: 8px;
+  --lca-radius-md: 12px;
+  --lca-radius-lg: 16px;
+  --lca-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  --lca-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --lca-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* ── Floating Orb Entry ── */
+.lca-orb {
+  position: fixed;
+  z-index: 9990;
+  width: 48px;
+  height: 48px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--lca-border-strong);
+  background: linear-gradient(135deg, #252b40 0%, #151822 100%);
+  color: var(--lca-text);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.65;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  padding: 0;
+  transition: opacity 160ms ease, transform 160ms ease, border-color 160ms ease;
+}
+
+.lca-orb:hover,
+.lca-orb:focus-visible,
+.lca-orb.is-active,
+.lca-orb.is-dragging {
+  opacity: 1;
+  border-color: var(--lca-accent);
+}
+
+.lca-orb.is-dragging {
+  transition: none;
+  cursor: grabbing;
+  transform: scale(1.06);
+}
+
+.lca-orb-badge {
+  font-family: var(--lca-font);
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.02em;
+  color: var(--lca-accent);
+  pointer-events: none;
+}
+
+.lca-orb.is-hidden {
+  display: none !important;
+}
+
+/* ── Topbar & Extension Settings Launcher ── */
+.lca-topbar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.lca-ext-drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+/* ── Workbench Backdrop & Shell ── */
+.lca-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9994;
+  background: rgba(5, 7, 12, 0.56);
+  display: none;
+}
+
+.lca-backdrop.is-open {
+  display: block;
+}
+
+.lca-shell {
+  position: fixed;
+  z-index: 9995;
+  display: none;
+  flex-direction: column;
+  background: var(--lca-bg);
+  color: var(--lca-text);
+  font-family: var(--lca-font);
+  font-size: 14px;
+  line-height: 1.5;
+  box-sizing: border-box;
+  overflow: hidden;
+  border: 1px solid var(--lca-border);
+  box-shadow: var(--lca-shadow);
+}
+
+.lca-shell *,
+.lca-shell *::before,
+.lca-shell *::after {
+  box-sizing: border-box;
+}
+
+.lca-shell.is-open {
+  display: flex;
+}
+
+/* Mode 1: Fullscreen (mobile default, synced with visualViewport) */
+.lca-shell.mode-fullscreen {
+  top: var(--lca-vv-top, 0px);
+  left: var(--lca-vv-left, 0px);
+  width: var(--lca-vv-width, 100dvw);
+  height: var(--lca-vv-height, 100dvh);
+  border-radius: 0;
+  border: none;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Mode 2: Side/Half Drawer */
+.lca-shell.mode-drawer {
+  top: var(--lca-vv-top, 0px);
+  right: 0;
+  width: min(500px, var(--lca-vv-width, 100dvw));
+  height: var(--lca-vv-height, 100dvh);
+  border-radius: var(--lca-radius-lg) 0 0 var(--lca-radius-lg);
+}
+
+@media (max-width: 820px) {
+  .lca-shell.mode-drawer {
+    left: var(--lca-vv-left, 0px);
+    right: auto;
+    width: var(--lca-vv-width, 100dvw);
+    height: min(68dvh, var(--lca-vv-height, 100dvh));
+    top: calc(var(--lca-vv-top, 0px) + var(--lca-vv-height, 100dvh) - min(68dvh, var(--lca-vv-height, 100dvh)));
+    border-radius: var(--lca-radius-lg) var(--lca-radius-lg) 0 0;
+  }
+  .lca-shell.mode-drawer.is-keyboard-open {
+    top: var(--lca-vv-top, 0px);
+    height: var(--lca-vv-height, 100dvh);
+    border-radius: 0;
+  }
+}
+
+/* Mode 3: Floating Window (desktop/tablet) */
+.lca-shell.mode-floating {
+  width: min(620px, calc(var(--lca-vv-width, 100dvw) - 24px));
+  height: min(760px, calc(var(--lca-vv-height, 100dvh) - 24px));
+  top: var(--lca-float-top, 36px);
+  left: var(--lca-float-left, 36px);
+  border-radius: var(--lca-radius-lg);
+}
+
+/* ── Header ── */
+.lca-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--lca-surface);
+  border-bottom: 1px solid var(--lca-border);
+  min-height: 48px;
+  user-select: none;
+}
+
+.lca-shell.mode-floating .lca-header {
+  cursor: grab;
+  touch-action: none;
+}
+
+.lca-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lca-brand-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--lca-accent);
+  flex: 0 0 auto;
+}
+
+.lca-brand-dot.is-ok { background: var(--lca-ok); }
+.lca-brand-dot.is-err { background: var(--lca-danger); }
+
+.lca-title {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lca-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--lca-text-muted);
+  background: var(--lca-surface-elevated);
+  border: 1px solid var(--lca-border);
+  white-space: nowrap;
+}
+
+.lca-pill.is-accent { color: var(--lca-accent); border-color: rgba(108, 140, 255, 0.35); background: var(--lca-accent-soft); }
+.lca-pill.is-ok { color: var(--lca-ok); border-color: rgba(52, 211, 153, 0.35); background: var(--lca-ok-soft); }
+.lca-pill.is-warn { color: var(--lca-warn); border-color: rgba(251, 191, 36, 0.35); background: var(--lca-warn-soft); }
+.lca-pill.is-danger { color: var(--lca-danger); border-color: rgba(248, 113, 113, 0.35); background: var(--lca-danger-soft); }
+
+.lca-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.lca-icon-btn {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--lca-text-muted);
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.lca-icon-btn:hover,
+.lca-icon-btn.is-active {
+  color: var(--lca-text);
+  background: var(--lca-surface-elevated);
+  border-color: var(--lca-border);
+}
+
+/* ── Common Buttons & Inputs ── */
+.lca-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 6px 14px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid var(--lca-border-strong);
+  background: var(--lca-surface-elevated);
+  color: var(--lca-text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.lca-btn:hover { background: var(--lca-surface-hover); }
+.lca-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.lca-btn.is-primary { background: var(--lca-accent-strong); border-color: var(--lca-accent); color: #fff; }
+.lca-btn.is-primary:hover { background: var(--lca-accent); }
+.lca-btn.is-danger { background: var(--lca-danger-soft); border-color: rgba(248, 113, 113, 0.45); color: var(--lca-danger); }
+.lca-btn.is-sm { min-height: 30px; padding: 4px 10px; font-size: 12px; }
+
+.lca-input,
+.lca-select,
+.lca-textarea {
+  width: 100%;
+  background: var(--lca-bg);
+  color: var(--lca-text);
+  border: 1px solid var(--lca-border-strong);
+  border-radius: var(--lca-radius-sm);
+  padding: 8px 10px;
+  font-family: var(--lca-font);
+  font-size: 13px;
+  outline: none;
+}
+
+.lca-input:focus,
+.lca-select:focus,
+.lca-textarea:focus {
+  border-color: var(--lca-accent);
+}
+
+/* ── Main Body Container ── */
+.lca-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.lca-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 14px;
+}
+
+/* ── Cards & Callouts ── */
+.lca-card {
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-md);
+  padding: 14px;
+  margin-bottom: 12px;
+}
+
+.lca-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 8px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lca-muted {
+  color: var(--lca-text-muted);
+  font-size: 12px;
+}
+
+.lca-callout {
+  padding: 10px 12px;
+  border-radius: var(--lca-radius-sm);
+  font-size: 13px;
+  margin: 8px 0;
+  border: 1px solid var(--lca-border);
+  background: var(--lca-surface-elevated);
+}
+
+.lca-callout.is-warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: var(--lca-warn-soft);
+  color: #fde68a;
+}
+
+.lca-callout.is-info {
+  border-color: rgba(108, 140, 255, 0.4);
+  background: var(--lca-accent-soft);
+}
+
+.lca-callout.is-danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: var(--lca-danger-soft);
+  color: #fecaca;
+}
+
+.lca-code-box {
+  font-family: var(--lca-mono);
+  font-size: 12px;
+  background: #0a0c10;
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  padding: 10px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 8px 0;
+  color: #c8d6ff;
+}
+
+/* ── Chat View ── */
+.lca-chat-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--lca-surface);
+  border-bottom: 1px solid var(--lca-border);
+}
+
+.lca-chat-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.lca-session-select {
+  max-width: 220px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.lca-resume-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--lca-warn-soft);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.35);
+  font-size: 12px;
+  color: #fde68a;
+}
+
+.lca-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 14px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.lca-empty-state {
+  margin: auto;
+  text-align: center;
+  max-width: 360px;
+  color: var(--lca-text-muted);
+  padding: 24px 12px;
+}
+
+.lca-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.lca-msg.is-user {
+  align-items: flex-end;
+}
+
+.lca-msg.is-assistant {
+  align-items: flex-start;
+}
+
+.lca-bubble {
+  max-width: 92%;
+  padding: 10px 13px;
+  border-radius: var(--lca-radius-md);
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+.lca-msg.is-user .lca-bubble {
+  background: var(--lca-accent-soft);
+  border: 1px solid rgba(108, 140, 255, 0.35);
+  color: var(--lca-text);
+  white-space: pre-wrap;
+}
+
+.lca-msg.is-assistant .lca-bubble {
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  width: 100%;
+  max-width: 100%;
+}
+
+.lca-bubble p:first-child { margin-top: 0; }
+.lca-bubble p:last-child { margin-bottom: 0; }
+.lca-bubble pre {
+  background: #0a0c10;
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  padding: 10px;
+  overflow-x: auto;
+  font-family: var(--lca-mono);
+  font-size: 12px;
+}
+.lca-bubble code {
+  font-family: var(--lca-mono);
+  font-size: 0.9em;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.lca-bubble pre code {
+  background: transparent;
+  padding: 0;
+}
+
+/* ── AGY Collapsible Step Pills ── */
+.lca-steps-group {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lca-step-pill {
+  background: var(--lca-surface-elevated);
+  border: 1px solid var(--lca-border);
+  border-radius: var(--lca-radius-sm);
+  overflow: hidden;
+}
+
+.lca-step-pill > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--lca-text-muted);
+  user-select: none;
+}
+
+.lca-step-pill > summary::-webkit-details-marker {
+  display: none;
+}
+
+.lca-step-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.lca-step-name {
+  font-family: var(--lca-mono);
+  color: var(--lca-text);
+  font-weight: 600;
+}
+
+.lca-step-target {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-step-body {
+  border-top: 1px solid var(--lca-border);
+  padding: 8px 10px;
+  font-family: var(--lca-mono);
+  font-size: 11px;
+  background: #0c0e14;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: #cbd5e1;
+}
+
+/* ── Ultra-Clean Input Composer (ONLY input + @ trigger + send/stop) ── */
+.lca-composer-wrap {
+  flex: 0 0 auto;
+  position: relative;
+  background: var(--lca-surface);
+  border-top: 1px solid var(--lca-border);
+  padding: 8px 10px;
+}
+
+.lca-attach-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.lca-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--lca-accent-soft);
+  border: 1px solid rgba(108, 140, 255, 0.35);
+  color: var(--lca-text);
+  font-size: 11px;
+}
+
+.lca-chip button {
+  background: transparent;
+  border: none;
+  color: var(--lca-text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.lca-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  background: var(--lca-bg);
+  border: 1px solid var(--lca-border-strong);
+  border-radius: var(--lca-radius-md);
+  padding: 6px;
+}
+
+.lca-composer:focus-within {
+  border-color: var(--lca-accent);
+}
+
+.lca-at-btn {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid var(--lca-border);
+  background: var(--lca-surface-elevated);
+  color: var(--lca-accent);
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.lca-composer-input {
+  flex: 1 1 auto;
+  min-height: 38px;
+  max-height: 140px;
+  resize: none;
+  border: none;
+  background: transparent;
+  color: var(--lca-text);
+  font-family: var(--lca-font);
+  font-size: 14px;
+  line-height: 1.45;
+  padding: 7px 4px;
+  outline: none;
+}
+
+.lca-send-btn {
+  flex: 0 0 auto;
+  min-width: 58px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: var(--lca-radius-sm);
+  border: none;
+  background: var(--lca-accent-strong);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.lca-send-btn.is-stop {
+  background: #dc2626;
+}
+
+.lca-send-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ── @ Mention Popover ── */
+.lca-at-popover {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(100% + 6px);
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--lca-surface-elevated);
+  border: 1px solid var(--lca-border-strong);
+  border-radius: var(--lca-radius-md);
+  box-shadow: var(--lca-shadow);
+  padding: 6px;
+  z-index: 10;
+}
+
+.lca-at-item {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--lca-text);
+  padding: 8px 10px;
+  border-radius: var(--lca-radius-sm);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.lca-at-item:hover {
+  background: var(--lca-surface-hover);
+}
+
+.lca-at-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* ── Settings & Onboarding Forms ── */
+.lca-field {
+  margin-bottom: 10px;
+}
+
+.lca-field label {
+  display: block;
+  font-size: 12px;
+  color: var(--lca-text-muted);
+  margin-bottom: 4px;
+}
+
+.lca-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lca-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.lca-check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--lca-radius-sm);
+  border: 1px solid var(--lca-border);
+  background: var(--lca-bg);
+  cursor: pointer;
+}
+
+.lca-check-item input[type="checkbox"] {
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+
+.lca-check-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.lca-check-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.lca-check-preview {
+  font-size: 11px;
+  color: var(--lca-text-muted);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-step-indicator {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.lca-step-bar {
+  flex: 1 1 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--lca-surface-elevated);
+}
+
+.lca-step-bar.is-active {
+  background: var(--lca-accent);
+}
+
+.lca-step-bar.is-done {
+  background: var(--lca-ok);
+}
+
+/* ── Strict Confirmation Overlay ── */
+.lca-confirm-modal {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: rgba(8, 10, 16, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.lca-confirm-dialog {
+  width: min(440px, 100%);
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border-strong);
+  border-radius: var(--lca-radius-md);
+  padding: 16px;
+  box-shadow: var(--lca-shadow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lca-orb,
+  .lca-shell,
+  .lca-btn {
+    animation: none !important;
+    transition: none !important;
+  }
+}
