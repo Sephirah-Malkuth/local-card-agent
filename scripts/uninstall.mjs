@@ -42,10 +42,12 @@ function isStrictlyInside(parentDir, childPath) {
  */
 async function isVerifiedPluginExtensionDir(candidateDir) {
   const manifestPath = path.join(candidateDir, 'manifest.json');
-  const serverEntry = path.join(candidateDir, 'server', 'index.js');
+  const serverMjs = path.join(candidateDir, 'server', 'index.mjs');
+  const serverJs = path.join(candidateDir, 'server', 'index.js');
   const protocolFile = path.join(candidateDir, 'shared', 'tool-protocol.js');
 
-  if (!(await exists(manifestPath)) || !(await exists(serverEntry)) || !(await exists(protocolFile))) {
+  const hasServerEntry = (await exists(serverMjs)) || (await exists(serverJs));
+  if (!(await exists(manifestPath)) || !hasServerEntry || !(await exists(protocolFile))) {
     return false;
   }
   try {
@@ -142,21 +144,23 @@ export async function planUninstall({
     skippedWarnings: [],
   };
 
-  // 1. Server Plugin shim (`plugins/local-card-agent/index.js`)
+  // 1. Server Plugin shim (`plugins/local-card-agent/index.mjs` and legacy `index.js`)
   // Only included in global/full uninstall (skipped when scoping to a single user in multi-user mode unless explicit)
   if (!plan.userFilter) {
     const pluginDir = path.join(resolvedStRoot, 'plugins', PLUGIN_ID);
-    const shimPath = path.join(pluginDir, 'index.js');
-    const shimStat = await lstatSafe(shimPath);
-    if (shimStat) {
-      if (shimStat.isSymbolicLink()) {
-        plan.skippedWarnings.push(`跳过符号链接 ${shimPath}（非本脚本生成的垫片，避免误删）`);
-      } else {
-        const content = await fs.readFile(shimPath, 'utf8').catch(() => '');
-        if (content.startsWith(SHIM_HEADER)) {
-          plan.serverPluginShims.push({ pluginDir, shimPath });
+    for (const fileName of ['index.mjs', 'index.js']) {
+      const shimPath = path.join(pluginDir, fileName);
+      const shimStat = await lstatSafe(shimPath);
+      if (shimStat) {
+        if (shimStat.isSymbolicLink()) {
+          plan.skippedWarnings.push(`跳过符号链接 ${shimPath}（非本脚本生成的垫片，避免误删）`);
         } else {
-          plan.skippedWarnings.push(`跳过 ${shimPath}：文件内容不含 local-card-agent 自动生成签章，为防误伤已保留。`);
+          const content = await fs.readFile(shimPath, 'utf8').catch(() => '');
+          if (content.startsWith(SHIM_HEADER)) {
+            plan.serverPluginShims.push({ pluginDir, shimPath });
+          } else {
+            plan.skippedWarnings.push(`跳过 ${shimPath}：文件内容不含 local-card-agent 自动生成签章，为防误伤已保留。`);
+          }
         }
       }
     }

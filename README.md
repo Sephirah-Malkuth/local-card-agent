@@ -18,7 +18,7 @@
 在你的 SillyTavern 根目录（包含 `config.yaml` 与 `server.js` 的目录）运行下面一行命令（自动双路径探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入加载垫片并自动备份 `config.yaml` 后开启 `enableServerPlugins: true`）：
 
 ```bash
-node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)"
+f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
 ```
 
 完成后**重启一次 SillyTavern** 即可。此后在手机 Termux 或云酒馆中正常启动酒馆即可直接使用，无需再启动任何额外后台程序。
@@ -29,17 +29,17 @@ node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agen
 1. **先擦除浏览器本地数据**（卸载前可选）：在插件「设置面板 → 彻底卸载与缓存擦除」点击 **「擦除本机浏览器缓存与密钥」**（或在 ST 扩展管理点击 `Clean extension data`），即可清空浏览器 `localStorage` 中的 API Key / 悬浮球位置及 `localforage` 缓存。
 2. **预览将要清理的路径（安全零删除）**：
    ```bash
-   node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --dry-run
+   f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --dry-run || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
 3. **一键彻底卸载**（完成后重启一次酒馆即可）：
    ```bash
-   node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --yes
+   f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --yes || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
    - 如需卸载插件本体但**保留写卡源码工作区**：追加 `--keep-workspaces`；
    - 多用户云酒馆只卸载某个账号：追加 `--user <handle>`；
    - 若仅临时停用后端垫片而不删插件：
      ```bash
-     node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)" --disable
+     f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --disable || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
      ```
 
 ---

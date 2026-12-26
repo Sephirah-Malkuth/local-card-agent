@@ -5,14 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
 
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
-
-const require = createRequire(import.meta.url);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const serverPlugin = require(path.resolve(__dirname, '../server/index.js'));
+import * as serverPlugin from '../server/index.mjs';
 
 function createMockRouter() {
   const stack = [];
@@ -166,7 +161,7 @@ async function listAllFilesRecursive(dir) {
   return out;
 }
 
-test('Server Plugin CJS contract, multi-user isolation, sessions, tools, and zero-key-persistence SSE proxy', async (t) => {
+test('Server Plugin ESM contract, multi-user isolation, sessions, tools, and zero-key-persistence SSE proxy', async (t) => {
   assert.equal(serverPlugin.info.id, 'local-card-agent');
   const mock = createMockRouter();
   await serverPlugin.init(mock.router);

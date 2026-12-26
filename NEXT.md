@@ -28,7 +28,7 @@
    - 手机 Termux 只需启动酒馆，零额外后台程序；天然通吃云酒馆（`req.user.directories.root` 隔离）与电脑/平板浏览器。
 2. **0 状态轻装安装 + 极简 3 步引导 + 纯净输入栏**：
    - 零内嵌 TW 原文件、零重型 npm 依赖、零前端构建链；
-   - 双路径自动探测脚本 `scripts/enable-server-plugin.mjs` 同时探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入免软链 3 行 CJS 垫片并备份更新 `config.yaml`；配套防误伤一键卸载脚本 `scripts/uninstall.mjs`（三重指纹校验、符号链接保护、精确删除 `settings.json` 单一键、绝不误伤酒馆原卡/世界书/聊天/其他插件与 `config.yaml`）及前端一键擦除浏览器缓存与密钥入口；
+   - 双路径自动探测脚本 `scripts/enable-server-plugin.mjs` 同时探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入免软链纯 ESM 垫片（`plugins/local-card-agent/index.mjs`，兼容 ST `"type": "module"` 后端并自动清理旧版 `index.js` 垫片）并备份更新 `config.yaml`；配套防误伤一键卸载脚本 `scripts/uninstall.mjs`（三重指纹校验、符号链接保护、精确删除 `settings.json` 单一键、绝不误伤酒馆原卡/世界书/聊天/其他插件与 `config.yaml`）及前端一键擦除浏览器缓存与密钥入口；
    - 首次引导仅 3 步：① 环境与后端自检 → ② 官方 TW 工作区说明（Phase 2 接入纯 JS `.tar.gz` 拉取）→ ③ API 与预设勾选指引（**醒目提醒：若启用酒馆预设，请在设置面板内只勾选破限条目，勿勾选写作/RP 条目**）；
    - **配置与对话彻底分离**：所有低频配置全放设置面板，**对话输入栏只留文本框 + `@` 快捷激活 + 发送/停止按钮**。
 3. **单一兼容态主管道 + 防碰撞哨兵截停纯文本工具协议**：
@@ -72,7 +72,7 @@
 | `client/settings-panel.js` | 设置面板（API/Key、预设破限与 `extensionPrompts` 勾选、只读路径、双导出分家） | 预设条目展示与勾选持久化 |
 | `client/chat-view.js` | 极简纯对话视图、100ms 节流 `morphdom` 渲染、AGY 折叠步骤条、`@选文件`、极简输入栏 | 手机端流畅度与滚动体验 |
 | `client/workbench.js` | 工作台总控（聚合视图、健康探测、诊断监听生命周期、`destroy()`） | 视图切换与资源销毁 |
-| `server/index.js` | ST `Server Plugin` CommonJS 入口（动态 `import('./bootstrap.mjs')`） | ST `plugin-loader.js` 加载兼容 |
+| `server/index.mjs` (`server/index.js`) | ST `Server Plugin` 纯 ESM 入口（直连 `bootstrap.mjs`，兼容 ST `"type": "module"`） | ST `plugin-loader.js` 加载兼容 |
 | `server/bootstrap.mjs` | Express 路由挂载、安全异步 JSON 解析兜底、`req.user` 鉴权中间件 | 401/413/JSON 解析兼容 |
 | `server/user-workspace.mjs` | `req.user.directories.root` 多用户隔离、`assertSafePath`（防 `../` 与 symlink 逃逸）、原子写入 | 路径沙箱安全边界 |
 | `server/session-store.mjs` | 会话 `.sessions/<id>.json` 每步原子落盘 | 续接状态持久化 |
@@ -103,7 +103,7 @@
    `https://github.com/Sephirah-Malkuth/local-card-agent`
 2. 在 SillyTavern 根目录（含 `config.yaml`）运行一行启用命令并**重启一次酒馆**：
    ```bash
-   node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)"
+   f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
 
 ### 真机重点验收 4 项（遇到任何异常直接点「一键复制排错报告 (Markdown)」发给新会话）

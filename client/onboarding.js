@@ -2,7 +2,7 @@ import { CHANNEL_MODES } from '../shared/constants.js';
 import { getSettings, updateSettings } from './storage.js';
 
 const ENABLE_ONE_LINER =
-  `node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)"`;
+  `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
 
 /**
  * 0-State 3-Step Onboarding Flow:

@@ -637,9 +637,9 @@ export function renderSettingsPanel(container, {
 
     // Uninstall & Browser Cache Cleanup Box
     const UNINSTALL_PREVIEW_CMD =
-      `node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --dry-run`;
+      `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --dry-run || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
     const UNINSTALL_RUN_CMD =
-      `node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --yes`;
+      `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --yes || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
 
     let armedBrowserClean = false;
     const cleanBrowserBtn = el('button', {

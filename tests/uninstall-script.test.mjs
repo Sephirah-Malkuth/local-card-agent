@@ -27,7 +27,8 @@ async function createFakeValidPlugin(extDir) {
     }),
     'utf8',
   );
-  await fs.writeFile(path.join(extDir, 'server', 'index.js'), 'module.exports = {};\n', 'utf8');
+  await fs.writeFile(path.join(extDir, 'server', 'index.mjs'), 'export const info = {};\n', 'utf8');
+  await fs.writeFile(path.join(extDir, 'server', 'index.js'), 'export { info } from "./index.mjs";\n', 'utf8');
   await fs.writeFile(path.join(extDir, 'shared', 'tool-protocol.js'), 'export const X = 1;\n', 'utf8');
 }
 
@@ -105,7 +106,7 @@ test('dry-run lists every footprint without modifying disk, then full uninstall 
   assert.equal(dry.plan.extensionDirs.length, 1);
   assert.equal(dry.plan.workspaceDirs.length, 2);
   assert.equal(dry.plan.settingsJsonTargets.length, 2);
-  assert.equal(await exists(path.join(stRoot, 'plugins', 'local-card-agent', 'index.js')), true);
+  assert.equal(await exists(path.join(stRoot, 'plugins', 'local-card-agent', 'index.mjs')), true);
 
   // 2. Full uninstall
   const res = await executeUninstall({ stRoot, dryRun: false });
@@ -153,8 +154,8 @@ test('uninstall respects --keep-workspaces, --user filter, symlink protection, a
   await fs.symlink(externalRepo, symlinkExt);
 
   // Replace shim with hand-written file (no SHIM_HEADER) -> must skip with warning
-  const shimPath = path.join(stRoot, 'plugins', 'local-card-agent', 'index.js');
-  await fs.writeFile(shimPath, '// custom user server plugin\nmodule.exports = {};\n', 'utf8');
+  const shimPath = path.join(stRoot, 'plugins', 'local-card-agent', 'index.mjs');
+  await fs.writeFile(shimPath, '// custom user server plugin\nexport default {};\n', 'utf8');
 
   // Test --user alice --keep-workspaces first: bob must be untouched, alice workspace preserved
   const resAlice = await executeUninstall({ stRoot, userHandle: 'alice', keepWorkspaces: true });
