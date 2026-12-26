@@ -15,8 +15,8 @@
 - **开源协议**：**PolyForm Noncommercial License 1.0.0**（[LICENSE](./LICENSE) 已收录 SPDX 官方全文，与官方 `LiarMTTT/TavernWeave` 同款标准非商业开源许可）
 - **只读参考工作区**：`/root/workspace/TW写卡/`（**严禁修改原工作区任何文件**）
 - **当前进度**：
-  - **Phase 1 编码、方案 1A 路径锁定、开发排错诊断导出与自动化验证已全部完成**；
-  - 自动化验证：`node --test tests/*.test.mjs` **24 / 24 全部通过**，33 个 JS/MJS 文件语法校验、81 条相对导入校验、27 个生产文件静态红线审计全部通过；
+  - **Phase 1 编码、方案 1A 路径锁定、开发排错诊断导出、防误伤一键卸载工具与自动化验证已全部完成**；
+  - 自动化验证：`node --test tests/*.test.mjs` **27 / 27 全部通过**，35 个 JS/MJS 文件语法校验、83 条相对导入校验、28 个生产文件静态红线审计全部通过；
   - **当前关卡**：已在 GitHub 上线首个可安装测试版本，接下来进入 **ST 1.19+ 真机安装 → Phase 1 冒烟与破限穿透实测 → 依据实机/排错诊断报告做修正 → 通过后进入 Phase 2**。
 
 ---
@@ -28,7 +28,7 @@
    - 手机 Termux 只需启动酒馆，零额外后台程序；天然通吃云酒馆（`req.user.directories.root` 隔离）与电脑/平板浏览器。
 2. **0 状态轻装安装 + 极简 3 步引导 + 纯净输入栏**：
    - 零内嵌 TW 原文件、零重型 npm 依赖、零前端构建链；
-   - 双路径自动探测脚本 `scripts/enable-server-plugin.mjs` 同时探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入免软链 3 行 CJS 垫片并备份更新 `config.yaml`；
+   - 双路径自动探测脚本 `scripts/enable-server-plugin.mjs` 同时探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入免软链 3 行 CJS 垫片并备份更新 `config.yaml`；配套防误伤一键卸载脚本 `scripts/uninstall.mjs`（三重指纹校验、符号链接保护、精确删除 `settings.json` 单一键、绝不误伤酒馆原卡/世界书/聊天/其他插件与 `config.yaml`）及前端一键擦除浏览器缓存与密钥入口；
    - 首次引导仅 3 步：① 环境与后端自检 → ② 官方 TW 工作区说明（Phase 2 接入纯 JS `.tar.gz` 拉取）→ ③ API 与预设勾选指引（**醒目提醒：若启用酒馆预设，请在设置面板内只勾选破限条目，勿勾选写作/RP 条目**）；
    - **配置与对话彻底分离**：所有低频配置全放设置面板，**对话输入栏只留文本框 + `@` 快捷激活 + 发送/停止按钮**。
 3. **单一兼容态主管道 + 防碰撞哨兵截停纯文本工具协议**：
@@ -79,7 +79,8 @@
 | `server/sandbox-tools.mjs` | 全异步沙箱工具集 + `tw_card.py` 白名单与单卡互斥锁 | 零同步 I/O、零通用 Shell |
 | `server/llm-proxy.mjs` | 自定义独立 API SSE 转发（Key 内存透传用完即弃、服务端哨兵 `abort`、错误脱敏） | 反代非流式/SSE 兼容、Nginx `X-Accel-Buffering: no` |
 | `scripts/enable-server-plugin.mjs` | 双路径探测写垫片 + 备份改 `config.yaml` + `--disable` | Termux / Docker / 多用户安装探测 |
-| `tests/*.test.mjs` | 6 套 `node:test` 自动化测试（24 项用例，零外部依赖） | 每次修改后必跑回归门禁 |
+| `scripts/uninstall.mjs` | 防误伤一键彻底卸载（扩展本体 + 后端垫片 + 工作区/缓存 + `settings.json` 单一键），支持 `--dry-run`/`--yes`/`--keep-workspaces`/`--user` | 校验指纹、符号链接保护与零误伤边界 |
+| `tests/*.test.mjs` | 7 套 `node:test` 自动化测试（27 项用例，零外部依赖） | 每次修改后必跑回归门禁 |
 
 ---
 
@@ -128,4 +129,4 @@
 
 开启新会话并打开工作区 `/root/workspace/基于TW的酒馆内Agent写卡插件/` 后，直接发送：
 
-> 继续维护「本地Agent写卡器（`local-card-agent`）」。请先完整阅读 `NEXT.md` 与 `项目计划书.md`（v3.5），严格遵守全部已拍板架构与红线（勿重复讨论已定方案，勿加回已砍需求，勿碰 `.dsh-go/` 与 `GIT_LOCAL.md`）。Phase 1 代码与 24 项自动化测试已完成并已推送至 GitHub（`https://github.com/Sephirah-Malkuth/local-card-agent`）。接下来我会把在 SillyTavern 1.19+ 真机实测的反馈或插件导出的「排错诊断报告」发给你，请结合源码定位并修复问题；若需同步推送到 GitHub，本地推送方式见未入库的 `GIT_LOCAL.md`（推送前先向我确认）。
+> 继续维护「本地Agent写卡器（`local-card-agent`）」。请先完整阅读 `NEXT.md` 与 `项目计划书.md`（v3.5），严格遵守全部已拍板架构与红线（勿重复讨论已定方案，勿加回已砍需求，勿碰 `.dsh-go/` 与 `GIT_LOCAL.md`）。Phase 1 代码（含方案 1A 路径锁定、永久脱敏开发排错诊断导出与防误伤一键卸载工具）与 27 项自动化测试已完成。接下来我会把在 SillyTavern 1.19+ 真机实测的反馈或插件导出的「排错诊断报告」发给你，请结合源码定位并修复问题；若需同步推送到 GitHub，本地推送方式见未入库的 `GIT_LOCAL.md`（推送前先向我确认）。

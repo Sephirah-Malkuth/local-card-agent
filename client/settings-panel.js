@@ -5,6 +5,7 @@ import {
   WINDOW_MODES,
 } from '../shared/constants.js';
 import {
+  cleanAllLocalExtensionData,
   exportLocalConfigBundle,
   getProfileApiKey,
   getSettings,
@@ -632,6 +633,70 @@ export function renderSettingsPanel(container, {
           },
         }),
       ]),
+    ]));
+
+    // Uninstall & Browser Cache Cleanup Box
+    const UNINSTALL_PREVIEW_CMD =
+      `node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --dry-run`;
+    const UNINSTALL_RUN_CMD =
+      `node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --yes`;
+
+    let armedBrowserClean = false;
+    const cleanBrowserBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm is-danger',
+      textContent: '擦除本机浏览器缓存与密钥',
+      onClick: async () => {
+        if (!armedBrowserClean) {
+          armedBrowserClean = true;
+          cleanBrowserBtn.textContent = '再点一次确认擦除（不可恢复）';
+          return;
+        }
+        await cleanAllLocalExtensionData();
+        diagnostics?.clearBuffers?.();
+        armedBrowserClean = false;
+        notifyChange('已擦除本机浏览器 localStorage（API Key / 悬浮球位置）、localforage 缓存与内存诊断记录。');
+      },
+    });
+
+    const copyUninstallBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      textContent: '复制一键完整卸载命令',
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(UNINSTALL_RUN_CMD);
+          notifyChange('已复制一键完整卸载命令（先擦除浏览器缓存，再在 ST 根目录执行并重启酒馆即可彻底卸载，绝不误伤原卡与世界书）。');
+        } catch {
+          notifyChange('剪贴板不可用，请手动复制下方命令行。');
+        }
+      },
+    });
+
+    const copyDryRunBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      textContent: '复制预览清单命令 (--dry-run)',
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(UNINSTALL_PREVIEW_CMD);
+          notifyChange('已复制 --dry-run 预览命令，可先安全查看所有将删除的路径。');
+        } catch {
+          notifyChange('剪贴板不可用，请手动复制下方预览命令。');
+        }
+      },
+    });
+
+    secCard.appendChild(el('div', { className: 'lca-callout is-danger' }, [
+      el('div', { style: { fontWeight: '600', marginBottom: '4px' }, textContent: '彻底卸载与缓存擦除（防误伤设计）' }),
+      el('div', {
+        className: 'lca-muted',
+        style: { marginBottom: '8px', color: '#fecaca' },
+        textContent:
+          '第一步点下方按钮擦除浏览器本地 Key 与缓存；第二步在 SillyTavern 根目录执行卸载命令即可一键清除扩展本体、后端垫片、工作区（cards/tw-workspace/.sessions）及 settings.json 残留键——多重指纹校验，绝不误删酒馆原角色卡、世界书、聊天记录与其他插件（加 --keep-workspaces 可保留卡源码）。',
+      }),
+      el('div', { className: 'lca-code-box', textContent: UNINSTALL_RUN_CMD }),
+      el('div', { className: 'lca-row' }, [cleanBrowserBtn, copyDryRunBtn, copyUninstallBtn]),
     ]));
 
     secCard.appendChild(el('div', {

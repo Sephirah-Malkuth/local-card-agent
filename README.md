@@ -23,11 +23,24 @@ node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agen
 
 完成后**重启一次 SillyTavern** 即可。此后在手机 Termux 或云酒馆中正常启动酒馆即可直接使用，无需再启动任何额外后台程序。
 
-如需卸载/停用服务端垫片：
+### 3. 彻底卸载与缓存擦除（防误伤设计）
+本插件提供专用防误伤卸载工具 `scripts/uninstall.mjs`，支持一键清除 **前端扩展本体 + 后端 `Server Plugin` 垫片 + 用户工作区与运行时缓存（`data/<user>/local-card-agent/`）+ `settings.json` 残留配置键**，同时采用多重指纹校验、符号链接保护与路径锁定，**绝不触碰酒馆原角色卡（`characters/`）、世界书（`worlds/`）、聊天记录（`chats/`）、`secrets.json`、其他插件与 `config.yaml`**。
 
-```bash
-node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)" --disable
-```
+1. **先擦除浏览器本地数据**（卸载前可选）：在插件「设置面板 → 彻底卸载与缓存擦除」点击 **「擦除本机浏览器缓存与密钥」**（或在 ST 扩展管理点击 `Clean extension data`），即可清空浏览器 `localStorage` 中的 API Key / 悬浮球位置及 `localforage` 缓存。
+2. **预览将要清理的路径（安全零删除）**：
+   ```bash
+   node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --dry-run
+   ```
+3. **一键彻底卸载**（完成后重启一次酒馆即可）：
+   ```bash
+   node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1)" --yes
+   ```
+   - 如需卸载插件本体但**保留写卡源码工作区**：追加 `--keep-workspaces`；
+   - 多用户云酒馆只卸载某个账号：追加 `--user <handle>`；
+   - 若仅临时停用后端垫片而不删插件：
+     ```bash
+     node "$(find data public/scripts/extensions -maxdepth 4 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1)" --disable
+     ```
 
 ---
 
