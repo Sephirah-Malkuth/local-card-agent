@@ -11,6 +11,8 @@ dist/
 secrets.json
 .env
 .env.*
+GIT_LOCAL.md
+*_LOCAL.md
 workspace/
 cards/
 .sessions/
