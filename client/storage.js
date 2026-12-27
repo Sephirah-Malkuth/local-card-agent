@@ -507,7 +507,7 @@ export function getActiveReasoningEffort() {
 }
 
 export function setActiveReasoningEffort(effort) {
-  const clean = typeof effort === 'string' ? effort.trim() : '';
+  const clean = typeof effort === 'string' ? effort.trim().toLowerCase() : '';
   const settings = getSettings();
   if (settings.channel === CHANNEL_MODES.CUSTOM) {
     const prof = settings.customProfiles.find((p) => p.id === settings.activeCustomProfileId)

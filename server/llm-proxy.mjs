@@ -1,6 +1,6 @@
 import {
   detectModelProvider,
-  formatXhighUnsupportedHint,
+  formatReasoningEffortUnsupportedHint,
   isClaudeNoSamplingModel,
   mergeTokenUsage,
   normalizeLlmParams,
@@ -461,20 +461,27 @@ export async function streamCustomLlmProxy(req, res, body) {
         patched = true;
       }
       if (!patched) {
-        // Not a retriable optional field — emit clear redacted error (with xhigh downgrade hint if applicable)
+        // Not a retriable optional field — emit clear redacted error (with high-tier reasoning downgrade hint if applicable)
         const safeErr = redactSecret(errText.slice(0, 500), apiKey);
-        const xhighCheck = formatXhighUnsupportedHint(
+        const effortCheck = formatReasoningEffortUnsupportedHint(
           upstreamResp.status,
           safeErr,
           normalizedParams.reasoningEffort,
         );
-        const finalMsg = xhighCheck.isXhighUnsupported
-          ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${xhighCheck.hint}`
+        const finalMsg = effortCheck.isUnsupported
+          ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${effortCheck.hint}`
           : `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}`;
         writeSseEvent(res, {
           type: 'error',
           status: upstreamResp.status,
-          ...(xhighCheck.isXhighUnsupported ? { code: 'REASONING_XHIGH_UNSUPPORTED', suggestedReasoningEffort: 'high' } : {}),
+          ...(effortCheck.isUnsupported
+            ? {
+                code: effortCheck.code,
+                suggestedReasoningEffort: effortCheck.suggestedEffort,
+                alternateReasoningEffort: effortCheck.alternateEffort,
+                failedReasoningEffort: effortCheck.effort,
+              }
+            : {}),
           error: finalMsg,
         });
         res.end();
@@ -491,18 +498,25 @@ export async function streamCustomLlmProxy(req, res, body) {
     if (!upstreamResp.ok) {
       const errText = await upstreamResp.text().catch(() => '');
       const safeErr = redactSecret(errText.slice(0, 500), apiKey);
-      const xhighCheck = formatXhighUnsupportedHint(
+      const effortCheck = formatReasoningEffortUnsupportedHint(
         upstreamResp.status,
         safeErr,
         normalizedParams.reasoningEffort,
       );
-      const finalMsg = xhighCheck.isXhighUnsupported
-        ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${xhighCheck.hint}`
+      const finalMsg = effortCheck.isUnsupported
+        ? `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}\n${effortCheck.hint}`
         : `上游接口返回 HTTP ${upstreamResp.status}${safeErr ? `：${safeErr}` : ''}`;
       writeSseEvent(res, {
         type: 'error',
         status: upstreamResp.status,
-        ...(xhighCheck.isXhighUnsupported ? { code: 'REASONING_XHIGH_UNSUPPORTED', suggestedReasoningEffort: 'high' } : {}),
+        ...(effortCheck.isUnsupported
+          ? {
+              code: effortCheck.code,
+              suggestedReasoningEffort: effortCheck.suggestedEffort,
+              alternateReasoningEffort: effortCheck.alternateEffort,
+              failedReasoningEffort: effortCheck.effort,
+            }
+          : {}),
         error: finalMsg,
       });
       res.end();

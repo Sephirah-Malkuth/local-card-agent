@@ -207,7 +207,10 @@ export const REASONING_EFFORT_OPTIONS = Object.freeze([
   { value: 'medium', label: 'medium（中）', shortLabel: 'medium' },
   { value: 'high', label: 'high（高）', shortLabel: 'high' },
   { value: 'xhigh', label: 'xhigh（极高）', shortLabel: 'xhigh' },
+  { value: 'max', label: 'max（最高）', shortLabel: 'max' },
 ]);
+
+export const HIGH_TIER_REASONING_EFFORTS = Object.freeze(['xhigh', 'max']);
 
 function parseOptionalFiniteNumber(raw, { positiveInt = false } = {}) {
   if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') {
@@ -225,7 +228,7 @@ function parseOptionalFiniteNumber(raw, { positiveInt = false } = {}) {
 export function normalizeLlmParams(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const effortRaw = src.reasoningEffort ?? src.reasoning_effort ?? '';
-  const reasoningEffort = typeof effortRaw === 'string' ? effortRaw.trim() : '';
+  const reasoningEffort = typeof effortRaw === 'string' ? effortRaw.trim().toLowerCase() : '';
   return {
     temperature: parseOptionalFiniteNumber(src.temperature),
     topP: parseOptionalFiniteNumber(src.topP ?? src.top_p),
@@ -299,6 +302,7 @@ export const ANTHROPIC_THINKING_BUDGETS = Object.freeze({
   medium: 8192,
   high: 16384,
   xhigh: 32768,
+  max: 65536,
 });
 
 export const GEMINI_THINKING_BUDGETS = Object.freeze({
@@ -306,13 +310,17 @@ export const GEMINI_THINKING_BUDGETS = Object.freeze({
   medium: 8192,
   high: 16384,
   xhigh: 24576,
+  max: 32768,
 });
+
+export const GEMINI_FLASH_MAX_THINKING_BUDGET = 24576;
 
 export const GEMINI_THINKING_LEVELS = Object.freeze({
   low: 'LOW',
   medium: 'MEDIUM',
   high: 'HIGH',
   xhigh: 'HIGH',
+  max: 'HIGH',
 });
 
 export function isClaudeNoSamplingModel(model) {
@@ -357,13 +365,18 @@ export function buildReasoningUpstreamParams(
   }
 
   if (provider === 'gemini') {
-    if (/gemini[-_]?3/i.test(String(model || ''))) {
+    const modelStr = String(model || '');
+    if (/gemini[-_]?3/i.test(modelStr)) {
       out.thinkingConfig = {
         thinkingLevel: GEMINI_THINKING_LEVELS[effort] || 'HIGH',
       };
     } else {
+      let budget = GEMINI_THINKING_BUDGETS[effort] || GEMINI_THINKING_BUDGETS.medium;
+      if (/flash/i.test(modelStr) && budget > GEMINI_FLASH_MAX_THINKING_BUDGET) {
+        budget = GEMINI_FLASH_MAX_THINKING_BUDGET;
+      }
       out.thinkingConfig = {
-        thinkingBudget: GEMINI_THINKING_BUDGETS[effort] || GEMINI_THINKING_BUDGETS.medium,
+        thinkingBudget: budget,
       };
     }
     return out;
@@ -372,21 +385,59 @@ export function buildReasoningUpstreamParams(
   return out;
 }
 
-export function formatXhighUnsupportedHint(status, errText = '', reasoningEffort = '') {
+export function formatReasoningEffortUnsupportedHint(status, errText = '', reasoningEffort = '') {
   const effort = String(reasoningEffort || '').trim().toLowerCase();
-  if (Number(status) !== 400 || effort !== 'xhigh') {
-    return { isXhighUnsupported: false, hint: '' };
+  if (Number(status) !== 400 || !HIGH_TIER_REASONING_EFFORTS.includes(effort)) {
+    return {
+      isUnsupported: false,
+      isXhighUnsupported: false,
+      isMaxUnsupported: false,
+      effort,
+      code: null,
+      suggestedEffort: null,
+      alternateEffort: null,
+      hint: '',
+    };
   }
   const text = String(errText || '').toLowerCase();
   const looksLikeReasoningReject = !text
-    || /reasoning|xhigh|effort|thinking|budget|enum|invalid|unsupported|allowed|one of|must be/i.test(text);
+    || /reasoning|xhigh|\bmax\b|effort|thinking|budget|enum|invalid|unsupported|allowed|one of|must be/i.test(text);
   if (!looksLikeReasoningReject) {
+    return {
+      isUnsupported: false,
+      isXhighUnsupported: false,
+      isMaxUnsupported: false,
+      effort,
+      code: null,
+      suggestedEffort: null,
+      alternateEffort: null,
+      hint: '',
+    };
+  }
+  const alternateEffort = effort === 'max' ? 'xhigh' : 'max';
+  const code = effort === 'max' ? 'REASONING_MAX_UNSUPPORTED' : 'REASONING_XHIGH_UNSUPPORTED';
+  return {
+    isUnsupported: true,
+    isXhighUnsupported: effort === 'xhigh',
+    isMaxUnsupported: effort === 'max',
+    effort,
+    code,
+    suggestedEffort: 'high',
+    alternateEffort,
+    hint: `提示：当前上游接口或反代可能不识别思考档位 "${effort}"（HTTP 400），建议在底部输入栏改试 "${alternateEffort}"、降级为 "high" 或切换为 "AUTO" 默认档位后重试。`,
+  };
+}
+
+export function formatXhighUnsupportedHint(status, errText = '', reasoningEffort = '') {
+  const res = formatReasoningEffortUnsupportedHint(status, errText, reasoningEffort);
+  if (!res.isXhighUnsupported) {
     return { isXhighUnsupported: false, hint: '' };
   }
   return {
     isXhighUnsupported: true,
-    suggestedEffort: 'high',
-    hint: '提示：当前上游接口或反代可能不识别思考档位 "xhigh"（HTTP 400），建议在底部输入栏将思考档位降级为 "high" 或切换为 "AUTO" 默认档位后重试。',
+    suggestedEffort: res.suggestedEffort,
+    alternateEffort: res.alternateEffort,
+    hint: res.hint,
   };
 }
 

@@ -26,7 +26,7 @@
     - 全面重写 `style.css`：全部 CSS 变量严格隔离于 `.lca-shell` / `.lca-shell[data-theme="dark"]`（零 `:root` 泄漏、零 `backdrop-filter: blur()`，彻底防止被 SillyTavern 深色宿主皮肤串色），新增统一 `1.5px` 单色细线内联 SVG 图标库 `client/icons.js`（零 Emoji）；
     - 顶栏改为 52px 极简结构（彩色徽标 + 浅描边 API 方案下拉胶囊 + 设置/刷新/窗口形态/**右上角日间月亮·夜间太阳主题切换键**/关闭，已去除头像圈）；
     - 首页采用无边框细线导航 + `项目列表 ∨` 分组工作区会话树（蓝芯浅蓝光晕圆点 + 紧凑相对时间 + `···` 轻量菜单）+ 底部双层柔边大圆角悬浮输入盒；**「TW 官方工作区与双轨更新」已从首页移回「设置」二级子页**；
-    - 首页与对话底部输入栏统一升级：`+` 号菜单支持**上传本地文本附件**（`client/attachment-upload.js`）与 `@` 快捷引用；新增单行**思考档位选择器**（默认 `AUTO` 不发送思考参数 + `low` / `medium` / `high` / `xhigh` 共 5 档）；盾形图标绑定真实**工具读写权限档位**（`workspace_auto` 工作区自动放行 / `strict` 严格确认模式 / `read_only` 纯只读问答）；纯黑圆形白色箭头发送键（**默认点击按钮发送，键盘回车仅换行**）；
+    - 首页与对话底部输入栏统一升级：`+` 号菜单支持**上传本地文本附件**（`client/attachment-upload.js`）与 `@` 快捷引用；新增单行**思考档位选择器**（默认 `AUTO` 不发送思考参数 + `low` / `medium` / `high` / `xhigh` / `max` 共 6 档）；盾形图标绑定真实**工具读写权限档位**（`workspace_auto` 工作区自动放行 / `strict` 严格确认模式 / `read_only` 纯只读问答）；纯黑圆形白色箭头发送键（**默认点击按钮发送，键盘回车仅换行**）；
   - ✅ **全链路运行态审计、DOM 防重建与接口契约排雷（2026-12-27）**：
     - **零重建保焦/IME 稳定**：重构 `home-view.js` 底部输入盒为常驻 DOM（弹层开关、模型拉取、`loadData` 均绝不销毁 `<textarea>`，并接入实时环状上下文更新）；`home-view` / `chat-view` 模型选择器在异步 `/models` 拉取期间原位保留搜索框不失焦；`ide-view.js` 保存源码与静默重载原位保留编辑器 `<textarea>` 滚动与光标；`settings-panel.js` API Key 显示/隐藏、拉模型列表与顶栏切主题不再销毁正在编辑的表单；
     - **全局浮层互斥、软键盘防抢滚与流式稳定**：打通 `workbench` 顶栏方案弹层 ↔ `home`/`chat`/`ide` 底栏弹层 ↔ 会话 `···` 菜单的互斥关闭与 `Escape` 逐级拦截；聚焦输入框自动收起弹层；`@` 自动弹出仅在行首或空白后触发；修复手机 `visualViewport` 滚动时反复强拉回底及弹层顶部裁切；`chat-view.js` 补全 `rAF`/节流清理、完成后保留上滑滚动位置与用户展开的工具步骤条、发送连点防重锁与环状 SVG 原位属性更新；
@@ -75,7 +75,7 @@
 | `client/ide-view.js` | Phase 4 IDE 双视图（手机顶部标签 `对话 \| 文件 \| Diff \| 检查点` 保持对话常驻；宽屏经典三栏：源码/TW只读文件树 + 编辑器/Diff/检查点时光机 + 实时对话） |
 | `client/home-view.js` | Antigravity 极简首页（无框细线入口、`项目列表 ∨` 分组会话树与蓝晕圆点/`···` 菜单、底部双层大圆角输入盒含上传附件/思考档位/读写权限盾/箭头发送键） |
 | `client/onboarding.js` | 0 状态 3 步引导（步骤 1 含 4 环境一键命令 + 分步状态诊断卡片 + `--check` 自检提示；步骤 2 接入一键 0 Token 纯 JS 官方 TW 拉取及失败兜底清单开关） |
-| `client/settings-panel.js` + `client/settings/*` | 分组折叠 + 二级/三级菜单设置（已按 `dom-helpers` / `api-pages` / `presets-tw-pages` / `subagent-search-page` / `agent-ui-storage-pages` 拆分，含自定义写卡附加指令与内置 CCV3 兜底清单折叠区、`web_search` 单通道 `authMode`、5 档 `AUTO..xhigh` 思考参数、日间/夜间主题、双导出分家与防误伤卸载引导） |
+| `client/settings-panel.js` + `client/settings/*` | 分组折叠 + 二级/三级菜单设置（已按 `dom-helpers` / `api-pages` / `presets-tw-pages` / `subagent-search-page` / `agent-ui-storage-pages` 拆分，含自定义写卡附加指令与内置 CCV3 兜底清单折叠区、`web_search` 单通道 `authMode`、6 档 `AUTO..xhigh/max` 思考参数、日间/夜间主题、双导出分家与防误伤卸载引导） |
 | `client/workbench.js` | 总控路由（`onboarding/home/library/chat/ide/diff/settings`）、宽屏可折叠 AGY 侧栏、挂载/清理被动错误监听 |
 | `server/net-guard.mjs` | 服务端统一 SSRF 防护与 `safeFetch` 包装器（云元数据/链路本地/IPv4-mapped IPv6 无条件拦截、异步 DNS 全记录校验、3 跳手动重定向跨源剥离鉴权头、`LCA_SSRF_POLICY` 分级与 `LCA_PROXY_ALLOWLIST` 白名单） |
 | `server/tw-updater.mjs` + `server/routes/tw.mjs` | 纯 JS 异步 `.tar.gz` 官方 TW 拉取与双轨更新器（流式 `createGunzip` + POSIX ustar/PAX/GNU LongName、符号链接与路径穿越拦截、`AGENTS.md` 标记区合并、`.tw-backup` 与 `check-client.mjs` 自检自动回滚、`tw-staging/` 隔离暂存） |
@@ -142,9 +142,9 @@
 4. **✅ 底栏「模型选择器」→ 酒馆通道（ST）模型列表只读拉取与局部覆写**
    - [x] **酒馆通道模型列表读取与局部覆写**：在 [client/st-bridge.js](./client/st-bridge.js) 新增只读 `listStChannelModels()` 与同源 `fetchStChannelModels()`（严禁修改 ST 全局配置），在 [client/storage.js](./client/storage.js) + `buildStGeneratePayload` + [client/llm-dispatcher.js](./client/llm-dispatcher.js) + [client/agent-runner.js](./client/agent-runner.js) 接入可选 `stModelOverride`（留空跟随酒馆、非空仅作用于本插件请求），并在首页与对话底栏模型菜单支持直接筛选、拉取、局部覆写与恢复跟随。
 
-5. **✅ 底栏「思考档位」→ `xhigh` 跨厂商参数映射、自定义通道 Claude 4.7+ 守卫与 400 降级提示**
-   - [x] **多厂商思考参数适配与守卫**：在 [shared/constants.js](./shared/constants.js)、[client/st-bridge.js](./client/st-bridge.js) 与 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 补齐 OpenAI（`reasoning_effort`）、Anthropic（`thinking.budget_tokens` + `max_tokens` 边界保护）、Gemini（Gemini 2.5 `thinkingConfig.thinkingBudget` / Gemini 3 `thinkingConfig.thinkingLevel`）参数映射，`AUTO` 留空绝不写入请求体；代理端同步补齐 Claude 4.7+ 采样守卫与旧代理不识别 `thinking`/`thinkingConfig` 的无感重试。
-   - [x] **`xhigh` 兼容性与降级提示**：在 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 与 [client/llm-dispatcher.js](./client/llm-dispatcher.js) 识别旧反代对 `xhigh` 返回的 HTTP 400，输出脱敏后的清晰中文降级提示与结构化错误码 `REASONING_XHIGH_UNSUPPORTED`，并在 [client/chat-view.js](./client/chat-view.js) 提供「一键降级为 high / 切换 AUTO」快捷按钮（真机 ST 1.19+ 透传行为随第 4 节真机终验一并复核）。
+5. **✅ 底栏「思考档位」→ `xhigh` / `max` 跨厂商参数映射、自定义通道 Claude 4.7+ 守卫与 400 双向降级提示**
+   - [x] **6 档多厂商思考参数适配与守卫**：在 [shared/constants.js](./shared/constants.js)、[client/st-bridge.js](./client/st-bridge.js) 与 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 补齐 `AUTO` / `low` / `medium` / `high` / `xhigh` / `max` 共 6 档，并映射到 OpenAI（`reasoning_effort`）、Anthropic（`thinking.budget_tokens`：2K/8K/16K/32K/64K + `max_tokens` 边界保护）、Gemini（Gemini 2.5 Pro 最高 32768 / Flash 钳位 24576 `thinkingConfig.thinkingBudget`，Gemini 3 `thinkingConfig.thinkingLevel`）；`AUTO` 留空绝不写入请求体，配置值统一小写归一化；代理端同步补齐 Claude 4.7+ 采样守卫与旧代理不识别 `thinking`/`thinkingConfig` 的无感重试。
+   - [x] **`xhigh` / `max` 兼容性与双向降级提示**：新增 `formatReasoningEffortUnsupportedHint`（保留 `formatXhighUnsupportedHint` 向后兼容别名），在 [server/llm-proxy.mjs](./server/llm-proxy.mjs) 与 [client/llm-dispatcher.js](./client/llm-dispatcher.js) 识别上游对 `xhigh` 或 `max` 返回的 HTTP 400，输出脱敏后的清晰中文降级提示与结构化错误码（`REASONING_XHIGH_UNSUPPORTED` / `REASONING_MAX_UNSUPPORTED`、`suggestedReasoningEffort: 'high'`、`alternateReasoningEffort: 'max' | 'xhigh'`），并在 [client/chat-view.js](./client/chat-view.js) 提供「一键降级为 high / 改试 max(或 xhigh) / 切换为 AUTO 默认」快捷按钮（真机 ST 1.19+ 透传行为随第 4 节真机终验一并复核）。
 
 6. **✅ 底栏「环状上下文查看器」→ 上游真实 `usage` 精确回传与自动窗口上限**
    - [x] **上游真实 `usage` 采集与会话落盘**：[server/llm-proxy.mjs](./server/llm-proxy.mjs) 安全附带 `stream_options: { include_usage: true }`（若旧反代返回 HTTP 400 自动剔除重试）并在流末回传真实 `usage`；[client/llm-dispatcher.js](./client/llm-dispatcher.js) 统一解析 OpenAI `usage` / Anthropic `message_start`+`message_delta` / Gemini `usageMetadata`，经 [client/agent-runner.js](./client/agent-runner.js) 与 [server/session-store.mjs](./server/session-store.mjs) 持久化 `lastUsage`，[client/context-meter.js](./client/context-meter.js) 优先展示真实 `prompt`/`completion`/`total` 用量（叠加当前草稿与附件增量），无 `usage` 时平滑回退字符估算。

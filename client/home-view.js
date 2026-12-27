@@ -70,8 +70,8 @@ function getReasoningShortLabel(effort) {
  * - Bottom double-layer soft floating input box with:
  *   - `+` (Upload local text attachment / Open @ mentions)
  *   - Single-line Model scheme trigger
- *   - 5-tier Reasoning Effort selector (AUTO / low / medium / high / xhigh)
- *   - Shield Permission Mode selector (workspace_auto / strict)
+ *   - 6-tier Reasoning Effort selector (AUTO / low / medium / high / xhigh / max)
+ *   - Shield Permission Mode selector (workspace_auto / strict / read_only)
  *   - Solid black circular white-arrow Send button (Enter = newline only; send via button click!)
  */
 export function createHomeView(container, {

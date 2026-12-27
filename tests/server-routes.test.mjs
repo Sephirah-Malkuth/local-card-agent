@@ -823,6 +823,12 @@ test('P1-5 & P1-6 backend proxy: Claude 4.7+ guard, Gemini thinkingConfig, strea
         return;
       }
 
+      if (req.url === '/reject-max/chat/completions') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid reasoning_effort: max (sk-secret-max-8888)' } }));
+        return;
+      }
+
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'ok' } }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 900, completion_tokens: 120, total_tokens: 1020 } })}\n\n`);
@@ -918,6 +924,72 @@ test('P1-5 & P1-6 backend proxy: Claude 4.7+ guard, Gemini thinkingConfig, strea
   const errEv = errEvents.find((e) => e.type === 'error');
   assert.equal(errEv.code, 'REASONING_XHIGH_UNSUPPORTED');
   assert.equal(errEv.suggestedReasoningEffort, 'high');
+  assert.equal(errEv.alternateReasoningEffort, 'max');
+  assert.equal(errEv.failedReasoningEffort, 'xhigh');
   assert.ok(errEv.error.includes('xhigh') && errEv.error.includes('high'));
   assert.ok(!errEv.error.includes('sk-secret-leak-9999'), 'API key MUST be redacted in xhigh 400 error');
+
+  // 5. max reasoning effort mapping (Claude 65536 + Gemini 2.5 Pro 32768 / Flash 24576) & 400 rejection hint
+  const beforeMaxCount = captured.length;
+  await mock.dispatch({
+    method: 'POST',
+    url: '/llm/stream',
+    user: userA,
+    body: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'claude-opus-4-7',
+      reasoningEffort: 'max',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(captured[beforeMaxCount].body.reasoning_effort, 'max');
+  assert.deepEqual(captured[beforeMaxCount].body.thinking, { type: 'enabled', budget_tokens: 65536 });
+
+  await mock.dispatch({
+    method: 'POST',
+    url: '/llm/stream',
+    user: userA,
+    body: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'gemini-2.5-pro',
+      reasoningEffort: 'max',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.equal(captured[beforeMaxCount + 1].body.reasoning_effort, 'max');
+  assert.deepEqual(captured[beforeMaxCount + 1].body.thinkingConfig, { thinkingBudget: 32768 });
+
+  await mock.dispatch({
+    method: 'POST',
+    url: '/llm/stream',
+    user: userA,
+    body: {
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      model: 'gemini-2.5-flash',
+      reasoningEffort: 'max',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  assert.deepEqual(captured[beforeMaxCount + 2].body.thinkingConfig, { thinkingBudget: 24576 });
+
+  const maxErrRes = await mock.dispatch({
+    method: 'POST',
+    url: '/llm/stream',
+    user: userA,
+    body: {
+      baseUrl: `http://127.0.0.1:${port}/reject-max`,
+      apiKey: 'sk-secret-max-8888',
+      model: 'gpt-5',
+      reasoningEffort: 'max',
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+  });
+  const maxErrEvents = maxErrRes.chunks.join('').split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => JSON.parse(l.slice(5)));
+  const maxErrEv = maxErrEvents.find((e) => e.type === 'error');
+  assert.equal(maxErrEv.code, 'REASONING_MAX_UNSUPPORTED');
+  assert.equal(maxErrEv.suggestedReasoningEffort, 'high');
+  assert.equal(maxErrEv.alternateReasoningEffort, 'xhigh');
+  assert.equal(maxErrEv.failedReasoningEffort, 'max');
+  assert.ok(maxErrEv.error.includes('max') && maxErrEv.error.includes('xhigh') && maxErrEv.error.includes('high'));
+  assert.ok(!maxErrEv.error.includes('sk-secret-max-8888'), 'API key MUST be redacted in max 400 error');
 });

@@ -1,71 +1,212 @@
 # 本地Agent写卡器 (`local-card-agent`)
 
-寄生在 **SillyTavern 1.19+** 内部的 Mobile-First 自研 Agent 写卡工作室（`v0.4.0` · 全阶段代码端收官）。
+> 运行在 **SillyTavern 1.19+** 内部的 Mobile-First Agent 写卡工作室。无需启动额外后台进程，在酒馆内直接完成角色卡拆包、多轮协作改写、正则测试、红绿 Diff 审阅、版本回滚与原地热回写。
 
-- **单一纯净架构**：ST 1.19+ 原生 UI Extension + 全异步多用户隔离 ST `Server Plugin`（零额外后台进程、零重型 npm 依赖、零同步阻塞 I/O）。
-- **AGY 风格 Mobile-First 工作台（纯对话 ↔ IDE 双视图）**：引导完成后默认直达首页（状态与快捷续接 + 卡库/写卡对话/TW 工作区/设置 2×2 入口 + 可折叠/可归档/可重命名/可删除跨工作区会话管理）；支持一键切换 **纯对话 ↔ IDE 双视图**（手机顶部标签 `对话 | 文件 | Diff | 检查点`，宽屏三栏 + 源码编辑 + 检查点时光机）；设置面板采用折叠分组 + 二级/三级菜单收纳；对话输入栏保持极简（仅输入框 + `@` 激活 + 发送/停止）。
-- **兼容态主管道 + 多方案 API + 主/子代理多模型池**：默认经浏览器 `window.fetch('/api/backends/chat-completions/generate')` 复用酒馆同款 API，天然穿透静态预设破限条目与已装 `window.fetch` 拦截类破限/上下文接管插件；支持保存/复制/切换多套自定义独立 API 方案、一键拉取上游 `/models` 并搜索点选、6 项三级折叠空默认推理参数（留空绝不发送）；支持子代理三模式配置（跟随主模型 / 固定方案 / 多模型池自主择优），硬限嵌套深度 1 + 并发限流 + `AbortController` 级联熔断；**绝不调用酒馆主聊天 `Generate()` / `saveChat()` / `substituteParams()`，主聊天 100% 零楼层污染**。
-- **纯血 TW 纯 JS 异步拉取与双轨更新**：零内嵌 TW 原文件，无需 `git`/`tar` 命令行，纯 Node.js 异步流式解包直连 `LiarMTTT/TavernWeave`：支持 **轨道 1（默认 0 Token 直接拉取更新，含 `.tw-backup` 备份、`AGENTS.md` 用户区保留与 `check-client.mjs` 自检自动回滚）** 与 **轨道 2（Agent 智能更新，弹窗醒目提示耗 Token 并隔离暂存发起迁移会话）**。
-- **卡库全闭环 + 纯 Node PNG 兜底 + 懒加载 Diff + 原地热回写免 F5**：内置纯异步 Node.js PNG `chara`/`ccv3` 读写与结构校验（手机 Termux 无 `python3` 亦可完整拆包、校验与回写）；支持「酒馆已有卡入库（永久只读 `.backups/original.png` + 自动合并绑定外部独立世界书）」与「从零新建 CCV3 空白卡」双起点；单卡滚动最多 10 个检查点 + 一键时光倒流；改动汇总默认折叠，点单文件懒加载红绿 Diff（>50KB/1500 行自动 ±5 行上下文折叠）；外部手改冲突弹窗三选一，常规回写原地覆盖零副本并即时刷新 ST 内存缓存免 F5。
-- **零平时负载前端体检 + 完整 `@` 快捷激活 + 默认关闭的自配搜索**：平时仅挂 2 个轻量被动错误监听（30 条环形缓冲、零 `MutationObserver`、零平时 DOM 扫描），`@` 菜单支持 `@选文件`、`@最近试玩`、`@前端报错`（按需单次视口快照）、`@当前世界书`、`@MVU状态`（全部严格只读并附 Token 估算）；联网搜索 `web_search` 默认关闭（关闭时不暴露工具、零搜索出网），开启后用户自配 `URL + API Key` 且 Key 严守仅存浏览器本地。
+`SillyTavern 1.19+` · `Node.js（零额外 npm 依赖）` · `v0.4.0` · `PolyForm Noncommercial License 1.0.0`
 
 ---
 
-## 安装与启用（一次配置，日常只需启动酒馆）
+## 为什么做它
 
-### 1. 安装前端 UI 扩展
-在 SillyTavern 中打开 **扩展（Extensions）→ 安装扩展（Install Extension）**，填入本仓库地址完成安装。
+用 AI 写卡或改卡，通常面临三类痛点：在聊天窗口里来回复制粘贴容易污染主聊天、改坏世界书或 PNG 元数据；使用外部 CLI/Python 工具链在手机（Termux）或云酒馆环境门槛高；改动缺少对比与版本保护，一旦改崩难以恢复。
 
-### 2. 启用内置 `Server Plugin`（仅需执行一次）
-在你的 SillyTavern 根目录（包含 `config.yaml` 与 `server.js` 的目录）运行下面一行命令（自动双路径探测 `data/*/extensions/` 与 `public/scripts/extensions/third-party/`，写入纯 ESM 加载垫片并自动备份 `config.yaml` 后开启 `enableServerPlugins: true`）：
+**本地Agent写卡器**以「ST 原生前端扩展 + 内置异步 `Server Plugin`」的单一纯净形态寄生在 SillyTavern 内部：
 
+- **零额外后台与依赖**：一次启用后端垫片后，日常只需正常启动 SillyTavern；手机 Termux 不装 `python3` 也能用内置纯 Node.js 引擎完整读写 PNG 角色卡。
+- **零主聊天污染**：复用酒馆同款 API 时天然穿透破限预设与 `window.fetch` 拦截类增强插件，但绝不调用酒馆主聊天 `Generate()` / `saveChat()` / `substituteParams()`。
+- **工程化且完全可逆**：已有卡入库自动保留永久只读原卡备份，支持单卡 10 步检查点时光机、按文件懒加载红绿 Diff、冲突三选一弹窗与原地热回写免 F5。
+- **Mobile-First 全端体验**：浅色 / 深色双主题完全样式隔离（不与酒馆皮肤串色），手机端支持顶部分段视图切换，宽屏自动展开三栏 IDE。
+
+---
+
+## 环境要求
+
+| 组件 | 要求 | 说明 |
+| :--- | :--- | :--- |
+| **SillyTavern** | `1.19.0+` | 需由实例所有者或管理员允许启用 `Server Plugin` |
+| **Node.js** | 随酒馆自带 | 全异步原生 ESM，**零 `npm install` 额外依赖** |
+| **Python 3** | 可选 | 不安装亦可完整拆包、校验、编辑与热回写 PNG 角色卡；仅在需运行官方完整 `tw_card.py` 工具链时按需安装（如 Termux 执行 `pkg install python`） |
+
+---
+
+## 快速开始
+
+### 第 1 步：安装前端扩展
+
+在 SillyTavern 界面打开 **扩展（Extensions）→ 安装扩展（Install Extension）**，填入本仓库地址完成安装：
+
+```text
+https://github.com/Sephirah-Malkuth/local-card-agent
+```
+
+### 第 2 步：启用内置后端（`Server Plugin`，仅需一次）
+
+在 **SillyTavern 根目录**（包含 `config.yaml` 与 `server.js` 的目录）按你的运行环境执行对应命令。脚本会自动探测扩展路径、在 `plugins/local-card-agent/index.mjs` 生成轻量化 ESM 加载垫片、备份 `config.yaml` 并开启 `enableServerPlugins: true`：
+
+**Linux / macOS**
 ```bash
 f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
 ```
 
-完成后**重启一次 SillyTavern** 即可。此后在手机 Termux 或云酒馆中正常启动酒馆即可直接使用，无需再启动任何额外后台程序（手机 Termux 如需额外运行完整 Python `tw_card.py` 工具链，可选执行 `pkg install python`，不装亦可直接使用内置纯 Node.js PNG 拆包、校验与热回写兜底）。
+**手机 Termux**
+```bash
+cd ~/SillyTavern && f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请确认 SillyTavern 目录路径"
+```
 
-### 3. 彻底卸载与缓存擦除（防误伤设计）
-本插件提供专用防误伤卸载工具 `scripts/uninstall.mjs`，支持一键清除 **前端扩展本体 + 后端 `Server Plugin` 垫片 + 用户工作区与运行时缓存（`data/<user>/local-card-agent/`）+ `settings.json` 残留配置键**，同时采用多重指纹校验、符号链接保护与路径锁定，**绝不触碰酒馆原角色卡（`characters/`）、世界书（`worlds/`）、聊天记录（`chats/`）、`secrets.json`、其他插件与 `config.yaml`**。
+**Windows（PowerShell）**
+```powershell
+$f = Get-ChildItem -Path data, public\scripts\extensions -Recurse -Depth 6 -Filter enable-server-plugin.mjs -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($f) { node $f } else { Write-Host "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录" }
+```
 
-1. **先擦除浏览器本地数据**（卸载前可选）：在插件「设置面板 → 彻底卸载与缓存擦除」点击 **「擦除本机浏览器缓存与密钥」**（或在 ST 扩展管理点击 `Clean extension data`）。
+<details>
+<summary>Docker 容器环境命令</summary>
+
+将 `<容器名>` 替换为实际容器名（请确保 `config.yaml` 与 `plugins/` 目录已挂载持久化卷），执行后重启容器：
+
+```bash
+docker exec -it <容器名> sh -c 'f=$(find data public/scripts/extensions -maxdepth 6 -path "*/local-card-agent/scripts/enable-server-plugin.mjs" 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本"'
+docker restart <容器名>
+```
+
+</details>
+
+> [!IMPORTANT]
+> 执行完成后**必须重启一次 SillyTavern** 才会加载后端插件。此后日常只需正常启动酒馆，无需运行任何额外程序。
+
+### 第 3 步：打开工作台并完成引导
+
+重启酒馆后，可通过任一入口呼出写卡工作台：**顶栏魔杖图标**、**可拖动吸边悬浮球（`LCA`）**、**扩展菜单**或 **扩展设置抽屉**。首次打开将进入 3 步引导：
+
+1. **后端连通自检**：验证 `Server Plugin` 状态与纯 Node PNG 兜底状态（异常时展示分步排错指引）。
+2. **接入写卡规范**：一键 0 Token 拉取官方 TavernWeave 工作区；若暂时无网络访问 GitHub，也可一键启用内置轻量 CCV3 兜底清单直接开写。
+3. **选择模型与破限预设**：默认直接复用酒馆当前 API，也可在设置中配置多套独立自定义 API 方案。
+
+> [!TIP]
+> **预设勾选提醒**：如果你启用了酒馆预设，请在插件「设置 → 预设破限条目」中**仅勾选破限相关条目**（支持按名称筛选、全选与全不选），**不要勾选写作 / 角色扮演（RP）类条目**，避免串戏与浪费 Token。
+>
+> 像双马尾等基于 `window.fetch` 拦截上下文的破限或增强插件，在「复用酒馆同款 API」模式下会自动穿透生效，无需在本插件中重复配置；本插件也无需切换酒馆预设。
+
+---
+
+## 核心功能
+
+### 1. 工作台与交互体验
+
+- **纯对话 ↔ IDE 双视图**：一键切换两种工作形态——手机窄屏提供顶部 `对话 | 文件 | Diff | 检查点` 分段标签并保持对话常驻；宽屏展开三栏 IDE（文件树 + 源码编辑/Diff/时光机 + 实时对话）。
+- **多形态窗口与主题隔离**：支持全屏 / 侧边抽屉 / 悬浮窗切换，内置浅色 / 深色双主题且 CSS 严格限定在 `.lca-shell` 作用域内，绝不串色或污染宿主样式。
+- **完整 `@` 只读快捷引用**：支持 `@选文件`、`@最近试玩`、`@前端报错`、`@当前世界书`、`@MVU状态`，全部只读并实时显示 Token 估算；前端体检仅在触发时单次扫描最近视口，平时零 DOM 扫描、零 `MutationObserver`。
+- **多模态与资产直传**：支持上传本地文本附件与图片（PNG/JPG/WebP 自动校验压图），并支持在沙箱约束下直接替换角色卡自定义封面或上传 `src/assets/` 资产。
+- **3 档工具读写权限**：底栏一键切换 **工作区自动放行** / **严格确认模式**（每次写改弹窗确认并支持中途停止） / **纯只读问答**（屏蔽所有写入与执行工具）。
+
+### 2. 角色卡与世界书全闭环
+
+- **双起点建卡与改卡**：
+  - **酒馆已有卡入库**：自动拆包至隔离工作区，保留永久只读原卡备份（`.backups/original.png`），并自动合并角色卡绑定的外部独立世界书。
+  - **从零新建空卡**：一键生成标准 CCV3 空白角色卡骨架。
+- **纯异步 Node.js PNG 与世界书编解码**：原生支持 PNG `tEXt`、`iTXt`（含压缩）与 `zTXt` 流式限长解压（防解压炸弹），完整实现 SillyTavern 世界书 `0–7` 位置枚举的无损双向映射。
+- **懒加载红绿 Diff 与检查点时光机**：改动汇总默认折叠，点击单文件按需计算精确 Myers Diff（大文件自动 ±5 行上下文折叠，二进制资产免乱码）；每张卡滚动保留最多 10 个检查点，可随时一键时光倒流或还原至永久原卡。
+- **原地热回写免 F5**：确认应用后原地覆盖酒馆角色卡与绑定世界书，绝不产生 `角色A (1)` 副本，并即时刷新 ST 内存缓存；若检测到你在酒馆侧手动修改过该卡，会弹出三选一冲突解决窗口。
+
+### 3. 模型管道与 Agent 能力
+
+- **双通道与多方案管理**：支持「复用酒馆同款 API（可选仅针对本插件局部覆写模型，不动 ST 全局配置）」与「自定义独立 API 方案（多方案保存/复制/切换、一键拉取 `/models`、6 项留空不发送的推理参数）」。
+- **多厂商思考档位**：输入栏支持 `AUTO`（默认不发送）与 `low` / `medium` / `high` / `xhigh` / `max` 共 6 档切换，自动适配 OpenAI、Anthropic 与 Gemini 参数格式（含 Gemini Flash 预算上限与 `maxTokens` 边界保护），并在上游不兼容 `xhigh` 或 `max` 时提供「降级为 `high` / 互切 `xhigh`↔`max` / 切回 `AUTO`」快捷入口。
+- **精准上下文监控与自动压缩**：优先采用上游真实 `usage` 统计并自动识别常见模型上下文上限；对话达到 72% 占比时自动零 Token 折叠历史只读工具输出，达到 85% 或上游超限时自动归档历史至 `.sessions/` 并生成摘要继续对话。
+- **主 / 子代理协作池**：支持跟随主模型 / 固定方案 / 多模型池自主择优三种模式，硬限嵌套深度 1、统一并发限流并支持 `AbortController` 一键级联熔断。
+- **沙盒正则测试与可选联网搜索**：
+  - 内置只读 `test_regex` 工具，在独立 Web Worker 中以 1000ms 硬超时安全测试酒馆正则脚本（受 CSP 限制时严禁回退主线程）。
+  - 联网搜索 `web_search` **默认关闭**（关闭时不暴露工具、零搜索出网）；开启后由用户自配搜索引擎 `URL + API Key`，支持 `bearer` / `x-api-key` / `body` 单通道鉴权。
+
+### 4. TavernWeave 生态集成
+
+- **零内嵌纯 JS 异步拉取**：仓库内不含任何 TavernWeave 原文件，无需安装 `git` 或 `tar`，由后端纯 Node.js 流式异步解包直连官方 `LiarMTTT/TavernWeave` 仓库。
+- **双轨更新机制**：
+  - **轨道 1 · 直接拉取更新（默认，0 Token）**：自动创建 `.tw-backup` 备份、保留 `AGENTS.md` 用户自定义区块，并在自检异常时自动回滚。
+  - **轨道 2 · Agent 智能更新**：弹窗醒目提示消耗 Token，先拉取至隔离暂存区再由 Agent 协助合并迁移。
+- **自定义附加指令与兜底清单**：支持在设置中编写个人写卡附加指令（上限 8000 字），并提供 100% 原创轻量 CCV3 兜底清单（安装官方 TW 后自动退让）。
+
+---
+
+## 安全、隐私与联网边界
+
+1. **沙箱与多用户隔离**：后端严禁开放通用 Shell（`bash`），所有文件、检查点、归档与脚本操作均严格限制在当前登录账号（`req.user.directories.root`）的隔离工作区白名单内，且服务端全链路异步非阻塞。
+2. **API Key 仅存浏览器本地**：所有自定义模型与联网搜索 API Key 仅保存于当前浏览器 `localStorage`（`local-card-agent:secrets:v1`），严禁写入 `settings.json`。经由 `Server Plugin` 代理转发以绕过 CORS 时，Key 仅在当次请求内存中透传、用完即弃、错误脱敏、零落盘、零日志。
+3. **零遥测与最小联网范围**：插件不存在任何遥测、统计埋点或后台静默上传。对外请求仅限于用户主动触发的 4 类操作：① ST 扩展更新；② 手动拉取/更新官方 TavernWeave；③ 模型推理与 `/models` 拉取；④ 主动开启并自配的联网搜索。
+4. **SSRF 防护（实例管理员可配置）**：后端代理默认无条件拦截云元数据地址（如 `169.254.169.254`、`fd00:ec2::254` 等）、链路本地地址与 IPv4-mapped IPv6，并限制重定向最多 3 跳且跨源自动剥离敏感鉴权头。管理员可通过环境变量进一步收紧策略：
+   - `LCA_SSRF_POLICY`：`allow_private`（默认，允许局域网反代与本机服务）/ `allow_loopback`（仅允许公网与本机回环）/ `strict`（仅允许公网，适合公开多用户云酒馆）
+   - `LCA_PROXY_ALLOWLIST`：逗号或空格分隔的额外放行主机/CIDR 白名单（如 `*.internal.example,10.0.0.0/24`）
+5. **双导出彻底分家**：
+   - **本地配置备份**：用于换设备手动迁移，可由用户显式勾选是否包含本机 API Key，全程本地零上传。
+   - **开发排错诊断**：用于在手机无 F12 环境下反馈 Bug，支持一键复制 Markdown 或下载报告，**永久强制脱敏**（绝不含 API Key、Token、角色卡正文、对话内容、自定义附加指令与破限原文）。
+
+---
+
+## 日常维护：更新、诊断与卸载
+
+### 更新插件
+
+在 SillyTavern **扩展 → 管理扩展** 中直接点击更新即可。由于后端垫片直接指向扩展目录内的 `server/index.mjs`，日常更新无需重跑启用脚本；若更新涉及 `server/` 后端代码，重启一次酒馆即可生效。
+
+### 只读环境自检（`--check`）
+
+如果遇到 `HTTP 404` 或后端未连接，可在 SillyTavern 根目录执行只读诊断命令检查 `config.yaml`、扩展目录与垫片状态：
+
+```bash
+f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --check || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
+```
+
+### 彻底卸载与缓存擦除（防误伤）
+
+本插件提供专用卸载脚本 [`scripts/uninstall.mjs`](./scripts/uninstall.mjs)，采用三重指纹校验、符号链接保护与路径边界锁定，**绝不触碰酒馆原角色卡（`characters/`）、世界书（`worlds/`）、聊天记录（`chats/`）、`secrets.json`、其他插件与 `config.yaml`**。
+
+1. **可选：先擦除浏览器本地数据**：在插件「设置 → 彻底卸载与缓存擦除」点击 **「擦除本机浏览器缓存与密钥」**（或在 ST 扩展管理点击 `Clean extension data`）。
 2. **预览将要清理的路径（安全零删除）**：
    ```bash
    f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --dry-run || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
-3. **一键彻底卸载**（完成后重启一次酒馆即可）：
+3. **执行一键彻底卸载**（完成后重启一次酒馆即可）：
    ```bash
    f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/uninstall.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --yes || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
-   - 如需卸载插件本体但**保留写卡源码工作区**：追加 `--keep-workspaces`；
-   - 多用户云酒馆只卸载某个账号：追加 `--user <handle>`；
-   - 若仅临时停用后端垫片而不删插件：
-     ```bash
-     f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --disable || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
-     ```
+
+<details>
+<summary>更多卸载与停用参数</summary>
+
+- **保留写卡源码工作区，仅删除插件本体与后端垫片**：在上述命令后追加 `--keep-workspaces`
+- **多用户云酒馆仅卸载指定账号**：追加 `--user <handle>`
+- **指定 SillyTavern 根目录**：追加 `--st-root <目录路径>`
+- **仅临时停用后端垫片（不删除插件与数据）**：
+  ```bash
+  f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --disable || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
+  ```
+
+</details>
 
 ---
 
-## 预设勾选提醒
+## 项目结构与测试
 
-> 如果你启用了酒馆预设，**请在插件「设置面板 → 预设破限条目」内只勾选破限相关条目（支持按名称筛选、全选与全不选），不要勾选写作 / 角色扮演（RP）类条目**，避免串戏与浪费 Token。
->
-> **兼容说明**：像双马尾等基于 `window.fetch` 拦截上下文的破限或增强插件，在「复用酒馆同款 API」时会自动穿透生效，无需在插件设置里额外列举或勾选（如需停用，直接在酒馆原插件中关闭即可）。本插件无需切换酒馆预设，也绝不会污染当前角色聊天记录。
+```text
+local-card-agent/
+├── manifest.json             # SillyTavern 1.19+ 扩展清单与生命周期钩子
+├── index.js                  # 前端扩展单例入口
+├── style.css                 # .lca-shell 作用域隔离的浅色/深色双主题样式
+├── shared/                   # 前后端共享常量、配额与防碰撞工具协议
+├── client/                   # 工作台 UI、对话/IDE/卡库/Diff/设置、Agent 引擎、上下文压缩与沙盒正则测试
+├── server/                   # 异步多用户隔离 Server Plugin（路由、PNG/世界书编解码、检查点、TW 拉取、SSRF 代理）
+├── scripts/                  # Server Plugin 启用/自检脚本与防误伤卸载脚本
+└── tests/                    # Node 原生 node:test 自动化测试与架构红线审计套件
+```
 
----
+运行全套自动化测试（需 Node.js 18+，无需安装任何依赖）：
 
-## 安全与联网边界声明
-
-1. **安全说明**：本插件包含 ST `Server Plugin`（Node.js 服务端扩展，仅应由实例所有者或管理员启用）。后端严禁开放通用 Shell（`bash`），所有文件、归档与脚本操作均严格限制在当前登录账号（`req.user.directories.root`）的隔离工作区白名单内，且全链路异步非阻塞。
-2. **严格零额外联网 / 零上传**：插件内不存在任何遥测、统计埋点或后台自动上传。对外网络请求严格仅限用户主动触发的 4 类：① ST 原生插件更新；② 用户手动触发的官方 TavernWeave 工作区拉取/更新；③ 用户主动发起的模型推理与模型列表拉取；④ 用户在设置中**主动开启并自配 `URL + API Key`** 的可选联网搜索（默认关闭）。
-3. **API Key 零服务端落盘**：所有自定义模型 API Key 与可选联网搜索 API Key 严格仅保存在当前浏览器 `localStorage`（`local-card-agent:secrets:v1`）。经由 `Server Plugin` 转发以绕过 CORS 时，Key 仅在当次请求内存中透传、用完即弃、错误脱敏、绝不写盘、绝不记录日志。
-4. **双导出分家（配置备份 vs 排错诊断）**：
-   - **本地配置备份导出**：用于换设备迁移配置（可由用户显式勾选是否包含本机 API Key，零联网同步）。
-   - **开发排错诊断导出**：用于在手机无 F12 环境下向开发者反馈插件 Bug，一键复制 Markdown 或下载 `.md`/`.json`，**永久强制脱敏**（绝不含 API Key、Token、角色卡正文、对话内容与破限原文）。
+```bash
+node --test tests/*.test.mjs
+```
 
 ---
 
 ## 开源协议与致谢
 
-- 本项目原创代码采用 **PolyForm Noncommercial License 1.0.0**（非商业开源许可，禁止商业整合包倒卖），详见 [LICENSE](./LICENSE)。
-- 写卡工作流规范面向纯血 **TavernWeave（`LiarMTTT/TavernWeave`）** 生态设计；本仓库**零内嵌**任何 TavernWeave 原文件，工作区规则与工具由用户在插件内直连官方仓库按需拉取，并遵守 TavernWeave 非商业开源许可。
+- 本项目原创代码采用 **PolyForm Noncommercial License 1.0.0**（非商业开源许可，禁止商业整合包倒卖），完整条款见 [LICENSE](./LICENSE)。
+- 写卡工作流规范面向 [**TavernWeave (`LiarMTTT/TavernWeave`)**](https://github.com/LiarMTTT/TavernWeave) 生态设计。本仓库**零内嵌**任何 TavernWeave 原文件，工作区规则与工具由用户在插件内按需直连官方仓库拉取，并请遵守 TavernWeave 的非商业开源许可。

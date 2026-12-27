@@ -487,7 +487,7 @@ test('ST compatible & Custom API dispatchers strictly omit empty inference param
   assert.equal(Object.prototype.hasOwnProperty.call(customCaptured[1], 'topP'), false);
 });
 
-test('UI redesign storage & helpers: light default theme, 5-tier AUTO..xhigh reasoning effort, and local text attachment reader', async (t) => {
+test('UI redesign storage & helpers: light default theme, 6-tier AUTO..xhigh/max reasoning effort, and local text attachment reader', async (t) => {
   const prevST = globalThis.SillyTavern;
   const prevLS = globalThis.localStorage;
   const lsMap = new Map();
@@ -525,10 +525,10 @@ test('UI redesign storage & helpers: light default theme, 5-tier AUTO..xhigh rea
   importLocalConfigBundle(exported);
   assert.equal(getSettings().theme, THEME_MODES.DARK);
 
-  // 2. 5-tier reasoning effort options: AUTO ('') + low/medium/high/xhigh
+  // 2. 6-tier reasoning effort options: AUTO ('') + low/medium/high/xhigh/max
   assert.deepEqual(
     REASONING_EFFORT_OPTIONS.map((o) => o.value),
-    ['', 'low', 'medium', 'high', 'xhigh'],
+    ['', 'low', 'medium', 'high', 'xhigh', 'max'],
   );
   assert.equal(getActiveReasoningEffort(), '');
   const autoPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], getSettings().stParams);
@@ -538,6 +538,11 @@ test('UI redesign storage & helpers: light default theme, 5-tier AUTO..xhigh rea
   assert.equal(getActiveReasoningEffort(), 'xhigh');
   const xhighPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], getSettings().stParams);
   assert.equal(xhighPayload.reasoning_effort, 'xhigh');
+
+  setActiveReasoningEffort('MAX');
+  assert.equal(getActiveReasoningEffort(), 'max');
+  const maxPayload = buildStGeneratePayload([{ role: 'user', content: 'hi' }], getSettings().stParams);
+  assert.equal(maxPayload.reasoning_effort, 'max');
 
   // 3. Local attachment upload helper accepts text/markdown/json AND valid PNG/JPG/WebP images, while rejecting invalid binaries
   const okText = await readLocalFileAsAttachment({
@@ -750,14 +755,14 @@ test('P1-4 ST channel read-only model list & local stModelOverride NEVER mutate 
   assert.equal(followPayload.model, 'gpt-4o');
 });
 
-test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HTTP 400 downgrade hint', async (t) => {
+test('P1-5 cross-provider xhigh & max reasoning mapping (OpenAI/Anthropic/Gemini) & HTTP 400 downgrade hint', async (t) => {
   const prevST = globalThis.SillyTavern;
   t.after(() => {
     if (prevST === undefined) delete globalThis.SillyTavern;
     else globalThis.SillyTavern = prevST;
   });
 
-  // 1. Anthropic Claude: thinking.budget_tokens + sampling guard
+  // 1. Anthropic Claude: thinking.budget_tokens (xhigh=32768, max=65536, clamped by maxTokens) + sampling guard
   globalThis.SillyTavern = {
     getContext: () => ({
       mainApi: 'openai',
@@ -779,7 +784,21 @@ test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HT
   assert.equal(Object.prototype.hasOwnProperty.call(anthXhigh, 'temperature'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(anthXhigh, 'top_p'), false);
 
-  // 2. Gemini 2.5 -> thinkingBudget; Gemini 3 -> thinkingLevel
+  const anthMax = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    temperature: 0.7,
+    reasoningEffort: 'Max',
+  });
+  assert.equal(anthMax.reasoning_effort, 'max');
+  assert.deepEqual(anthMax.thinking, { type: 'enabled', budget_tokens: 65536 });
+  assert.equal(Object.prototype.hasOwnProperty.call(anthMax, 'temperature'), false);
+
+  const anthMaxClamped = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    maxTokens: 16384,
+    reasoningEffort: 'max',
+  });
+  assert.deepEqual(anthMaxClamped.thinking, { type: 'enabled', budget_tokens: 15360 });
+
+  // 2. Gemini 2.5 Pro -> 32768 on max; Gemini 2.5 Flash -> capped at 24576; Gemini 3 -> thinkingLevel HIGH
   globalThis.SillyTavern = {
     getContext: () => ({
       mainApi: 'openai',
@@ -791,6 +810,17 @@ test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HT
   assert.equal(gem25.reasoning_effort, 'xhigh');
   assert.deepEqual(gem25.thinkingConfig, { thinkingBudget: 24576 });
 
+  const gem25ProMax = buildStGeneratePayload([{ role: 'user', content: 'hi' }], { reasoningEffort: 'max' });
+  assert.equal(gem25ProMax.reasoning_effort, 'max');
+  assert.deepEqual(gem25ProMax.thinkingConfig, { thinkingBudget: 32768 });
+
+  const gem25FlashMax = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    stModelOverride: 'gemini-2.5-flash',
+    reasoningEffort: 'max',
+  });
+  assert.equal(gem25FlashMax.reasoning_effort, 'max');
+  assert.deepEqual(gem25FlashMax.thinkingConfig, { thinkingBudget: 24576 });
+
   const gem3 = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
     stModelOverride: 'gemini-3-pro',
     reasoningEffort: 'xhigh',
@@ -798,7 +828,14 @@ test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HT
   assert.equal(gem3.model, 'gemini-3-pro');
   assert.deepEqual(gem3.thinkingConfig, { thinkingLevel: 'HIGH' });
 
-  // 3. ST channel HTTP 400 rejecting xhigh produces clear downgrade hint & structured code
+  const gem3Max = buildStGeneratePayload([{ role: 'user', content: 'hi' }], {
+    stModelOverride: 'gemini-3-pro',
+    reasoningEffort: 'max',
+  });
+  assert.equal(gem3Max.reasoning_effort, 'max');
+  assert.deepEqual(gem3Max.thinkingConfig, { thinkingLevel: 'HIGH' });
+
+  // 3. ST channel HTTP 400 rejecting xhigh or max produces clear downgrade hint, structured code & alternate effort
   globalThis.SillyTavern = {
     getContext: () => ({
       mainApi: 'openai',
@@ -806,11 +843,11 @@ test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HT
       chatCompletionSettings: { chat_completion_source: 'openai', openai_model: 'o3' },
     }),
   };
-  const dispatcher = createLlmDispatcher({
+  const dispatcherXhigh = createLlmDispatcher({
     fetchImpl: async () => new Response('Invalid value for reasoning_effort: xhigh is not supported', { status: 400 }),
   });
   await assert.rejects(
-    () => dispatcher.runCompletion({
+    () => dispatcherXhigh.runCompletion({
       channel: CHANNEL_MODES.ST,
       stParams: { reasoningEffort: 'xhigh' },
       messages: [{ role: 'user', content: 'test' }],
@@ -818,7 +855,59 @@ test('P1-5 cross-provider xhigh reasoning mapping (OpenAI/Anthropic/Gemini) & HT
     (err) => {
       assert.equal(err.code, 'REASONING_XHIGH_UNSUPPORTED');
       assert.equal(err.suggestedReasoningEffort, 'high');
-      assert.ok(err.message.includes('xhigh') && err.message.includes('high'));
+      assert.equal(err.alternateReasoningEffort, 'max');
+      assert.equal(err.failedReasoningEffort, 'xhigh');
+      assert.ok(err.message.includes('xhigh') && err.message.includes('high') && err.message.includes('max'));
+      return true;
+    },
+  );
+
+  const dispatcherMax = createLlmDispatcher({
+    fetchImpl: async () => new Response('Invalid value for reasoning_effort: max is not allowed', { status: 400 }),
+  });
+  await assert.rejects(
+    () => dispatcherMax.runCompletion({
+      channel: CHANNEL_MODES.ST,
+      stParams: { reasoningEffort: 'max' },
+      messages: [{ role: 'user', content: 'test' }],
+    }),
+    (err) => {
+      assert.equal(err.code, 'REASONING_MAX_UNSUPPORTED');
+      assert.equal(err.suggestedReasoningEffort, 'high');
+      assert.equal(err.alternateReasoningEffort, 'xhigh');
+      assert.equal(err.failedReasoningEffort, 'max');
+      assert.ok(err.message.includes('max') && err.message.includes('xhigh') && err.message.includes('high'));
+      return true;
+    },
+  );
+
+  // 4. Custom channel SSE error frame preserves code + suggested/alternate/failed reasoning fields
+  const sseBody = `data: ${JSON.stringify({
+    type: 'error',
+    status: 400,
+    code: 'REASONING_MAX_UNSUPPORTED',
+    suggestedReasoningEffort: 'high',
+    alternateReasoningEffort: 'xhigh',
+    failedReasoningEffort: 'max',
+    error: '上游接口返回 HTTP 400：Invalid reasoning_effort: max',
+  })}\n\n`;
+  const customDispatcherMax = createLlmDispatcher({
+    fetchImpl: async () => new Response(sseBody, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+  });
+  await assert.rejects(
+    () => customDispatcherMax.runCompletion({
+      channel: CHANNEL_MODES.CUSTOM,
+      profile: { baseUrl: 'https://api.example.com/v1', model: 'gpt-5', params: { reasoningEffort: 'max' } },
+      messages: [{ role: 'user', content: 'test' }],
+    }),
+    (err) => {
+      assert.equal(err.code, 'REASONING_MAX_UNSUPPORTED');
+      assert.equal(err.suggestedReasoningEffort, 'high');
+      assert.equal(err.alternateReasoningEffort, 'xhigh');
+      assert.equal(err.failedReasoningEffort, 'max');
       return true;
     },
   );

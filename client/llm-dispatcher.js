@@ -2,7 +2,7 @@ import {
   API_BASE,
   CHANNEL_MODES,
   DEFAULT_LIMITS,
-  formatXhighUnsupportedHint,
+  formatReasoningEffortUnsupportedHint,
   mergeTokenUsage,
   normalizeTokenUsage,
   pickExplicitLlmParams,
@@ -129,6 +129,8 @@ export function extractSsePayloadDelta(obj) {
       error: String(errMsg || '上游错误'),
       errorCode: obj.code ? String(obj.code) : (obj.error?.type ? String(obj.error.type) : null),
       suggestedReasoningEffort: obj.suggestedReasoningEffort ? String(obj.suggestedReasoningEffort) : null,
+      alternateReasoningEffort: obj.alternateReasoningEffort ? String(obj.alternateReasoningEffort) : null,
+      failedReasoningEffort: obj.failedReasoningEffort ? String(obj.failedReasoningEffort) : null,
       abortedBySentinel: false,
       usage,
     };
@@ -197,10 +199,21 @@ export function extractSsePayloadDelta(obj) {
   return { content: '', reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
 }
 
-function makeUpstreamError(message, { code = null, suggestedReasoningEffort = null, status = null } = {}) {
+function makeUpstreamError(
+  message,
+  {
+    code = null,
+    suggestedReasoningEffort = null,
+    alternateReasoningEffort = null,
+    failedReasoningEffort = null,
+    status = null,
+  } = {},
+) {
   const err = new Error(message);
   if (code) err.code = code;
   if (suggestedReasoningEffort) err.suggestedReasoningEffort = suggestedReasoningEffort;
+  if (alternateReasoningEffort) err.alternateReasoningEffort = alternateReasoningEffort;
+  if (failedReasoningEffort) err.failedReasoningEffort = failedReasoningEffort;
   if (status) err.status = status;
   return err;
 }
@@ -233,6 +246,8 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       throw makeUpstreamError(extracted.error, {
         code: extracted.errorCode,
         suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+        alternateReasoningEffort: extracted.alternateReasoningEffort,
+        failedReasoningEffort: extracted.failedReasoningEffort,
       });
     }
     if (extracted.reasoning) {
@@ -301,6 +316,8 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       throw makeUpstreamError(extracted.error, {
         code: extracted.errorCode,
         suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+        alternateReasoningEffort: extracted.alternateReasoningEffort,
+        failedReasoningEffort: extracted.failedReasoningEffort,
       });
     }
     if (extracted.reasoning) {
@@ -393,6 +410,8 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
         throw makeUpstreamError(extracted.error, {
           code: extracted.errorCode,
           suggestedReasoningEffort: extracted.suggestedReasoningEffort,
+          alternateReasoningEffort: extracted.alternateReasoningEffort,
+          failedReasoningEffort: extracted.failedReasoningEffort,
         });
       }
       if (extracted.reasoning) {
@@ -518,18 +537,20 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
 
         if (!response.ok) {
           const errText = await response.text().catch(() => '');
-          const xhighCheck = formatXhighUnsupportedHint(
+          const effortCheck = formatReasoningEffortUnsupportedHint(
             response.status,
             errText,
             requestedReasoningEffort,
           );
           const baseMsg = `模型接口返回 HTTP ${response.status}${errText ? `：${errText.slice(0, 300)}` : ''}`;
           throw makeUpstreamError(
-            xhighCheck.isXhighUnsupported ? `${baseMsg}\n${xhighCheck.hint}` : baseMsg,
+            effortCheck.isUnsupported ? `${baseMsg}\n${effortCheck.hint}` : baseMsg,
             {
               status: response.status,
-              code: xhighCheck.isXhighUnsupported ? 'REASONING_XHIGH_UNSUPPORTED' : null,
-              suggestedReasoningEffort: xhighCheck.isXhighUnsupported ? 'high' : null,
+              code: effortCheck.isUnsupported ? effortCheck.code : null,
+              suggestedReasoningEffort: effortCheck.isUnsupported ? effortCheck.suggestedEffort : null,
+              alternateReasoningEffort: effortCheck.isUnsupported ? effortCheck.alternateEffort : null,
+              failedReasoningEffort: effortCheck.isUnsupported ? effortCheck.effort : null,
             },
           );
         }

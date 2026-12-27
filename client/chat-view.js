@@ -712,7 +712,11 @@ export function createChatView(container, {
         clearStreamRenderState({ resetLiveNodes: true });
         syncToolbarMeta();
         renderSessionMessages({ preserveScroll: true });
-        if (err?.code === 'REASONING_XHIGH_UNSUPPORTED' || err?.suggestedReasoningEffort === 'high') {
+        if (
+          err?.code === 'REASONING_XHIGH_UNSUPPORTED'
+          || err?.code === 'REASONING_MAX_UNSUPPORTED'
+          || Boolean(err?.suggestedReasoningEffort)
+        ) {
           const box = document.createElement('div');
           box.className = 'lca-callout is-danger';
           const msgDiv = document.createElement('div');
@@ -720,31 +724,58 @@ export function createChatView(container, {
           msgDiv.textContent = `执行出错：${err?.message || err}`;
           const btnRow = document.createElement('div');
           btnRow.className = 'lca-row';
+          const suggested = err?.suggestedReasoningEffort || 'high';
+          const alternate = err?.alternateReasoningEffort
+            || (err?.code === 'REASONING_MAX_UNSUPPORTED' ? 'xhigh' : (err?.code === 'REASONING_XHIGH_UNSUPPORTED' ? 'max' : ''));
+          const actionBtns = [];
+          const disableAllActions = () => {
+            for (const b of actionBtns) b.disabled = true;
+          };
+
           const downHighBtn = document.createElement('button');
           downHighBtn.type = 'button';
           downHighBtn.className = 'lca-btn is-sm is-primary';
-          downHighBtn.textContent = '一键降级为 high';
+          downHighBtn.textContent = `一键降级为 ${suggested}`;
+          downHighBtn.addEventListener('click', () => {
+            disableAllActions();
+            setActiveReasoningEffort(suggested);
+            syncComposerControls();
+            onSettingsChanged?.();
+            appendSystemNotice(`已将思考档位降级为 ${suggested}，可点击【继续执行】或重新发送。`);
+          });
+          actionBtns.push(downHighBtn);
+          btnRow.appendChild(downHighBtn);
+
+          if (alternate && alternate !== suggested) {
+            const altBtn = document.createElement('button');
+            altBtn.type = 'button';
+            altBtn.className = 'lca-btn is-sm';
+            altBtn.textContent = `改试 ${alternate}`;
+            altBtn.addEventListener('click', () => {
+              disableAllActions();
+              setActiveReasoningEffort(alternate);
+              syncComposerControls();
+              onSettingsChanged?.();
+              appendSystemNotice(`已将思考档位切换为 ${alternate}，可点击【继续执行】或重新发送。`);
+            });
+            actionBtns.push(altBtn);
+            btnRow.appendChild(altBtn);
+          }
+
           const downAutoBtn = document.createElement('button');
           downAutoBtn.type = 'button';
           downAutoBtn.className = 'lca-btn is-sm';
           downAutoBtn.textContent = '切换为 AUTO 默认';
-          downHighBtn.addEventListener('click', () => {
-            downHighBtn.disabled = true;
-            downAutoBtn.disabled = true;
-            setActiveReasoningEffort('high');
-            syncComposerControls();
-            onSettingsChanged?.();
-            appendSystemNotice('已将思考档位降级为 high，可点击【继续执行】或重新发送。');
-          });
           downAutoBtn.addEventListener('click', () => {
-            downHighBtn.disabled = true;
-            downAutoBtn.disabled = true;
+            disableAllActions();
             setActiveReasoningEffort('');
             syncComposerControls();
             onSettingsChanged?.();
             appendSystemNotice('已切换为 AUTO（不发送思考参数），可点击【继续执行】或重新发送。');
           });
-          btnRow.append(downHighBtn, downAutoBtn);
+          actionBtns.push(downAutoBtn);
+          btnRow.appendChild(downAutoBtn);
+
           box.append(msgDiv, btnRow);
           messagesEl.appendChild(box);
           scrollToBottom(true);
