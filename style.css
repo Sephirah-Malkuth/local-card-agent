@@ -1257,6 +1257,8 @@
   z-index: 60;
   min-width: 172px;
   max-width: min(320px, calc(100vw - 24px));
+  max-height: min(360px, max(140px, calc(var(--lca-vv-height, 100dvh) - 72px)));
+  overflow-y: auto;
   background: var(--lca-bg);
   border: 1px solid var(--lca-border);
   border-radius: 15px;
@@ -1320,7 +1322,7 @@
   left: 0;
   right: 0;
   bottom: calc(100% + 8px);
-  max-height: 270px;
+  max-height: min(270px, max(130px, calc(var(--lca-vv-height, 100dvh) - 185px)));
   overflow-y: auto;
   background: var(--lca-bg);
   border: 1px solid var(--lca-border);

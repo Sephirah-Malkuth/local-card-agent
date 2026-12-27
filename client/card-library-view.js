@@ -55,6 +55,7 @@ export function createCardLibraryView(container, {
   let stCharacters = [];
   let loading = true;
   let hasLoadedOnce = false;
+  let loadSeq = 0;
   let activePanel = ['workspaces', 'import', 'blank'].includes(initialPanel) ? initialPanel : 'workspaces';
   let charSearch = '';
   let importingAvatar = '';
@@ -69,6 +70,7 @@ export function createCardLibraryView(container, {
   container.appendChild(scrollEl);
 
   async function loadAll({ silent = false } = {}) {
+    const seq = ++loadSeq;
     const health = getHealth?.();
     if (!health?.ok) {
       loading = false;
@@ -87,16 +89,16 @@ export function createCardLibraryView(container, {
         apiClient.listWorkspaces(),
         apiClient.listStCharacters().catch(() => ({ characters: [] })),
       ]);
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       workspaces = wsResp?.workspaces || [];
       stCharacters = charsResp?.characters || [];
       hasLoadedOnce = true;
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       statusMsg = `加载卡库失败：${err.message}`;
       isErrorMsg = true;
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === loadSeq) {
         loading = false;
         render();
       }
@@ -111,6 +113,7 @@ export function createCardLibraryView(container, {
     render();
     try {
       const res = await apiClient.importCardFromSt({ avatar: charItem.avatar });
+      if (destroyed) return;
       const wsId = res.workspaceId;
       updateSettings({ activeWorkspaceId: wsId });
       onWorkspaceChanged?.(wsId);
@@ -122,6 +125,7 @@ export function createCardLibraryView(container, {
       activePanel = 'workspaces';
       await loadAll({ silent: true });
     } catch (err) {
+      if (destroyed) return;
       statusMsg = `入库失败：${err.message}`;
       isErrorMsg = true;
       render();
@@ -158,6 +162,7 @@ export function createCardLibraryView(container, {
         worldName: blankDraft.worldName.trim(),
         firstMes: blankDraft.firstMes.trim(),
       });
+      if (destroyed) return;
       const createdId = res.workspaceId;
       blankDraft = { name: '', workspaceId: '', creator: '', worldName: '', firstMes: '' };
       updateSettings({ activeWorkspaceId: createdId });
@@ -171,6 +176,7 @@ export function createCardLibraryView(container, {
       activePanel = 'workspaces';
       await loadAll({ silent: true });
     } catch (err) {
+      if (destroyed) return;
       statusMsg = `新建空白卡失败：${err.message}`;
       isErrorMsg = true;
       render();

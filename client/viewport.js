@@ -74,7 +74,7 @@ export function createViewportController(shellEl, headerEl, { onViewportChange }
   function onPointerDown(e) {
     if (mode !== WINDOW_MODES.FLOATING) return;
     if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
-    if (e.target.closest('button, select, input, a')) return;
+    if (e.target?.closest?.('button, select, input, a')) return;
     const rect = shellEl.getBoundingClientRect();
     dragState = {
       pointerId: e.pointerId,

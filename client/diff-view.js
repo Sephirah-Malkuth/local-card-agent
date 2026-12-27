@@ -30,8 +30,10 @@ function formatTime(ts) {
  * 3-Choice Conflict Resolution Modal when ST character/worldbook was externally modified.
  * Returns `{ resolution, newCardName }` or `null` if cancelled.
  */
-export function showConflictResolutionModal(parentEl, conflict) {
+export function showConflictResolutionModal(parentEl, conflict, { signal = null } = {}) {
+  if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
     const overlay = el('div', { className: 'lca-confirm-modal' });
     let newNameDraft = '';
 
@@ -45,10 +47,26 @@ export function showConflictResolutionModal(parentEl, conflict) {
       onInput: (e) => { newNameDraft = e.target.value; },
     });
 
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close(null);
+      }
+    };
+    const onAbort = () => close(null);
+
     const close = (result) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown, true);
+      signal?.removeEventListener?.('abort', onAbort);
       overlay.remove();
       resolve(result);
     };
+
+    document.addEventListener('keydown', onKeyDown, true);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
 
     const dialog = el('div', { className: 'lca-confirm-dialog' }, [
       el('div', { className: 'lca-card-title' }, [
@@ -105,6 +123,15 @@ export function showConflictResolutionModal(parentEl, conflict) {
  */
 export function renderDiffHunksElement(diffData) {
   const box = el('div', { className: 'lca-diff-body' });
+
+  if (diffData.binary) {
+    box.appendChild(el('div', {
+      className: 'lca-callout is-info',
+      style: { margin: '8px' },
+      textContent: diffData.binaryNotice || `二进制资产文件（${Math.max(1, Math.round((diffData.bytes || 0) / 1024))} KB），跳过行级文本 Diff。`,
+    }));
+    return box;
+  }
 
   if (diffData.largeFile) {
     box.appendChild(el('div', {
@@ -176,9 +203,12 @@ export function createLazyDiffFileRow({ apiClient, workspaceId, file }) {
         el('span', { className: 'lca-diff-file-path', textContent: file.path }),
       ]),
       el('div', { className: 'lca-diff-file-stats' }, [
-        file.largeFile ? el('span', { className: 'lca-pill is-warn', textContent: '±5折叠' }) : null,
-        el('span', { className: 'lca-diff-stat-add', textContent: `+${file.addedLines}` }),
-        el('span', { className: 'lca-diff-stat-del', textContent: `-${file.removedLines}` }),
+        file.binary
+          ? el('span', { className: 'lca-pill', textContent: `二进制 · ${Math.max(1, Math.round((file.bytes || 0) / 1024))}KB` })
+          : null,
+        !file.binary && file.largeFile ? el('span', { className: 'lca-pill is-warn', textContent: '±5折叠' }) : null,
+        !file.binary ? el('span', { className: 'lca-diff-stat-add', textContent: `+${file.addedLines}` }) : null,
+        !file.binary ? el('span', { className: 'lca-diff-stat-del', textContent: `-${file.removedLines}` }) : null,
       ]),
     ]),
     bodySlot,
@@ -190,9 +220,11 @@ export function createLazyDiffFileRow({ apiClient, workspaceId, file }) {
     bodySlot.innerHTML = '<div class="lca-muted" style="padding:8px;">正在懒加载单文件红绿 Diff...</div>';
     try {
       const diffData = await apiClient.getCardFileDiff(workspaceId, file.path);
+      if (details.parentNode === null) return;
       loaded = true;
       bodySlot.replaceChildren(renderDiffHunksElement(diffData));
     } catch (err) {
+      if (details.parentNode === null) return;
       bodySlot.replaceChildren(el('div', {
         className: 'lca-callout is-danger',
         textContent: `加载 Diff 失败：${err.message}`,
@@ -208,18 +240,21 @@ export function createLazyDiffFileRow({ apiClient, workspaceId, file }) {
 /**
  * Unified hot-apply handler with 409 conflict 3-choice prompt + instant ST cache refresh.
  */
-export async function executeHotApplyFlow({ apiClient, workspaceId, modalParent }) {
+export async function executeHotApplyFlow({ apiClient, workspaceId, modalParent, signal = null }) {
   try {
     const res = await apiClient.applyCardToSt(workspaceId, {});
+    if (signal?.aborted) return { cancelled: true };
     const refresh = await refreshStCachesAfterApply(res.refreshHint || {});
     return { ...res, cacheRefresh: refresh };
   } catch (err) {
+    if (signal?.aborted) return { cancelled: true };
     if (err?.status === 409 && err?.code === 'ST_CONFLICT' && err?.data?.conflict) {
-      const choice = await showConflictResolutionModal(modalParent, err.data.conflict);
-      if (!choice) {
+      const choice = await showConflictResolutionModal(modalParent, err.data.conflict, { signal });
+      if (!choice || signal?.aborted) {
         return { cancelled: true };
       }
       const res = await apiClient.applyCardToSt(workspaceId, choice);
+      if (signal?.aborted) return { cancelled: true };
       const refresh = res.refreshHint
         ? await refreshStCachesAfterApply(res.refreshHint)
         : null;
@@ -236,10 +271,11 @@ export async function createChatChangeSummaryCard({
   apiClient,
   workspaceId,
   modalParent,
+  signal = null,
   onApplied,
 }) {
   const summary = await apiClient.getCardDiffSummary(workspaceId);
-  if (!summary?.hasChanges) return null;
+  if (signal?.aborted || !summary?.hasChanges) return null;
 
   let applying = false;
   const statusEl = el('div');
@@ -247,23 +283,35 @@ export async function createChatChangeSummaryCard({
   const card = el('div', { className: 'lca-card lca-change-summary-card' });
 
   const details = el('details', { className: 'lca-fold' });
+  const summaryTitleParts = [];
+  if (summary.fileCount > 0) summaryTitleParts.push(`${summary.fileCount} 个文件`);
+  if (summary.hasCustomCover) summaryTitleParts.push('自定义封面 PNG');
   details.appendChild(el('summary', { className: 'lca-fold-summary' }, [
-    el('span', { textContent: `改动汇总（${summary.fileCount} 个文件待确认）` }),
+    el('span', { textContent: `改动汇总（${summaryTitleParts.join(' + ')}待确认）` }),
     el('div', { className: 'lca-row', style: { gap: '6px' } }, [
+      summary.hasCustomCover ? el('span', { className: 'lca-pill is-accent', textContent: '新封面' }) : null,
       el('span', { className: 'lca-diff-stat-add', textContent: `+${summary.totalAdded}` }),
       el('span', { className: 'lca-diff-stat-del', textContent: `-${summary.totalRemoved}` }),
     ]),
   ]));
 
   const listWrap = el('div', { className: 'lca-fold-body' });
-  listWrap.appendChild(el('div', {
-    className: 'lca-muted',
-    style: { marginBottom: '6px' },
-    textContent: '默认折叠，点击任意文件名才懒加载红绿 Diff（大文件自动 ±5 行折叠）。确认无误后点击下方按钮原地热回写酒馆：',
-  }));
-
-  for (const file of summary.files) {
-    listWrap.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file }));
+  if (summary.hasCustomCover) {
+    listWrap.appendChild(el('div', {
+      className: 'lca-callout is-info',
+      style: { marginTop: '0', marginBottom: '8px' },
+      textContent: '待应用的自定义角色卡封面 PNG（.backups/custom-cover.png），原卡永久备份不受影响。',
+    }));
+  }
+  if (summary.files.length > 0) {
+    listWrap.appendChild(el('div', {
+      className: 'lca-muted',
+      style: { marginBottom: '6px' },
+      textContent: '默认折叠，点击任意文件名才懒加载红绿 Diff（大文件自动 ±5 行折叠）。确认无误后点击下方按钮原地热回写酒馆：',
+    }));
+    for (const file of summary.files) {
+      listWrap.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file }));
+    }
   }
   details.appendChild(listWrap);
 
@@ -278,7 +326,8 @@ export async function createChatChangeSummaryCard({
       applyBtn.textContent = '正在校验并热回写...';
       statusEl.innerHTML = '';
       try {
-        const result = await executeHotApplyFlow({ apiClient, workspaceId, modalParent });
+        const result = await executeHotApplyFlow({ apiClient, workspaceId, modalParent, signal });
+        if (signal?.aborted) return;
         if (result?.cancelled) {
           applyBtn.disabled = false;
           applyBtn.textContent = '确认应用回酒馆（热回写免 F5）';
@@ -292,6 +341,7 @@ export async function createChatChangeSummaryCard({
         applyBtn.textContent = '已应用回酒馆';
         onApplied?.(result);
       } catch (err) {
+        if (signal?.aborted) return;
         statusEl.replaceChildren(el('div', { className: 'lca-callout is-danger', textContent: `回写失败：${err.message}` }));
         applyBtn.disabled = false;
         applyBtn.textContent = '确认应用回酒馆（热回写免 F5）';
@@ -346,17 +396,20 @@ export function createDiffAndCheckpointsView(container, {
   let diffSummary = null;
   let cpData = null;
   let loading = true;
+  let loadSeq = 0;
   let banner = '';
   let bannerIsErr = false;
   let confirmRestoreId = '';
   let applying = false;
   let destroyed = false;
+  const viewAbortCtrl = new AbortController();
 
   container.innerHTML = '';
   const scrollEl = el('div', { className: 'lca-scroll' });
   container.appendChild(scrollEl);
 
   async function loadAll({ silent = false } = {}) {
+    const seq = ++loadSeq;
     if (!silent) {
       loading = true;
       render();
@@ -366,15 +419,15 @@ export function createDiffAndCheckpointsView(container, {
         apiClient.getCardDiffSummary(workspaceId),
         apiClient.listCardCheckpoints(workspaceId),
       ]);
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       diffSummary = diffRes;
       cpData = cpRes;
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== loadSeq) return;
       banner = `加载失败：${err.message}`;
       bannerIsErr = true;
     } finally {
-      if (!destroyed) {
+      if (!destroyed && seq === loadSeq) {
         loading = false;
         render();
       }
@@ -436,13 +489,21 @@ export function createDiffAndCheckpointsView(container, {
           textContent: '当前源码与上次同步基线一致，没有未应用的改动。',
         }));
       } else {
-        card.appendChild(el('div', {
-          className: 'lca-muted',
-          style: { marginBottom: '8px' },
-          textContent: `共 ${diffSummary.fileCount} 个文件变更（+${diffSummary.totalAdded} / -${diffSummary.totalRemoved}）。点击单个文件按需加载 Diff：`,
-        }));
-        for (const f of diffSummary.files) {
-          card.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file: f }));
+        if (diffSummary.hasCustomCover) {
+          card.appendChild(el('div', {
+            className: 'lca-callout is-info',
+            textContent: '检测到已上传的自定义角色卡封面 PNG（.backups/custom-cover.png），原卡永久备份不受影响；点击下方「确认应用回酒馆」后立即生效。',
+          }));
+        }
+        if (diffSummary.files.length > 0) {
+          card.appendChild(el('div', {
+            className: 'lca-muted',
+            style: { marginBottom: '8px' },
+            textContent: `共 ${diffSummary.fileCount} 个文件变更（+${diffSummary.totalAdded} / -${diffSummary.totalRemoved}）。点击单个文件按需加载 Diff：`,
+          }));
+          for (const f of diffSummary.files) {
+            card.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file: f }));
+          }
         }
       }
 
@@ -454,12 +515,14 @@ export function createDiffAndCheckpointsView(container, {
           onClick: async () => {
             try {
               const chk = await apiClient.checkCard(workspaceId);
+              if (destroyed) return;
               banner = chk.valid
                 ? `结构校验通过（${chk.engine}）：开场白 ${chk.stats?.greetings || 1}、世界书 ${chk.stats?.worldbookEntries || 0} 条。`
                 : `校验失败：${(chk.errors || []).join('；')}`;
               bannerIsErr = !chk.valid;
               render();
             } catch (err) {
+              if (destroyed) return;
               banner = `校验出错：${err.message}`;
               bannerIsErr = true;
               render();
@@ -475,7 +538,13 @@ export function createDiffAndCheckpointsView(container, {
             applying = true;
             render();
             try {
-              const res = await executeHotApplyFlow({ apiClient, workspaceId, modalParent: container });
+              const res = await executeHotApplyFlow({
+                apiClient,
+                workspaceId,
+                modalParent: container,
+                signal: viewAbortCtrl.signal,
+              });
+              if (destroyed) return;
               if (!res?.cancelled) {
                 banner = res.action === 'overwrote_src_from_st'
                   ? `已以酒馆最新覆盖源码（检查点 ${res.checkpointId}）。`
@@ -485,11 +554,12 @@ export function createDiffAndCheckpointsView(container, {
                 await loadAll({ silent: true });
               }
             } catch (err) {
+              if (destroyed) return;
               banner = `应用回写失败：${err.message}`;
               bannerIsErr = true;
             } finally {
               applying = false;
-              render();
+              if (!destroyed) render();
             }
           },
         }),
@@ -507,10 +577,12 @@ export function createDiffAndCheckpointsView(container, {
           onClick: async () => {
             try {
               const res = await apiClient.createCardCheckpoint(workspaceId, '手动快照');
+              if (destroyed) return;
               banner = `已创建手动检查点 ${res.checkpoint?.id}。`;
               bannerIsErr = false;
               await loadAll({ silent: true });
             } catch (err) {
+              if (destroyed) return;
               banner = `创建检查点失败：${err.message}`;
               bannerIsErr = true;
               render();
@@ -543,12 +615,14 @@ export function createDiffAndCheckpointsView(container, {
               }
               try {
                 const res = await apiClient.restoreCardCheckpoint(workspaceId, 'original');
+                if (destroyed) return;
                 confirmRestoreId = '';
                 banner = `已将源码还原至永久原卡备份（还原前已自动保存快照 ${res.safetyCheckpointId}）。`;
                 bannerIsErr = false;
                 onRestored?.(res);
                 await loadAll({ silent: true });
               } catch (err) {
+                if (destroyed) return;
                 banner = `还原失败：${err.message}`;
                 bannerIsErr = true;
                 render();
@@ -587,12 +661,14 @@ export function createDiffAndCheckpointsView(container, {
                 }
                 try {
                   const res = await apiClient.restoreCardCheckpoint(workspaceId, cp.id);
+                  if (destroyed) return;
                   confirmRestoreId = '';
                   banner = `已时光倒流恢复至 ${cp.id}（恢复前已自动保存安全快照 ${res.safetyCheckpointId}）。`;
                   bannerIsErr = false;
                   onRestored?.(res);
                   await loadAll({ silent: true });
                 } catch (err) {
+                  if (destroyed) return;
                   banner = `恢复失败：${err.message}`;
                   bannerIsErr = true;
                   render();
@@ -624,6 +700,7 @@ export function createDiffAndCheckpointsView(container, {
     },
     destroy() {
       destroyed = true;
+      viewAbortCtrl.abort('VIEW_UNMOUNTED');
       container.innerHTML = '';
     },
   };

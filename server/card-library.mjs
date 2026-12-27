@@ -803,17 +803,39 @@ function buildFoldedHunks(ops, contextLines = DEFAULT_LIMITS.DIFF_CONTEXT_LINES)
   return hunks;
 }
 
+const DIFF_BINARY_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.ico', '.bmp', '.avif',
+  '.mp3', '.wav', '.ogg', '.mp4', '.webm', '.zip', '.gz', '.tar', '.7z',
+  '.pdf', '.woff', '.woff2', '.ttf', '.otf', '.exe', '.dll', '.so',
+]);
+
+function isBinaryDiffTarget(relPath, oldBuf, newBuf) {
+  const ext = path.extname(String(relPath || '')).toLowerCase();
+  if (DIFF_BINARY_EXTENSIONS.has(ext)) return true;
+  const checkBuf = (buf) => {
+    if (!Buffer.isBuffer(buf)) return false;
+    const len = Math.min(buf.length, 4096);
+    for (let i = 0; i < len; i += 1) {
+      if (buf[i] === 0) return true;
+    }
+    return false;
+  };
+  return checkBuf(oldBuf) || checkBuf(newBuf);
+}
+
 /**
  * Lazy Diff Step 1: Returns ONLY the changed file list and line delta counts (no diff bodies).
  */
 export async function getWorkspaceDiffSummary(userCtx, workspaceId = DEFAULT_WORKSPACE_ID) {
   const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
   const baselineDir = path.join(dirs.cardDir, '.baseline');
+  const customCoverPath = path.join(dirs.cardDir, '.backups', 'custom-cover.png');
 
-  const [baseMap, srcMap, meta] = await Promise.all([
+  const [baseMap, srcMap, meta, hasCustomCoverFile] = await Promise.all([
     scanTextFilesMap(baselineDir),
     scanTextFilesMap(dirs.srcDir),
     readCardMeta(dirs.cardDir),
+    fileExists(customCoverPath),
   ]);
 
   const allPaths = new Set([...baseMap.keys(), ...srcMap.keys()]);
@@ -829,36 +851,41 @@ export async function getWorkspaceDiffSummary(userCtx, workspaceId = DEFAULT_WOR
       continue;
     }
 
-    const oldText = oldBuf ? oldBuf.toString('utf8') : '';
-    const newText = newBuf ? newBuf.toString('utf8') : '';
-    const oldLines = splitLines(oldText);
-    const newLines = splitLines(newText);
-
-    let status = 'modified';
+    const binary = isBinaryDiffTarget(rel, oldBuf, newBuf);
+    const bytes = Math.max(oldBuf?.length || 0, newBuf?.length || 0);
+    let status = !oldBuf ? 'added' : (!newBuf ? 'deleted' : 'modified');
     let addedLines = 0;
     let removedLines = 0;
+    let lines = 0;
+    let largeFile = false;
 
-    if (!oldBuf && newBuf) {
-      status = 'added';
-      addedLines = newLines.length;
-    } else if (oldBuf && !newBuf) {
-      status = 'deleted';
-      removedLines = oldLines.length;
-    } else {
-      // Quick count via line ops without retaining full hunks
-      const ops = computeLineOps(oldLines, newLines);
-      for (const op of ops) {
-        if (op.type === 'add') addedLines += 1;
-        else if (op.type === 'del') removedLines += 1;
+    if (!binary) {
+      const oldText = oldBuf ? oldBuf.toString('utf8') : '';
+      const newText = newBuf ? newBuf.toString('utf8') : '';
+      const oldLines = splitLines(oldText);
+      const newLines = splitLines(newText);
+
+      if (!oldBuf && newBuf) {
+        status = 'added';
+        addedLines = newLines.length;
+      } else if (oldBuf && !newBuf) {
+        status = 'deleted';
+        removedLines = oldLines.length;
+      } else {
+        // Quick count via line ops without retaining full hunks
+        const ops = computeLineOps(oldLines, newLines);
+        for (const op of ops) {
+          if (op.type === 'add') addedLines += 1;
+          else if (op.type === 'del') removedLines += 1;
+        }
+        if (addedLines === 0 && removedLines === 0) {
+          continue;
+        }
       }
-      if (addedLines === 0 && removedLines === 0) {
-        continue;
-      }
+
+      lines = Math.max(oldLines.length, newLines.length);
+      largeFile = bytes > DEFAULT_LIMITS.DIFF_LARGE_FILE_BYTES || lines > DEFAULT_LIMITS.DIFF_LARGE_FILE_LINES;
     }
-
-    const bytes = Math.max(oldBuf?.length || 0, newBuf?.length || 0);
-    const lines = Math.max(oldLines.length, newLines.length);
-    const largeFile = bytes > DEFAULT_LIMITS.DIFF_LARGE_FILE_BYTES || lines > DEFAULT_LIMITS.DIFF_LARGE_FILE_LINES;
 
     totalAdded += addedLines;
     totalRemoved += removedLines;
@@ -866,17 +893,23 @@ export async function getWorkspaceDiffSummary(userCtx, workspaceId = DEFAULT_WOR
     files.push({
       path: `src/${rel}`,
       status,
+      binary,
       addedLines,
       removedLines,
       bytes,
+      oldBytes: oldBuf?.length || 0,
+      newBytes: newBuf?.length || 0,
       lines,
       largeFile,
     });
   }
 
+  const hasCustomCover = Boolean(hasCustomCoverFile || meta?.hasCustomCover);
+
   return {
     workspaceId: dirs.workspaceId,
-    hasChanges: files.length > 0,
+    hasChanges: files.length > 0 || hasCustomCover,
+    hasCustomCover,
     fileCount: files.length,
     totalAdded,
     totalRemoved,
@@ -885,6 +918,7 @@ export async function getWorkspaceDiffSummary(userCtx, workspaceId = DEFAULT_WOR
       cardName: meta.cardName,
       stAvatar: meta.stAvatar || null,
       boundWorldName: meta.boundWorldName || null,
+      hasCustomCover,
       lastSyncAt: meta.lastSyncAt || null,
     } : null,
     files,
@@ -918,16 +952,39 @@ export async function getSingleFileDiff(userCtx, workspaceId = DEFAULT_WORKSPACE
     throw new WorkspaceError(`文件不存在：src/${innerRel}`, 404, 'NOT_FOUND');
   }
 
+  const bytes = Math.max(oldBuf?.length || 0, newBuf?.length || 0);
+  const status = !oldBuf ? 'added' : (!newBuf ? 'deleted' : 'modified');
+
+  if (isBinaryDiffTarget(srcCheck.relPath, oldBuf, newBuf)) {
+    const oldKb = oldBuf ? `${Math.max(1, Math.round(oldBuf.length / 1024))} KB` : '无';
+    const newKb = newBuf ? `${Math.max(1, Math.round(newBuf.length / 1024))} KB` : '已删除';
+    return {
+      workspaceId: dirs.workspaceId,
+      path: `src/${srcCheck.relPath}`,
+      status,
+      binary: true,
+      bytes,
+      oldBytes: oldBuf?.length || 0,
+      newBytes: newBuf?.length || 0,
+      totalLines: 0,
+      largeFile: false,
+      folded: false,
+      contextLines: 0,
+      addedLines: 0,
+      removedLines: 0,
+      binaryNotice: `二进制资产文件（原：${oldKb} → 现：${newKb}），跳过文本行级 Diff 以防止手机端乱码与卡顿。`,
+      hunks: [],
+    };
+  }
+
   const oldText = oldBuf ? oldBuf.toString('utf8') : '';
   const newText = newBuf ? newBuf.toString('utf8') : '';
   const oldLines = splitLines(oldText);
   const newLines = splitLines(newText);
 
-  const bytes = Math.max(oldBuf?.length || 0, newBuf?.length || 0);
   const totalLines = Math.max(oldLines.length, newLines.length);
   const largeFile = bytes > DEFAULT_LIMITS.DIFF_LARGE_FILE_BYTES || totalLines > DEFAULT_LIMITS.DIFF_LARGE_FILE_LINES;
 
-  const status = !oldBuf ? 'added' : (!newBuf ? 'deleted' : 'modified');
   const ops = computeLineOps(oldLines, newLines);
 
   let addedLines = 0;
@@ -946,6 +1003,7 @@ export async function getSingleFileDiff(userCtx, workspaceId = DEFAULT_WORKSPACE
     workspaceId: dirs.workspaceId,
     path: `src/${srcCheck.relPath}`,
     status,
+    binary: false,
     bytes,
     totalLines,
     largeFile,

@@ -14,10 +14,12 @@ async function requestJson(method, pathSuffix, body = undefined, signal = undefi
   const resp = await fetch(`${API_BASE}${pathSuffix}`, opts);
   const text = await resp.text();
   let data = null;
+  let parseFailed = false;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
     data = null;
+    parseFailed = Boolean(text && text.trim());
   }
 
   if (!resp.ok) {
@@ -26,6 +28,12 @@ async function requestJson(method, pathSuffix, body = undefined, signal = undefi
     err.status = resp.status;
     err.code = data?.code || 'API_ERROR';
     err.data = data;
+    throw err;
+  }
+  if (parseFailed) {
+    const err = new Error('服务端返回了非 JSON 响应（可能酒馆登录态已失效或 Server Plugin 路由异常）。');
+    err.status = resp.status;
+    err.code = 'INVALID_JSON_RESPONSE';
     throw err;
   }
   return data;
@@ -81,9 +89,9 @@ export function persistSessionStep(workspaceId = DEFAULT_WORKSPACE_ID, sessionId
   });
 }
 
-export function getSessionMedia(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, mediaId) {
+export function getSessionMedia(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, mediaId, signal = undefined) {
   const qs = encodeURIComponent(workspaceId);
-  return requestJson('GET', `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(mediaId)}?workspaceId=${qs}`);
+  return requestJson('GET', `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(mediaId)}?workspaceId=${qs}`, undefined, signal);
 }
 
 export function deleteSession(workspaceId = DEFAULT_WORKSPACE_ID, sessionId) {

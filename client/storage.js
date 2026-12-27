@@ -569,6 +569,9 @@ export function removeCustomProfile(profileId) {
   if (settings.activeCustomProfileId === profileId) {
     settings.activeCustomProfileId = settings.customProfiles[0]?.id || '';
   }
+  if (settings.customProfiles.length === 0 && settings.channel === CHANNEL_MODES.CUSTOM) {
+    settings.channel = CHANNEL_MODES.ST;
+  }
   // Clean up dangling references in sub-agent config
   if (settings.subagent && typeof settings.subagent === 'object') {
     if (settings.subagent.fixedProfileId === profileId) {
@@ -615,7 +618,9 @@ export function importLocalConfigBundle(jsonText) {
     : (safeProfiles[0]?.id || '');
 
   updateSettings({
-    channel: incoming.channel === CHANNEL_MODES.CUSTOM ? CHANNEL_MODES.CUSTOM : CHANNEL_MODES.ST,
+    channel: incoming.channel === CHANNEL_MODES.CUSTOM && safeProfiles.length > 0
+      ? CHANNEL_MODES.CUSTOM
+      : CHANNEL_MODES.ST,
     stModelOverride: typeof incoming.stModelOverride === 'string' ? incoming.stModelOverride.trim().slice(0, 160) : '',
     stParams: normalizeLlmParams(incoming.stParams),
     activeCustomProfileId: resolvedActiveId,

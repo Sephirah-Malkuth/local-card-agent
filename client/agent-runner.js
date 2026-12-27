@@ -334,8 +334,10 @@ export function createAgentRunner({
     signal,
   }) {
     const startedAt = Date.now();
+    // Re-read live permissionMode so mid-run switches to read_only/strict take effect immediately
+    const livePermissionMode = getSettings?.()?.permissionMode || permissionMode;
 
-    if (permissionMode === PERMISSION_MODES.READ_ONLY && MUTATING_TOOLS.has(call.name)) {
+    if (livePermissionMode === PERMISSION_MODES.READ_ONLY && MUTATING_TOOLS.has(call.name)) {
       const durationMs = Date.now() - startedAt;
       const errMsg = `当前处于「纯只读问答」权限模式，已禁止执行写/改/校验工具 ${call.name}。`;
       diagnostics?.recordTool({
@@ -354,8 +356,36 @@ export function createAgentRunner({
       };
     }
 
-    if (permissionMode === PERMISSION_MODES.STRICT && MUTATING_TOOLS.has(call.name) && onConfirmTool) {
-      const approved = await onConfirmTool(call);
+    if (livePermissionMode === PERMISSION_MODES.STRICT && MUTATING_TOOLS.has(call.name) && onConfirmTool) {
+      if (signal?.aborted) {
+        throw new DOMException('用户已停止执行工具', 'AbortError');
+      }
+      let approved;
+      if (signal) {
+        approved = await new Promise((resolve, reject) => {
+          const onAbort = () => reject(new DOMException('用户已停止执行工具', 'AbortError'));
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          Promise.resolve(onConfirmTool(call, { signal })).then(
+            (val) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+      } else {
+        approved = await onConfirmTool(call, { signal });
+      }
+      if (signal?.aborted) {
+        throw new DOMException('用户已停止执行工具', 'AbortError');
+      }
       if (!approved) {
         return {
           id: call.id,
@@ -528,7 +558,7 @@ export function createAgentRunner({
     }
   }
 
-  async function runLoop(session, callbacks = {}) {
+  async function runLoop(session, callbacks = {}, { pendingTitle = '' } = {}) {
     if (running) {
       throw new Error('已有正在运行的 Agent 任务，请先停止或等待完成。');
     }
@@ -543,7 +573,6 @@ export function createAgentRunner({
     const customProfile = channel === CHANNEL_MODES.CUSTOM ? getActiveCustomProfile() : null;
     const health = getHealthSnapshot?.() || null;
     const twInstalled = Boolean(health?.twWorkspace?.installed);
-    const allowedTools = computeAllowedTools(settings, 0);
     const subagentPool = getSubagentPoolDescriptors(settings);
 
     running = true;
@@ -604,12 +633,14 @@ export function createAgentRunner({
             if (part?.type === 'image_url' && rawUrl.startsWith(LCA_MEDIA_REF_PREFIX)) {
               const mediaId = rawUrl.slice(LCA_MEDIA_REF_PREFIX.length);
               if (!mediaDataUrlCache.has(mediaId)) {
+                if (signal.aborted) return;
                 try {
-                  const fetched = await apiClient.getSessionMedia(workspaceId, session.id, mediaId);
+                  const fetched = await apiClient.getSessionMedia(workspaceId, session.id, mediaId, signal);
                   if (fetched?.dataUrl && isValidImageDataUrl(fetched.dataUrl)) {
                     mediaDataUrlCache.set(mediaId, fetched.dataUrl);
                   }
-                } catch {
+                } catch (err) {
+                  if (err?.name === 'AbortError' || signal.aborted) throw err;
                   // Degrades cleanly to text marker inside normalizeMessageContentForUpstream
                 }
               }
@@ -663,23 +694,30 @@ export function createAgentRunner({
         }
 
         stepIndex += 1;
-        await persistSafe({
+        const liveSettings = getSettings();
+        const liveAllowedTools = computeAllowedTools(liveSettings, 0);
+        const stepPersistPatch = {
           status: 'running',
           stepCount: stepIndex,
           messages: session.messages,
           touchedFiles: [...touchedFiles],
           resumeState: { canResume: true, reason: 'in_progress', stepIndex },
-        });
+        };
+        if (pendingTitle) {
+          stepPersistPatch.title = pendingTitle;
+          pendingTitle = '';
+        }
+        await persistSafe(stepPersistPatch);
         await hydrateLatestUserMediaIfNeeded();
 
         const messages = assembleAgentMessages({
           workspaceId,
           twInstalled,
-          enabledTools: allowedTools,
+          enabledTools: liveAllowedTools,
           subagentPool,
-          permissionMode: settings.permissionMode,
+          permissionMode: liveSettings.permissionMode,
           presetEntries: listPresetEntriesFn(),
-          selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
+          selectedPresetPromptIds: liveSettings.selectedPresetPromptIds || [],
           extensionPrompts: [],
           selectedExtensionPromptKeys: [],
           sessionMessages: session.messages,
@@ -691,8 +729,8 @@ export function createAgentRunner({
         const completion = await llmDispatcher.runCompletion({
           channel,
           profile: customProfile,
-          stParams: settings.stParams,
-          stModelOverride: settings.stModelOverride || '',
+          stParams: liveSettings.stParams,
+          stModelOverride: liveSettings.stModelOverride || '',
           messages,
           signal,
           onDelta: (delta, cleanSoFar) => {
@@ -708,7 +746,7 @@ export function createAgentRunner({
         }
 
         const parsed = parseAssistantTurn(completion.text, {
-          allowedTools,
+          allowedTools: liveAllowedTools,
         });
 
         // Case 1: Malformed tool syntax — auto-heal up to MAX_FORMAT_RETRIES (2)
@@ -929,7 +967,11 @@ export function createAgentRunner({
     }
   }
 
-  async function sendUserMessage(session, { text, attachments = [] }, callbacks = {}) {
+  async function sendUserMessage(session, { text, attachments = [], titleHint = '' }, callbacks = {}) {
+    if (running) {
+      throw new Error('已有正在运行的 Agent 任务，请先停止或等待完成。');
+    }
+
     const content = formatUserMessageWithAttachments(text, attachments);
     const hasContent = typeof content === 'string'
       ? content.trim().length > 0
@@ -947,21 +989,18 @@ export function createAgentRunner({
     });
 
     // Derive nice title from first user message (or attachment name when text is blank)
+    // Persisted inside runLoop's first step so `running = true` is set synchronously BEFORE any await!
+    let pendingTitle = '';
     const shouldRetitle = session.messages.length === 1 && (!session.title || session.title === '写卡对话');
     if (shouldRetitle) {
-      const cleanRaw = String(text || '').trim();
+      const cleanRaw = String(titleHint || text || '').trim();
       const firstAtt = attachments[0]?.path || attachments[0]?.chipLabel || '';
       const fallbackPlain = extractPlainTextFromMessageContent(content).trim();
       session.title = (cleanRaw || (firstAtt ? `附件: ${firstAtt}` : fallbackPlain) || '写卡对话').slice(0, 32);
-      // Do not overwrite inline media before runLoop captures it; persist title only
-      await apiClient.persistSessionStep(
-        session.workspaceId || DEFAULT_WORKSPACE_ID,
-        session.id,
-        { title: session.title },
-      ).catch(() => {});
+      pendingTitle = session.title;
     }
 
-    return runLoop(session, callbacks);
+    return runLoop(session, callbacks, { pendingTitle });
   }
 
   async function resumeSession(session, callbacks = {}) {

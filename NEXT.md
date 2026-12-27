@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑，以及第 5 节全部 P0 / P1 / P2-7 代码项（多模态图片消息与沙箱资产/封面直传、酒馆通道模型拉取与局部覆写、思考档位 `xhigh` 跨厂商映射与 400 降级提示、上游真实 `usage` 采集与自动模型窗口上限、第 3 档 `read_only` 纯只读问答权限）均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **65 / 65 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项（多模态图片消息与沙箱资产/封面直传、酒馆通道模型拉取与局部覆写、思考档位 `xhigh` 跨厂商映射与 400 降级提示、上游真实 `usage` 采集与自动模型窗口上限、第 3 档 `read_only` 纯只读问答权限），以及全链路运行态交互/DOM/接口契约/异步竞态专项排雷（20 项实锤缺陷闭环）均已落盘收口（`v0.4.0`）**，全仓库语法零报错、`node --test tests/*.test.mjs` **68 / 68 全部通过**，现已具备进入手机 Termux / 云酒馆全功能真机验收的条件。
 
 ---
 
@@ -26,7 +26,11 @@
     - 全面重写 `style.css`：全部 CSS 变量严格隔离于 `.lca-shell` / `.lca-shell[data-theme="dark"]`（零 `:root` 泄漏、零 `backdrop-filter: blur()`，彻底防止被 SillyTavern 深色宿主皮肤串色），新增统一 `1.5px` 单色细线内联 SVG 图标库 `client/icons.js`（零 Emoji）；
     - 顶栏改为 52px 极简结构（彩色徽标 + 浅描边 API 方案下拉胶囊 + 设置/刷新/窗口形态/**右上角日间月亮·夜间太阳主题切换键**/关闭，已去除头像圈）；
     - 首页采用无边框细线导航 + `项目列表 ∨` 分组工作区会话树（蓝芯浅蓝光晕圆点 + 紧凑相对时间 + `···` 轻量菜单）+ 底部双层柔边大圆角悬浮输入盒；**「TW 官方工作区与双轨更新」已从首页移回「设置」二级子页**；
-    - 首页与对话底部输入栏统一升级：`+` 号菜单支持**上传本地文本附件**（`client/attachment-upload.js`）与 `@` 快捷引用；新增单行**思考档位选择器**（默认 `AUTO` 不发送思考参数 + `low` / `medium` / `high` / `xhigh` 共 5 档）；盾形图标绑定真实**工具读写权限档位**（`workspace_auto` 工作区自动放行 / `strict` 严格确认模式）；纯黑圆形白色箭头发送键（**默认点击按钮发送，键盘回车仅换行**）。
+    - 首页与对话底部输入栏统一升级：`+` 号菜单支持**上传本地文本附件**（`client/attachment-upload.js`）与 `@` 快捷引用；新增单行**思考档位选择器**（默认 `AUTO` 不发送思考参数 + `low` / `medium` / `high` / `xhigh` 共 5 档）；盾形图标绑定真实**工具读写权限档位**（`workspace_auto` 工作区自动放行 / `strict` 严格确认模式 / `read_only` 纯只读问答）；纯黑圆形白色箭头发送键（**默认点击按钮发送，键盘回车仅换行**）；
+  - ✅ **全链路运行态审计、DOM 防重建与接口契约排雷（2026-12-27）**：
+    - **零重建保焦/IME 稳定**：重构 `home-view.js` 底部输入盒为常驻 DOM（弹层开关、模型拉取、`loadData` 均绝不销毁 `<textarea>`，并接入实时环状上下文更新）；`home-view` / `chat-view` 模型选择器在异步 `/models` 拉取期间原位保留搜索框不失焦；`ide-view.js` 保存源码与静默重载原位保留编辑器 `<textarea>` 滚动与光标；`settings-panel.js` API Key 显示/隐藏、拉模型列表与顶栏切主题不再销毁正在编辑的表单；
+    - **全局浮层互斥、软键盘防抢滚与流式稳定**：打通 `workbench` 顶栏方案弹层 ↔ `home`/`chat`/`ide` 底栏弹层 ↔ 会话 `···` 菜单的互斥关闭与 `Escape` 逐级拦截；聚焦输入框自动收起弹层；`@` 自动弹出仅在行首或空白后触发；修复手机 `visualViewport` 滚动时反复强拉回底及弹层顶部裁切；`chat-view.js` 补全 `rAF`/节流清理、完成后保留上滑滚动位置与用户展开的工具步骤条、发送连点防重锁与环状 SVG 原位属性更新；
+    - **前后端契约与中止竞态闭环**：`agent-runner.js` 与 `chat-view.js` 严格模式确认弹窗接入 `AbortSignal` 彻底消除停止死锁，支持运行中实时切换 `read_only`/`strict` 与媒体水合中止；`card-library.mjs` & `diff-view.js` 实现二进制资产免乱码/免 Myers 行 Diff 与仅上传自定义封面时 `hasChanges` 准确上报；`session-store.mjs` 二次落盘保留 `lca-media://` 图片宽高与总大小预算守卫；`llm-dispatcher.js` 修复 Anthropic 对象型 SSE 错误帧 `[object Object]`；补齐 `workbench`/`home`/`ide`/`card-library`/`diff`/`settings` 异步序列号与销毁守卫、`sandbox-tools.mjs` 单文件搜索与 `edit_file` 4MB/目录防护、`api-client.js` 非 JSON 2xx 拦截、`storage.js` 删空方案回退及 `/llm/models` 断连取消；在 `tests/digital-simulation.test.mjs` 新增 `SIMULATION 7 / 8 / 9`（全套件 **68 / 68 全绿**）。
 
 ---
 
@@ -74,7 +78,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（POST JSON / GET Query、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘、自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（65 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、P0/P1/P2-7 协议与端到端数字模拟/故障注入套件 |
+| `tests/*.test.mjs` | **12 套 `node:test` 自动化测试（68 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、P0/P1/P2-7 协议、DOM 零重建保焦/浮层互斥/竞态与端到端数字模拟/故障注入套件 |
 
 ---
 

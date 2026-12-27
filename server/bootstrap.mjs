@@ -57,6 +57,7 @@ function readJsonBodyFallback(req) {
     });
 
     req.on('error', (err) => fail(err));
+    req.on('aborted', () => fail(new WorkspaceError('客户端中止了请求体传输', 499, 'REQUEST_ABORTED')));
   });
 }
 

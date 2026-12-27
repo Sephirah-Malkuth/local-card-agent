@@ -224,6 +224,18 @@ export async function toolEditFile(userCtx, workspaceId, args = {}) {
     throw new WorkspaceError('edit_file 的 old_text 不能为空', 400, 'EMPTY_OLD_TEXT');
   }
 
+  const stat = await fs.stat(absPath);
+  if (!stat.isFile()) {
+    throw new WorkspaceError(`目标不是文件："${relPath}"`, 400, 'NOT_A_FILE');
+  }
+  const ext = path.extname(absPath).toLowerCase();
+  if (BINARY_EXTENSIONS.has(ext)) {
+    throw new WorkspaceError(`拒绝编辑二进制文件："${relPath}"`, 400, 'BINARY_FILE');
+  }
+  if (stat.size > 4 * 1024 * 1024) {
+    throw new WorkspaceError(`文件超过 4MB 文本安全上限（${stat.size} 字节）："${relPath}"`, 400, 'FILE_TOO_LARGE');
+  }
+
   const rawBuf = await fs.readFile(absPath);
   if (isLikelyBinaryBuffer(rawBuf)) {
     throw new WorkspaceError(`拒绝编辑二进制文件："${relPath}"`, 400, 'BINARY_FILE');
@@ -291,6 +303,40 @@ export async function toolSearchFiles(userCtx, workspaceId, args = {}) {
   let timedOut = false;
   const deadline = Date.now() + DEFAULT_LIMITS.SEARCH_TIMEOUT_MS;
 
+  async function searchSingleFile(fullPath) {
+    if (timedOut || truncated) return;
+    const ext = path.extname(fullPath).toLowerCase();
+    if (BINARY_EXTENSIONS.has(ext)) return;
+
+    scannedFiles += 1;
+    if (scannedFiles > DEFAULT_LIMITS.SEARCH_MAX_FILES) {
+      truncated = true;
+      return;
+    }
+
+    const stat = await fs.stat(fullPath).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size > 1024 * 1024) return;
+
+    const buf = await fs.readFile(fullPath).catch(() => null);
+    if (!buf || isLikelyBinaryBuffer(buf)) return;
+
+    const relPath = path.relative(realBase, fullPath).replace(/\\/g, '/');
+    const lines = buf.toString('utf8').replace(/\r\n?/g, '\n').split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lines[i].toLowerCase().includes(lowerQuery)) {
+        matches.push({
+          path: relPath,
+          line: i + 1,
+          text: lines[i].slice(0, 240),
+        });
+        if (matches.length >= DEFAULT_LIMITS.SEARCH_MAX_RESULTS) {
+          truncated = true;
+          return;
+        }
+      }
+    }
+  }
+
   async function walk(currentDir) {
     if (timedOut || truncated) return;
     if (Date.now() > deadline) {
@@ -316,40 +362,18 @@ export async function toolSearchFiles(userCtx, workspaceId, args = {}) {
       }
       if (!item.isFile()) continue;
 
-      const ext = path.extname(item.name).toLowerCase();
-      if (BINARY_EXTENSIONS.has(ext)) continue;
-
-      scannedFiles += 1;
-      if (scannedFiles > DEFAULT_LIMITS.SEARCH_MAX_FILES) {
-        truncated = true;
-        return;
-      }
-
-      const stat = await fs.stat(fullPath).catch(() => null);
-      if (!stat || stat.size > 1024 * 1024) continue;
-
-      const buf = await fs.readFile(fullPath).catch(() => null);
-      if (!buf || isLikelyBinaryBuffer(buf)) continue;
-
-      const relPath = path.relative(realBase, fullPath).replace(/\\/g, '/');
-      const lines = buf.toString('utf8').replace(/\r\n?/g, '\n').split('\n');
-      for (let i = 0; i < lines.length; i += 1) {
-        if (lines[i].toLowerCase().includes(lowerQuery)) {
-          matches.push({
-            path: relPath,
-            line: i + 1,
-            text: lines[i].slice(0, 240),
-          });
-          if (matches.length >= DEFAULT_LIMITS.SEARCH_MAX_RESULTS) {
-            truncated = true;
-            return;
-          }
-        }
-      }
+      await searchSingleFile(fullPath);
     }
   }
 
-  await walk(startDir);
+  const startStat = await fs.stat(startDir);
+  if (startStat.isFile()) {
+    await searchSingleFile(startDir);
+  } else if (startStat.isDirectory()) {
+    await walk(startDir);
+  } else {
+    throw new WorkspaceError(`目标既不是文件也不是目录："${args.path || '.'}"`, 400, 'INVALID_TARGET');
+  }
 
   return {
     scope,

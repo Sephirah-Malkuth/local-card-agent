@@ -51,6 +51,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   WEB_SEARCH_DEFAULT_RESULTS: 5,
   WEB_SEARCH_MAX_RESULTS: 10,
   MULTIMODAL_IMAGE_MAX_BYTES: 800 * 1024,
+  MULTIMODAL_TOTAL_IMAGE_MAX_BYTES: Math.floor(2.6 * 1024 * 1024),
   MULTIMODAL_IMAGE_MAX_DIM: 1280,
   MULTIMODAL_MAX_IMAGES_PER_MSG: 4,
   ASSET_UPLOAD_MAX_BYTES: Math.floor(2.5 * 1024 * 1024),
@@ -329,8 +330,8 @@ export function buildReasoningUpstreamParams(
   if (provider === 'anthropic') {
     let budget = ANTHROPIC_THINKING_BUDGETS[effort] || ANTHROPIC_THINKING_BUDGETS.medium;
     const maxTok = Number(maxTokens);
-    if (Number.isFinite(maxTok) && maxTok > 1024 && budget >= maxTok) {
-      budget = Math.max(1024, Math.floor(maxTok - 1024));
+    if (Number.isFinite(maxTok) && maxTok > 0 && budget >= maxTok) {
+      budget = maxTok > 1024 ? Math.max(1024, Math.floor(maxTok - 1024)) : 1024;
     }
     out.thinking = { type: 'enabled', budget_tokens: budget };
     return out;

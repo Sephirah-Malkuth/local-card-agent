@@ -41,6 +41,7 @@ export function createIdeView(container, {
   onBackHome,
   onOpenSettings,
   onSettingsChanged = null,
+  onCloseGlobalPopovers = null,
   onSwitchToPureChat,
   onSessionArchived,
   onSessionMutated,
@@ -50,6 +51,8 @@ export function createIdeView(container, {
   let centerMode = 'editor'; // 'editor' | 'diff' | 'checkpoints'
   let fileScope = 'card'; // 'card' | 'tw'
   let fileEntries = [];
+  let hasLoadedTree = false;
+  let fileTreeSeq = 0;
   let selectedFilePath = '';
   let selectedFileScope = 'card';
   let fileContent = '';
@@ -62,6 +65,7 @@ export function createIdeView(container, {
   let fileNoticeErr = false;
   let openFileSeq = 0;
   let pendingLeaveAction = null;
+  let editorLiveRefs = null;
   let diffViewInstance = null;
   let chatViewInstance = null;
   let destroyed = false;
@@ -190,7 +194,7 @@ export function createIdeView(container, {
       mountOrRefreshDiffPanel('checkpoints');
     } else if (nextTab === 'files') {
       centerMode = 'editor';
-      loadFileTree();
+      loadFileTree({ silent: hasLoadedTree });
     }
     syncActivePanes();
   }
@@ -228,12 +232,14 @@ export function createIdeView(container, {
         initialTab: targetTab,
         showHeader: false,
         onApplied: () => {
-          loadFileTree();
-          if (selectedFilePath) openFile(selectedFilePath, selectedFileScope);
+          loadFileTree({ silent: true });
+          if (selectedFilePath && !hasUnsavedEdits()) {
+            openFile(selectedFilePath, selectedFileScope, { keepCenterMode: true, silentReload: true });
+          }
         },
         onRestored: () => {
-          loadFileTree();
-          if (selectedFilePath) openFile(selectedFilePath, selectedFileScope);
+          loadFileTree({ silent: true });
+          if (selectedFilePath) openFile(selectedFilePath, selectedFileScope, { keepCenterMode: true });
         },
       });
       diffViewInstance.activate();
@@ -277,30 +283,38 @@ export function createIdeView(container, {
     );
   }
 
-  async function loadFileTree() {
-    treeListEl.innerHTML = '<div class="lca-muted" style="padding:10px;">正在列出文件...</div>';
+  async function loadFileTree({ silent = false } = {}) {
+    const seq = ++fileTreeSeq;
+    const requestedScope = fileScope;
+    if (!silent) {
+      treeListEl.innerHTML = '<div class="lca-muted" style="padding:10px;">正在列出文件...</div>';
+    }
     try {
       const resp = await apiClient.executeTool(workspaceId, TOOL_NAMES.LIST_FILES, {
-        scope: fileScope,
+        scope: requestedScope,
         max_depth: 5,
       });
-      if (destroyed) return;
+      if (destroyed || seq !== fileTreeSeq || requestedScope !== fileScope) return;
       fileEntries = (resp?.output?.entries || []).filter((e) => e.type === 'file');
+      hasLoadedTree = true;
       renderFileTree();
-      if (!selectedFilePath && fileScope === 'card' && fileEntries.length > 0) {
+      if (!selectedFilePath && requestedScope === 'card' && fileEntries.length > 0) {
         const preferred = fileEntries.find((f) => f.path.endsWith('description.md') || f.path.endsWith('card.json')) || fileEntries[0];
         await openFile(preferred.path, 'card');
       }
     } catch (err) {
-      if (destroyed) return;
-      treeListEl.replaceChildren(el('div', {
-        className: 'lca-callout is-danger',
-        textContent: `无法列出文件：${err.message}`,
-      }));
+      if (destroyed || seq !== fileTreeSeq || requestedScope !== fileScope) return;
+      if (!silent) {
+        treeListEl.replaceChildren(el('div', {
+          className: 'lca-callout is-danger',
+          textContent: `无法列出文件：${err.message}`,
+        }));
+      }
     }
   }
 
   function renderFileTree() {
+    const prevTreeTop = treeListEl.scrollTop;
     treeListEl.innerHTML = '';
     if (fileEntries.length === 0) {
       treeListEl.appendChild(el('div', {
@@ -325,24 +339,28 @@ export function createIdeView(container, {
         el('span', { className: 'lca-muted', textContent: `${Math.max(1, Math.round((f.size || 0) / 1024))}K` }),
       ]));
     }
+    treeListEl.scrollTop = prevTreeTop;
   }
 
-  async function openFile(relPath, scope, { keepCenterMode = false } = {}) {
+  async function openFile(relPath, scope, { keepCenterMode = false, silentReload = false } = {}) {
     const seq = ++openFileSeq;
-    pendingLeaveAction = null;
-    selectedFilePath = relPath;
-    selectedFileScope = scope;
-    fileLoading = true;
-    fileTruncated = false;
-    fileTotalLines = 0;
-    fileNotice = '';
-    fileNoticeErr = false;
-    if (!keepCenterMode) {
-      centerMode = 'editor';
+    const isSameFile = selectedFilePath === relPath && selectedFileScope === scope;
+    if (!silentReload || !isSameFile) {
+      pendingLeaveAction = null;
+      selectedFilePath = relPath;
+      selectedFileScope = scope;
+      fileLoading = true;
+      fileTruncated = false;
+      fileTotalLines = 0;
+      fileNotice = '';
+      fileNoticeErr = false;
+      if (!keepCenterMode) {
+        centerMode = 'editor';
+      }
+      renderFileTree();
+      renderEditor();
+      syncActivePanes();
     }
-    renderFileTree();
-    renderEditor();
-    syncActivePanes();
 
     try {
       // Load paginated chunks up to 12 pages (~288KB); if file still has_more, lock read-only to prevent truncation loss!
@@ -367,7 +385,11 @@ export function createIdeView(container, {
         startLine = (out.end_line || startLine) + 1;
       }
       if (destroyed || seq !== openFileSeq) return;
-      fileContent = combined.join('\n');
+      const nextContent = combined.join('\n');
+      if (silentReload && isSameFile && nextContent === fileContent && stillHasMore === fileTruncated) {
+        return;
+      }
+      fileContent = nextContent;
       fileOriginalContent = fileContent;
       fileTruncated = stillHasMore;
       fileTotalLines = totalLines;
@@ -375,50 +397,118 @@ export function createIdeView(container, {
         fileNotice = `该文件较大（共 ${totalLines} 行），当前仅预览前段内容，已自动锁定为只读以防覆盖截断；如需修改请交由 Agent 使用 edit_file 精准替换。`;
         fileNoticeErr = false;
       }
+      if (silentReload && isSameFile && editorLiveRefs?.area && !fileTruncated) {
+        const prevTop = editorLiveRefs.area.scrollTop;
+        editorLiveRefs.area.value = fileContent;
+        editorLiveRefs.area.scrollTop = prevTop;
+        syncEditorChromeInPlace();
+        return;
+      }
     } catch (err) {
       if (destroyed || seq !== openFileSeq) return;
+      if (silentReload && isSameFile) return;
       fileContent = '';
       fileOriginalContent = '';
       fileTruncated = false;
       fileNotice = `读取文件失败：${err.message}`;
       fileNoticeErr = true;
     } finally {
-      if (!destroyed && seq === openFileSeq) {
+      if (!destroyed && seq === openFileSeq && (!silentReload || fileLoading)) {
         fileLoading = false;
         renderEditor();
       }
     }
   }
 
+  function renderEditorNoticeInto(noticeSlot) {
+    noticeSlot.innerHTML = '';
+    if (!fileNotice) return;
+    const noticeChildren = [el('div', { textContent: fileNotice })];
+    if (pendingLeaveAction) {
+      noticeChildren.push(el('div', { className: 'lca-row', style: { marginTop: '6px' } }, [
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm is-danger',
+          textContent: `放弃修改并${pendingLeaveAction.actionDesc}`,
+          onClick: () => {
+            const fn = pendingLeaveAction?.actionFn;
+            pendingLeaveAction = null;
+            fileContent = fileOriginalContent;
+            fn?.();
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: '继续编辑',
+          onClick: () => {
+            pendingLeaveAction = null;
+            fileNotice = '';
+            fileNoticeErr = false;
+            syncEditorChromeInPlace();
+          },
+        }),
+      ]));
+    }
+    noticeSlot.appendChild(el('div', {
+      className: `lca-callout ${fileNoticeErr ? 'is-danger' : 'is-info'}`,
+      style: { margin: '6px 10px' },
+    }, noticeChildren));
+  }
+
+  function syncEditorChromeInPlace() {
+    if (!editorLiveRefs) {
+      renderEditor();
+      return;
+    }
+    const { readOnly, statusPill, saveBtn, noticeSlot } = editorLiveRefs;
+    const isDirty = !readOnly && fileContent !== fileOriginalContent;
+    if (!readOnly) {
+      statusPill.className = `lca-pill ${isDirty ? 'is-warn' : 'is-ok'}`;
+      statusPill.textContent = isDirty ? '未保存' : '已同步';
+    }
+    if (saveBtn) {
+      saveBtn.disabled = !isDirty || fileSaving;
+      saveBtn.textContent = fileSaving ? '保存中...' : '保存文件';
+    }
+    renderEditorNoticeInto(noticeSlot);
+  }
+
   async function saveCurrentFile() {
     if (!selectedFilePath || selectedFileScope !== 'card' || fileTruncated || fileSaving) return;
+    const savingSeq = openFileSeq;
+    const savingPath = selectedFilePath;
+    const savingContent = fileContent;
     fileSaving = true;
     pendingLeaveAction = null;
     fileNotice = '';
     fileNoticeErr = false;
-    renderEditor();
+    syncEditorChromeInPlace();
     try {
       await apiClient.executeTool(workspaceId, TOOL_NAMES.WRITE_FILE, {
-        path: selectedFilePath,
-        content: fileContent,
+        path: savingPath,
+        content: savingContent,
       });
-      if (destroyed) return;
-      fileOriginalContent = fileContent;
-      fileNotice = `已保存 ${selectedFilePath}（可切换 Diff 视图查看变动并热回写酒馆）。`;
+      if (destroyed || savingSeq !== openFileSeq) return;
+      fileOriginalContent = savingContent;
+      fileNotice = `已保存 ${savingPath}（可切换 Diff 视图查看变动并热回写酒馆）。`;
       fileNoticeErr = false;
       diffViewInstance?.refresh?.();
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || savingSeq !== openFileSeq) return;
       fileNotice = `保存失败：${err.message}`;
       fileNoticeErr = true;
     } finally {
       fileSaving = false;
-      if (!destroyed) renderEditor();
+      if (!destroyed && savingSeq === openFileSeq) {
+        syncEditorChromeInPlace();
+      }
     }
   }
 
   function renderEditor() {
     editorSlot.innerHTML = '';
+    editorLiveRefs = null;
 
     if (!selectedFilePath) {
       editorSlot.appendChild(el('div', {
@@ -455,41 +545,9 @@ export function createIdeView(container, {
       ]),
       saveBtn,
     ]);
-    editorSlot.appendChild(head);
-
-    if (fileNotice) {
-      const noticeChildren = [el('div', { textContent: fileNotice })];
-      if (pendingLeaveAction) {
-        noticeChildren.push(el('div', { className: 'lca-row', style: { marginTop: '6px' } }, [
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm is-danger',
-            textContent: `放弃修改并${pendingLeaveAction.actionDesc}`,
-            onClick: () => {
-              const fn = pendingLeaveAction?.actionFn;
-              pendingLeaveAction = null;
-              fileContent = fileOriginalContent;
-              fn?.();
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm',
-            textContent: '继续编辑',
-            onClick: () => {
-              pendingLeaveAction = null;
-              fileNotice = '';
-              fileNoticeErr = false;
-              renderEditor();
-            },
-          }),
-        ]));
-      }
-      editorSlot.appendChild(el('div', {
-        className: `lca-callout ${fileNoticeErr ? 'is-danger' : 'is-info'}`,
-        style: { margin: '6px 10px' },
-      }, noticeChildren));
-    }
+    const noticeSlot = el('div');
+    renderEditorNoticeInto(noticeSlot);
+    editorSlot.append(head, noticeSlot);
 
     if (fileLoading) {
       editorSlot.appendChild(el('div', { className: 'lca-muted', style: { padding: '12px' }, textContent: '正在加载文件内容...' }));
@@ -511,6 +569,7 @@ export function createIdeView(container, {
     });
     if (readOnly) area.readOnly = true;
     editorSlot.appendChild(area);
+    editorLiveRefs = { readOnly, statusPill, saveBtn, noticeSlot, area };
   }
 
   chatViewInstance = createChatView(chatPane, {
@@ -523,13 +582,14 @@ export function createIdeView(container, {
     onOpenSettings,
     onBackHome,
     onSettingsChanged,
+    onCloseGlobalPopovers,
     onSessionArchived,
     onSessionMutated,
     onWorkspaceDiffChanged: () => {
-      loadFileTree();
+      loadFileTree({ silent: true });
       diffViewInstance?.refresh?.();
       if (selectedFilePath && selectedFileScope === 'card' && fileContent === fileOriginalContent) {
-        openFile(selectedFilePath, 'card', { keepCenterMode: true });
+        openFile(selectedFilePath, 'card', { keepCenterMode: true, silentReload: true });
       }
     },
   });
@@ -550,10 +610,18 @@ export function createIdeView(container, {
         loadFileTree(),
       ]);
     },
-    refresh() {
+    refresh(opts = {}) {
       if (destroyed) return;
-      chatViewInstance?.refresh?.();
-      diffViewInstance?.refresh?.();
+      chatViewInstance?.refresh?.(opts);
+      if (!opts?.schemeOnly) {
+        diffViewInstance?.refresh?.();
+      }
+    },
+    closePopovers() {
+      chatViewInstance?.closePopovers?.();
+    },
+    handleEscape() {
+      return Boolean(chatViewInstance?.handleEscape?.());
     },
     getActiveSessionId() {
       return chatViewInstance?.getActiveSessionId?.() || '';

@@ -192,6 +192,57 @@ export function buildContextRingSvgMarkup(ratio = 0, level = 'normal') {
   </svg>`;
 }
 
+/**
+ * Updates a ring button in-place without tearing down SVG DOM on every keystroke.
+ * Falls back cleanly to innerHTML in minimal non-SVG test DOMs.
+ */
+export function updateContextRingButton(btn, ratio = 0, level = 'normal') {
+  if (!btn) return;
+  const clamped = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const visualRatio = clamped > 0 ? Math.max(0.04, clamped) : 0;
+  const offset = (RING_CIRCUMFERENCE * (1 - visualRatio)).toFixed(2);
+  const strokeColor = level === 'danger'
+    ? 'var(--lca-danger)'
+    : (level === 'warn' ? 'var(--lca-warn)' : 'var(--lca-accent)');
+
+  const doc = globalThis.document;
+  if (doc && typeof doc.createElementNS === 'function') {
+    if (!btn._lcaRingProgressCircle) {
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const svg = doc.createElementNS(SVG_NS, 'svg');
+      svg.setAttribute('class', 'lca-svg lca-ring-svg');
+      svg.setAttribute('viewBox', '0 0 20 20');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('aria-hidden', 'true');
+
+      const track = doc.createElementNS(SVG_NS, 'circle');
+      track.setAttribute('cx', '10');
+      track.setAttribute('cy', '10');
+      track.setAttribute('r', String(RING_RADIUS));
+      track.setAttribute('stroke', 'var(--lca-border-strong)');
+      track.setAttribute('stroke-width', '2');
+
+      const prog = doc.createElementNS(SVG_NS, 'circle');
+      prog.setAttribute('cx', '10');
+      prog.setAttribute('cy', '10');
+      prog.setAttribute('r', String(RING_RADIUS));
+      prog.setAttribute('stroke-width', '2.2');
+      prog.setAttribute('stroke-linecap', 'round');
+      prog.setAttribute('stroke-dasharray', RING_CIRCUMFERENCE.toFixed(2));
+      prog.setAttribute('transform', 'rotate(-90 10 10)');
+
+      svg.append(track, prog);
+      btn.replaceChildren(svg);
+      btn._lcaRingProgressCircle = prog;
+    }
+    btn._lcaRingProgressCircle.setAttribute('stroke', strokeColor);
+    btn._lcaRingProgressCircle.setAttribute('stroke-dashoffset', offset);
+    return;
+  }
+
+  btn.innerHTML = buildContextRingSvgMarkup(ratio, level);
+}
+
 export function renderContextPopoverContent(containerEl, usage, { onWindowChanged, onCompactSession = null } = {}) {
   containerEl.innerHTML = '';
 

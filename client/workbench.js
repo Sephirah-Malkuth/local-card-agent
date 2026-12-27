@@ -38,6 +38,7 @@ const WINDOW_LABELS = {
 export function createWorkbench() {
   let isOpen = false;
   let hasMountedView = false;
+  let destroyed = false;
   let activeView = 'home'; // 'onboarding' | 'home' | 'library' | 'chat' | 'ide' | 'diff' | 'settings'
   let health = null;
   let healthError = '';
@@ -47,6 +48,10 @@ export function createWorkbench() {
   let lastKnownSessionMeta = null;
   let sidebarSessions = [];
   let envPopoverOpen = false;
+  let viewSeq = 0;
+  let healthSeq = 0;
+  let sidebarSeq = 0;
+  let refreshing = false;
   const disposers = [];
 
   const diagnostics = createDiagnosticsCollector();
@@ -257,7 +262,7 @@ export function createWorkbench() {
           updateSettings({ channel: CHANNEL_MODES.ST });
           closeEnvPopover();
           refreshHeaderMeta();
-          activeViewInstance?.refresh?.();
+          activeViewInstance?.refresh?.({ schemeOnly: true });
         },
       },
       ...(settings.customProfiles || []).map((prof) => ({
@@ -269,7 +274,7 @@ export function createWorkbench() {
           updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: prof.id });
           closeEnvPopover();
           refreshHeaderMeta();
-          activeViewInstance?.refresh?.();
+          activeViewInstance?.refresh?.({ schemeOnly: true });
         },
       })),
     ];
@@ -325,6 +330,7 @@ export function createWorkbench() {
 
     if (shouldHideSidebar) return;
 
+    const prevSidebarTop = sidebar.querySelector('.lca-sidebar-scroll')?.scrollTop || 0;
     sidebar.innerHTML = '';
     const scroll = document.createElement('div');
     scroll.className = 'lca-sidebar-scroll';
@@ -443,24 +449,29 @@ export function createWorkbench() {
     }
 
     sidebar.appendChild(scroll);
+    scroll.scrollTop = prevSidebarTop;
   }
 
   async function refreshSidebarSessions() {
+    const seq = ++sidebarSeq;
     if (!health?.ok) {
       sidebarSessions = [];
-      renderSidebar();
+      if (!destroyed) renderSidebar();
       return;
     }
     try {
       const resp = await apiClient.listAllSessions({ includeArchived: false, limit: 25 });
+      if (destroyed || seq !== sidebarSeq) return;
       sidebarSessions = resp?.sessions || [];
     } catch {
+      if (destroyed || seq !== sidebarSeq) return;
       sidebarSessions = [];
     }
     renderSidebar();
   }
 
   function refreshHeaderMeta() {
+    if (destroyed) return;
     const settings = getSettings();
     const scheme = getActiveApiSchemeSummary();
     envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆通道';
@@ -473,10 +484,14 @@ export function createWorkbench() {
   }
 
   async function probeHealth() {
+    const seq = ++healthSeq;
     try {
-      health = await apiClient.getHealth();
+      const nextHealth = await apiClient.getHealth();
+      if (destroyed || seq !== healthSeq) return health;
+      health = nextHealth;
       healthError = '';
     } catch (err) {
+      if (destroyed || seq !== healthSeq) return health;
       health = null;
       healthError = err?.message || '无法连接 Server Plugin';
       diagnostics.recordError('health-check', err);
@@ -503,6 +518,8 @@ export function createWorkbench() {
   }
 
   async function showView(viewName, viewOptions = {}) {
+    if (destroyed) return;
+    const seq = ++viewSeq;
     closeEnvPopover();
     activeView = viewName;
     hasMountedView = true;
@@ -558,9 +575,11 @@ export function createWorkbench() {
         onOpenSettings: (initialSubpage = 'root') => showView('settings', { initialSubpage }),
         onSettingsChanged: () => refreshHeaderMeta(),
         onSessionMutated: () => refreshSidebarSessions(),
+        onCloseGlobalPopovers: () => closeEnvPopover(),
       });
       activeViewInstance = homeView;
       await homeView.activate();
+      if (destroyed || seq !== viewSeq) return;
       refreshSidebarSessions();
       return;
     }
@@ -612,6 +631,7 @@ export function createWorkbench() {
         onBackHome: () => showView('home'),
         onOpenSettings: (initialSubpage = 'root') => showView('settings', { initialSubpage }),
         onSettingsChanged: () => refreshHeaderMeta(),
+        onCloseGlobalPopovers: () => closeEnvPopover(),
         onSwitchToPureChat: ({ workspaceId, sessionId, draftText }) => {
           updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
           showView('chat', { workspaceId, sessionId, draftText });
@@ -625,6 +645,7 @@ export function createWorkbench() {
       chatViewInstance = ideView;
       activeViewInstance = ideView;
       await ideView.activate(viewOptions);
+      if (destroyed || seq !== viewSeq) return;
       refreshSidebarSessions();
       return;
     }
@@ -677,6 +698,7 @@ export function createWorkbench() {
         });
       },
       onSettingsChanged: () => refreshHeaderMeta(),
+      onCloseGlobalPopovers: () => closeEnvPopover(),
       onSessionArchived: () => {
         refreshSidebarSessions();
         showView('home');
@@ -685,6 +707,7 @@ export function createWorkbench() {
     });
     activeViewInstance = chatViewInstance;
     await chatViewInstance.activate(viewOptions);
+    if (destroyed || seq !== viewSeq) return;
     refreshSidebarSessions();
   }
 
@@ -695,6 +718,7 @@ export function createWorkbench() {
   }
 
   async function open(preferredView = null) {
+    if (destroyed) return;
     isOpen = true;
     const settings = getSettings();
     applyTheme();
@@ -705,6 +729,7 @@ export function createWorkbench() {
     viewport.syncViewport();
 
     await probeHealth();
+    if (destroyed || !isOpen) return;
 
     const targetView = preferredView
       || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'home');
@@ -751,16 +776,25 @@ export function createWorkbench() {
   };
   const onEnvClick = (e) => {
     e.stopPropagation();
-    envPopoverOpen = !envPopoverOpen;
+    const opening = !envPopoverOpen;
+    if (opening) {
+      activeViewInstance?.closePopovers?.();
+    }
+    envPopoverOpen = opening;
     renderEnvPopover();
   };
   const onRefreshClick = async () => {
+    if (refreshing || destroyed) return;
+    refreshing = true;
     refreshBtn.classList.add('lca-spinning');
     try {
       await probeHealth();
+      if (destroyed) return;
       await activeViewInstance?.refresh?.();
+      if (destroyed) return;
       await refreshSidebarSessions();
     } finally {
+      refreshing = false;
       refreshBtn.classList.remove('lca-spinning');
     }
   };
@@ -779,7 +813,7 @@ export function createWorkbench() {
     updateSettings({ theme: next });
     applyTheme();
     if (activeView === 'settings') {
-      activeViewInstance?.refresh?.();
+      activeViewInstance?.refresh?.({ reason: 'theme' });
     }
   };
   const onSettingsClick = () => {
@@ -796,8 +830,14 @@ export function createWorkbench() {
   };
   const onKeyDown = (e) => {
     if (e.key === 'Escape' && isOpen) {
-      if (envPopoverOpen) closeEnvPopover();
-      else close();
+      if (envPopoverOpen) {
+        closeEnvPopover();
+        return;
+      }
+      if (activeViewInstance?.handleEscape?.()) {
+        return;
+      }
+      close();
     }
   };
 
@@ -836,6 +876,8 @@ export function createWorkbench() {
     close,
     toggle,
     destroy() {
+      destroyed = true;
+      isOpen = false;
       agentRunner.stop();
       diagnostics.detachGlobalErrorListeners();
       frontendInspector.detach();

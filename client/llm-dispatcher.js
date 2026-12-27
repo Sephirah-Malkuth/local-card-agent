@@ -119,12 +119,15 @@ export function extractSsePayloadDelta(obj) {
     return { content: '', reasoning: '', done: true, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: Boolean(obj.abortedBySentinel), usage };
   }
   if (obj.type === 'error') {
+    const errMsg = typeof obj.error === 'string'
+      ? obj.error
+      : (obj.error?.message || (obj.error && typeof obj.error === 'object' ? JSON.stringify(obj.error) : '上游错误'));
     return {
       content: '',
       reasoning: '',
       done: true,
-      error: String(obj.error || '上游错误'),
-      errorCode: obj.code ? String(obj.code) : null,
+      error: String(errMsg || '上游错误'),
+      errorCode: obj.code ? String(obj.code) : (obj.error?.type ? String(obj.error.type) : null),
       suggestedReasoningEffort: obj.suggestedReasoningEffort ? String(obj.suggestedReasoningEffort) : null,
       abortedBySentinel: false,
       usage,

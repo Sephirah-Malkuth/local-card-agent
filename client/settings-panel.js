@@ -264,6 +264,11 @@ export function renderSettingsPanel(container, {
 
   function navigateTo(nextPage) {
     const changed = nextPage !== subPage;
+    if (changed && activeFetchCtrl) {
+      activeFetchCtrl.abort('NAVIGATED');
+      activeFetchCtrl = null;
+      fetchingModels = false;
+    }
     subPage = nextPage;
     statusBanner = '';
     statusIsError = false;
@@ -714,94 +719,42 @@ export function renderSettingsPanel(container, {
       urlInput,
     ]));
 
-    card.appendChild(el('div', { className: 'lca-field' }, [
-      el('label', { textContent: 'API Key（仅保存在当前浏览器 localStorage）' }),
-      el('div', { className: 'lca-input-with-btn' }, [
-        keyInput,
-        el('button', {
-          type: 'button',
-          className: 'lca-btn is-sm',
-          textContent: showApiKeyPlain ? '隐藏' : '显示',
-          onClick: () => {
-            showApiKeyPlain = !showApiKeyPlain;
-            render();
-          },
-        }),
-      ]),
-    ]));
-
-    // Model field + Fetch Models button + Searchable picker
-    const fetchBtn = el('button', {
+    const toggleKeyBtn = el('button', {
       type: 'button',
       className: 'lca-btn is-sm',
-      disabled: fetchingModels || !apiClient?.fetchCustomModels,
-      textContent: fetchingModels ? '拉取中...' : '一键拉取模型列表',
-      onClick: async () => {
-        const baseUrl = editorDraft.baseUrl.trim();
-        if (!baseUrl) {
-          fetchModelsMsg = '请先填写 Base URL 再拉取模型列表。';
-          fetchModelsErr = true;
-          render();
-          return;
-        }
-        fetchingModels = true;
-        fetchModelsMsg = '';
-        fetchModelsErr = false;
-        activeFetchCtrl?.abort('REPLACED');
-        activeFetchCtrl = new AbortController();
-        render();
-        try {
-          const resp = await apiClient.fetchCustomModels({
-            baseUrl,
-            apiKey: editorDraft.apiKey,
-          }, activeFetchCtrl.signal);
-          if (destroyed) return;
-          fetchedModels = Array.isArray(resp?.models) ? resp.models : [];
-          if (fetchedModels.length === 0) {
-            fetchModelsMsg = '上游未返回任何模型条目，请直接在上方手动输入模型名。';
-            fetchModelsErr = true;
-          } else {
-            fetchModelsMsg = `已拉取 ${fetchedModels.length} 个模型，可在下方搜索点击填入（上方输入框仍支持手填）。`;
-            fetchModelsErr = false;
-          }
-        } catch (err) {
-          if (destroyed || err?.name === 'AbortError') return;
-          fetchModelsMsg = `${err?.message || '拉取模型列表失败'}（可继续在上方手动输入模型名）`;
-          fetchModelsErr = true;
-        } finally {
-          activeFetchCtrl = null;
-          fetchingModels = false;
-          if (!destroyed) render();
-        }
+      textContent: showApiKeyPlain ? '隐藏' : '显示',
+      onClick: () => {
+        showApiKeyPlain = !showApiKeyPlain;
+        keyInput.type = showApiKeyPlain ? 'text' : 'password';
+        toggleKeyBtn.textContent = showApiKeyPlain ? '隐藏' : '显示';
       },
     });
 
     card.appendChild(el('div', { className: 'lca-field' }, [
-      el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '4px' } }, [
-        el('label', { style: { marginBottom: '0' }, textContent: '模型名 (model)' }),
-        fetchBtn,
+      el('label', { textContent: 'API Key（仅保存在当前浏览器 localStorage）' }),
+      el('div', { className: 'lca-input-with-btn' }, [
+        keyInput,
+        toggleKeyBtn,
       ]),
-      modelInput,
     ]));
 
-    if (fetchModelsMsg) {
-      card.appendChild(el('div', {
-        className: `lca-callout ${fetchModelsErr ? 'is-warn' : 'is-info'}`,
-        textContent: fetchModelsMsg,
-      }));
-    }
+    // Persistent slots so fetching models NEVER destroys form inputs (name/baseUrl/key/model)!
+    const fetchStatusSlot = el('div');
+    const pickerSlot = el('div');
 
-    if (fetchedModels.length > 0) {
+    const renderFetchStatusAndPicker = () => {
+      fetchStatusSlot.innerHTML = '';
+      if (fetchModelsMsg) {
+        fetchStatusSlot.appendChild(el('div', {
+          className: `lca-callout ${fetchModelsErr ? 'is-warn' : 'is-info'}`,
+          textContent: fetchModelsMsg,
+        }));
+      }
+
+      pickerSlot.innerHTML = '';
+      if (fetchedModels.length === 0) return;
+
       const pickerBox = el('div', { className: 'lca-model-picker' });
-      const searchInput = el('input', {
-        className: 'lca-input',
-        placeholder: `搜索筛选模型（共 ${fetchedModels.length} 个）...`,
-        value: modelSearch,
-        onInput: (e) => {
-          modelSearch = e.target.value;
-          renderModelListOnly(modelListEl);
-        },
-      });
       const modelListEl = el('div', { className: 'lca-model-list' });
 
       const renderModelListOnly = (targetEl) => {
@@ -837,10 +790,86 @@ export function renderSettingsPanel(container, {
         }
       };
 
+      const searchInput = el('input', {
+        className: 'lca-input',
+        placeholder: `搜索筛选模型（共 ${fetchedModels.length} 个）...`,
+        value: modelSearch,
+        onInput: (e) => {
+          modelSearch = e.target.value;
+          renderModelListOnly(modelListEl);
+        },
+      });
+
       renderModelListOnly(modelListEl);
       pickerBox.append(searchInput, modelListEl);
-      card.appendChild(pickerBox);
-    }
+      pickerSlot.appendChild(pickerBox);
+    };
+
+    // Model field + Fetch Models button + Searchable picker
+    const fetchBtn = el('button', {
+      type: 'button',
+      className: 'lca-btn is-sm',
+      disabled: fetchingModels || !apiClient?.fetchCustomModels,
+      textContent: fetchingModels ? '拉取中...' : '一键拉取模型列表',
+      onClick: async () => {
+        const baseUrl = editorDraft.baseUrl.trim();
+        if (!baseUrl) {
+          fetchModelsMsg = '请先填写 Base URL 再拉取模型列表。';
+          fetchModelsErr = true;
+          renderFetchStatusAndPicker();
+          return;
+        }
+        fetchingModels = true;
+        fetchModelsMsg = '';
+        fetchModelsErr = false;
+        activeFetchCtrl?.abort('REPLACED');
+        const ctrl = new AbortController();
+        activeFetchCtrl = ctrl;
+        fetchBtn.disabled = true;
+        fetchBtn.textContent = '拉取中...';
+        renderFetchStatusAndPicker();
+        try {
+          const resp = await apiClient.fetchCustomModels({
+            baseUrl,
+            apiKey: editorDraft.apiKey,
+          }, ctrl.signal);
+          if (destroyed || activeFetchCtrl !== ctrl) return;
+          fetchedModels = Array.isArray(resp?.models) ? resp.models : [];
+          if (fetchedModels.length === 0) {
+            fetchModelsMsg = '上游未返回任何模型条目，请直接在上方手动输入模型名。';
+            fetchModelsErr = true;
+          } else {
+            fetchModelsMsg = `已拉取 ${fetchedModels.length} 个模型，可在下方搜索点击填入（上方输入框仍支持手填）。`;
+            fetchModelsErr = false;
+          }
+        } catch (err) {
+          if (destroyed || activeFetchCtrl !== ctrl || err?.name === 'AbortError') return;
+          fetchModelsMsg = `${err?.message || '拉取模型列表失败'}（可继续在上方手动输入模型名）`;
+          fetchModelsErr = true;
+        } finally {
+          if (activeFetchCtrl === ctrl) {
+            activeFetchCtrl = null;
+            fetchingModels = false;
+            if (!destroyed && subPage === 'api-editor') {
+              fetchBtn.disabled = !apiClient?.fetchCustomModels;
+              fetchBtn.textContent = '一键拉取模型列表';
+              renderFetchStatusAndPicker();
+            }
+          }
+        }
+      },
+    });
+
+    card.appendChild(el('div', { className: 'lca-field' }, [
+      el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '4px' } }, [
+        el('label', { style: { marginBottom: '0' }, textContent: '模型名 (model)' }),
+        fetchBtn,
+      ]),
+      modelInput,
+    ]));
+
+    renderFetchStatusAndPicker();
+    card.append(fetchStatusSlot, pickerSlot);
 
     // Level 3 collapsible advanced inference params (default all empty!)
     card.appendChild(buildParamsFoldSection({
@@ -1121,18 +1150,23 @@ export function renderSettingsPanel(container, {
             twBusy = true;
             twActionMsg = '';
             twActionErr = false;
+            activeFetchCtrl?.abort('REPLACED');
+            const ctrl = new AbortController();
+            activeFetchCtrl = ctrl;
             render();
             try {
-              const res = await apiClient.directUpdateTw();
-              if (destroyed) return;
+              const res = await apiClient.directUpdateTw(ctrl.signal);
+              if (destroyed || activeFetchCtrl !== ctrl) return;
               twActionMsg = `直接拉取成功！已解包 ${res.extractedCount} 个文件（${res.status?.skillCount || 0} 个技能${res.version ? `，v${res.version}` : ''}），已通过自检且保留了你的自定义区块。`;
               twActionErr = false;
               await onRecheckHealth?.();
-            } catch (err) {
               if (destroyed) return;
+            } catch (err) {
+              if (destroyed || err?.name === 'AbortError') return;
               twActionMsg = `直接拉取失败：${err.message}`;
               twActionErr = true;
             } finally {
+              if (activeFetchCtrl === ctrl) activeFetchCtrl = null;
               twBusy = false;
               if (!destroyed) render();
             }
@@ -1163,6 +1197,7 @@ export function renderSettingsPanel(container, {
                   twActionMsg = `已从 .tw-backup 回滚 TW 工作区（版本：${res.status?.frontDoorVersion || '已恢复'}）。`;
                   twActionErr = false;
                   await onRecheckHealth?.();
+                  if (destroyed) return;
                 } catch (err) {
                   if (destroyed) return;
                   twActionMsg = `回滚失败：${err.message}`;
@@ -1213,6 +1248,7 @@ export function renderSettingsPanel(container, {
                     twActionMsg = `已将暂存新版应用到 TW 工作区（v${res.version || '最新'}）并通过自检。`;
                     twActionErr = false;
                     await onRecheckHealth?.();
+                    if (destroyed) return;
                   } catch (err) {
                     if (destroyed) return;
                     twActionMsg = `应用暂存失败：${err.message}`;
@@ -1266,18 +1302,23 @@ export function renderSettingsPanel(container, {
                 twBusy = true;
                 twActionMsg = '';
                 twActionErr = false;
+                activeFetchCtrl?.abort('REPLACED');
+                const ctrl = new AbortController();
+                activeFetchCtrl = ctrl;
                 render();
                 try {
-                  twSmartStaged = await apiClient.stageSmartUpdateTw();
-                  if (destroyed) return;
+                  twSmartStaged = await apiClient.stageSmartUpdateTw(ctrl.signal);
+                  if (destroyed || activeFetchCtrl !== ctrl) return;
                   twActionMsg = '已将官方新版 TW 拉取到隔离暂存目录（不影响现有工作区），请选择发起迁移会话或直接应用。';
                   twActionErr = false;
                   await onRecheckHealth?.();
-                } catch (err) {
                   if (destroyed) return;
+                } catch (err) {
+                  if (destroyed || err?.name === 'AbortError') return;
                   twActionMsg = `拉取暂存失败：${err.message}`;
                   twActionErr = true;
                 } finally {
+                  if (activeFetchCtrl === ctrl) activeFetchCtrl = null;
                   twBusy = false;
                   if (!destroyed) render();
                 }
@@ -1656,6 +1697,25 @@ export function renderSettingsPanel(container, {
       ]);
       methodSelect.value = webSearchDraft.method;
 
+      const searchKeyInput = el('input', {
+        className: 'lca-input',
+        type: showSearchKeyPlain ? 'text' : 'password',
+        autocomplete: 'off',
+        placeholder: 'tvly-... / sk-...（留空表示无需密钥）',
+        value: webSearchDraft.apiKey,
+        onInput: (e) => { webSearchDraft.apiKey = e.target.value; },
+      });
+      const toggleSearchKeyBtn = el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        textContent: showSearchKeyPlain ? '隐藏' : '显示',
+        onClick: () => {
+          showSearchKeyPlain = !showSearchKeyPlain;
+          searchKeyInput.type = showSearchKeyPlain ? 'text' : 'password';
+          toggleSearchKeyBtn.textContent = showSearchKeyPlain ? '隐藏' : '显示';
+        },
+      });
+
       searchCard.append(
         el('div', { className: 'lca-field' }, [
           el('label', { textContent: '搜索引擎 Endpoint URL（必填）' }),
@@ -1669,23 +1729,8 @@ export function renderSettingsPanel(container, {
         el('div', { className: 'lca-field' }, [
           el('label', { textContent: 'API Key（可选，严格仅存浏览器 localStorage，零落盘）' }),
           el('div', { className: 'lca-input-with-btn' }, [
-            el('input', {
-              className: 'lca-input',
-              type: showSearchKeyPlain ? 'text' : 'password',
-              autocomplete: 'off',
-              placeholder: 'tvly-... / sk-...（留空表示无需密钥）',
-              value: webSearchDraft.apiKey,
-              onInput: (e) => { webSearchDraft.apiKey = e.target.value; },
-            }),
-            el('button', {
-              type: 'button',
-              className: 'lca-btn is-sm',
-              textContent: showSearchKeyPlain ? '隐藏' : '显示',
-              onClick: () => {
-                showSearchKeyPlain = !showSearchKeyPlain;
-                render();
-              },
-            }),
+            searchKeyInput,
+            toggleSearchKeyBtn,
           ]),
         ]),
         el('div', { className: 'lca-param-grid' }, [
@@ -1824,8 +1869,10 @@ export function renderSettingsPanel(container, {
             const { markdown } = buildDiagnosticBundle({ includeLastParseSnippet: includeParseSnippet });
             try {
               await navigator.clipboard.writeText(markdown);
+              if (destroyed) return;
               notifyChange('排错诊断报告（Markdown，已脱敏）已复制到剪贴板。');
             } catch {
+              if (destroyed) return;
               triggerDownload(
                 `local-card-agent-diagnostics-${new Date().toISOString().slice(0, 10)}.md`,
                 markdown,
@@ -1878,9 +1925,11 @@ export function renderSettingsPanel(container, {
         if (!file) return;
         try {
           const text = await file.text();
+          if (destroyed) return;
           importLocalConfigBundle(text);
           notifyChange('已成功导入本地配置文件。');
         } catch (err) {
+          if (destroyed) return;
           notifyChange(`导入失败：${err.message}`, true);
         } finally {
           fileInput.value = '';
@@ -1953,6 +2002,7 @@ export function renderSettingsPanel(container, {
           return;
         }
         await cleanAllLocalExtensionData();
+        if (destroyed) return;
         diagnostics?.clearBuffers?.();
         armedBrowserClean = false;
         notifyChange('已擦除本机浏览器 localStorage（API Key / 悬浮球位置）、localforage 缓存与内存诊断记录。');
@@ -2024,7 +2074,25 @@ export function renderSettingsPanel(container, {
 
   render();
   return {
-    refresh: render,
+    refresh(opts = {}) {
+      if (destroyed) return;
+      if (opts?.reason === 'theme' && subPage !== 'ui' && subPage !== 'root') {
+        return;
+      }
+      if (opts?.schemeOnly && subPage !== 'api' && subPage !== 'root') {
+        return;
+      }
+      render(opts);
+    },
+    handleEscape() {
+      if (destroyed) return false;
+      if (showSmartConfirmModal) {
+        showSmartConfirmModal = false;
+        render();
+        return true;
+      }
+      return false;
+    },
     destroy() {
       destroyed = true;
       activeFetchCtrl?.abort('VIEW_UNMOUNTED');

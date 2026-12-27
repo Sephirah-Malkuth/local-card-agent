@@ -127,14 +127,20 @@ function parseModelsResponsePayload(payload) {
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
+function removeListenerSafe(emitter, event, fn) {
+  if (!emitter || !fn) return;
+  if (typeof emitter.off === 'function') emitter.off(event, fn);
+  else if (typeof emitter.removeListener === 'function') emitter.removeListener(event, fn);
+}
+
 /**
  * Fetches upstream OpenAI-compatible `/models` via transient in-memory apiKey.
  * Strict redlines:
  * - apiKey is NEVER written to disk and NEVER logged.
  * - All errors are redacted before returning to client.
- * - 15s AbortSignal timeout to protect single-threaded ST server.
+ * - 15s AbortSignal timeout + client-disconnect abort to protect single-threaded ST server.
  */
-export async function fetchCustomModelsProxy(body) {
+export async function fetchCustomModelsProxy(body, { req = null, res = null } = {}) {
   const baseUrl = String(body?.baseUrl || '').trim();
   const apiKey = typeof body?.apiKey === 'string' ? body.apiKey.trim() : '';
 
@@ -157,6 +163,14 @@ export async function fetchCustomModelsProxy(body) {
       controller.abort('MODELS_FETCH_TIMEOUT');
     }
   }, MODELS_FETCH_TIMEOUT_MS);
+
+  const onDisconnect = () => {
+    if ((!res || !res.writableEnded) && !controller.signal.aborted) {
+      controller.abort('CLIENT_DISCONNECTED');
+    }
+  };
+  if (typeof res?.on === 'function') res.on('close', onDisconnect);
+  if (typeof req?.on === 'function') req.on('aborted', onDisconnect);
 
   let lastStatus = 502;
   let lastErrorText = '';
@@ -220,6 +234,8 @@ export async function fetchCustomModelsProxy(body) {
     throw new WorkspaceError(`拉取模型列表失败：${safeMsg}`, 502, 'UPSTREAM_MODELS_ERROR');
   } finally {
     clearTimeout(timer);
+    removeListenerSafe(res, 'close', onDisconnect);
+    removeListenerSafe(req, 'aborted', onDisconnect);
     activeControllers.delete(controller);
   }
 }
@@ -671,8 +687,8 @@ export async function streamCustomLlmProxy(req, res, body) {
     writeSseEvent(res, { type: 'error', error: safeMsg });
     res.end();
   } finally {
-    if (typeof res.off === 'function') res.off('close', onClientClose);
-    if (typeof req.off === 'function') req.off('aborted', onReqAborted);
+    removeListenerSafe(res, 'close', onClientClose);
+    removeListenerSafe(req, 'aborted', onReqAborted);
     activeControllers.delete(controller);
   }
 }

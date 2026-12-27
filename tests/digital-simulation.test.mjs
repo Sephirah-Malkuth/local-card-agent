@@ -26,7 +26,12 @@ import {
   listStCharacters,
   readStWorldbookSummary,
   restoreCardCheckpoint,
+  uploadCardWorkspaceAsset,
 } from '../server/card-library.mjs';
+import {
+  createSession as createStoredSession,
+  persistSessionStep as persistStoredSessionStep,
+} from '../server/session-store.mjs';
 import {
   applyStagedTwUpdate,
   pullOrDirectUpdateTw,
@@ -48,17 +53,21 @@ import {
   getSettings,
   removeCustomProfile,
   setWebSearchApiKey,
+  updateProfileFetchedModels,
   updateSettings,
   upsertCustomProfile,
 } from '../client/storage.js';
 import { createChatView } from '../client/chat-view.js';
+import { createChatChangeSummaryCard } from '../client/diff-view.js';
 import { createHomeView } from '../client/home-view.js';
 import { createIdeView } from '../client/ide-view.js';
 import { renderOnboardingView } from '../client/onboarding.js';
 import { renderSettingsPanel } from '../client/settings-panel.js';
+import * as apiClientModule from '../client/api-client.js';
 import {
   CHANNEL_MODES,
   DEFAULT_LIMITS,
+  PERMISSION_MODES,
   SUBAGENT_MODES,
   TOOL_NAMES,
 } from '../shared/constants.js';
@@ -1704,4 +1713,666 @@ test('SIMULATION 6: P0 Chat/IDE refresh & bidirectional settings sync, onOpenSet
   assert.ok(sentPayloads[0].text.length > 0);
 
   ideView.destroy();
+});
+
+// ── Scenario 7: Zero-Teardown Focus/IME Preservation, Popover Mutual Exclusion, IDE Save/Race & Settings Form Stability ──
+
+test('SIMULATION 7: Zero-teardown focus/IME preservation across Home/Chat/IDE/Settings, popover mutual exclusion, and async sequence guards', async (t) => {
+  const { doc, body } = createFakeDom({ innerWidth: 360, innerHeight: 650 });
+  const fakeLs = new Map();
+  const stExtSettings = {};
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const prevST = globalThis.SillyTavern;
+
+  globalThis.document = doc;
+  globalThis.window = { innerWidth: 360, innerHeight: 650 };
+  globalThis.localStorage = {
+    getItem: (k) => (fakeLs.has(k) ? fakeLs.get(k) : null),
+    setItem: (k, v) => fakeLs.set(k, String(v)),
+    removeItem: (k) => fakeLs.delete(k),
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      extensionSettings: stExtSettings,
+      saveSettingsDebounced: () => {},
+      chatCompletionSettings: { chat_completion_source: 'openai', openai_model: 'gpt-4o', prompts: [] },
+      chat: [],
+      characters: [],
+    }),
+    libs: {},
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevLs;
+    globalThis.SillyTavern = prevST;
+  });
+
+  const prof = upsertCustomProfile({
+    name: 'DeepProxy',
+    baseUrl: 'https://proxy.example.com/v1',
+    model: 'deepseek-chat',
+    apiKey: 'sk-sim7-key',
+  });
+  updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: prof.id });
+
+  const pane = doc.createElement('div');
+  body.appendChild(pane);
+
+  // 1. HomeView: textarea DOM identity survives loadData, popover switches, /models fetch, and refresh({ schemeOnly: true })!
+  let resolveModels;
+  let wsListCalls = 0;
+  let globalCloseCalls = 0;
+  let quickStartCalls = 0;
+
+  const homeView = createHomeView(pane, {
+    apiClient: {
+      listWorkspaces: async () => { wsListCalls += 1; return { workspaces: [{ id: '_sandbox', cardName: '默认写卡区' }] }; },
+      listAllSessions: async () => ({ sessions: [{ id: 's1', workspaceId: '_sandbox', title: '测试会话', updatedAt: Date.now() }] }),
+      fetchCustomModels: () => new Promise((r) => { resolveModels = r; }),
+    },
+    getHealth: () => ({ ok: true, userHandle: 'u', twWorkspace: { installed: true } }),
+    onQuickStartPrompt: () => { quickStartCalls += 1; },
+    onCloseGlobalPopovers: () => { globalCloseCalls += 1; },
+    onSettingsChanged: () => {},
+  });
+
+  await homeView.activate();
+  const initialHomeTextarea = pane.querySelector('.lca-composer-input');
+  assert.ok(initialHomeTextarea);
+
+  // Empty Send on Home must NOT navigate away
+  await pane.querySelector('.lca-send-btn').click();
+  assert.equal(quickStartCalls, 0, 'Empty Home send must be a no-op');
+
+  // Type Chinese draft into Home textarea -> context ring updates live without recreating textarea
+  const ctxTitleBefore = pane.querySelector('.lca-ctx-ring-btn').title;
+  initialHomeTextarea.value = '帮我编写一张赛博侦探角色卡的完整设定与世界书'.repeat(10);
+  await initialHomeTextarea.dispatchEvent('input');
+  assert.notEqual(pane.querySelector('.lca-ctx-ring-btn').title, ctxTitleBefore, 'Home context ring must update live on typing');
+
+  // Open model picker (auto-triggers /models fetch) -> capture searchBox DOM node -> resolve fetch -> BOTH textarea AND searchBox kept!
+  await pane.querySelector('.lca-compact-trigger').click();
+  assert.equal(globalCloseCalls, 1, 'Opening composer popover must ask workbench to close topbar envPopover');
+  const homeModelSearch = pane.querySelector('.lca-at-popover').querySelector('input');
+  assert.ok(homeModelSearch, 'Model picker search box must exist');
+  resolveModels({ models: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(pane.querySelector('.lca-composer-input'), initialHomeTextarea, 'Home textarea MUST NOT be recreated during /models fetch');
+  assert.equal(pane.querySelector('.lca-at-popover').querySelector('input'), homeModelSearch, 'Model search input MUST NOT be recreated when /models resolves');
+  assert.equal(initialHomeTextarea.value, '帮我编写一张赛博侦探角色卡的完整设定与世界书'.repeat(10));
+
+  // Switching topbar scheme calls refresh({ schemeOnly: true }) -> zero redundant workspace reload AND textarea intact!
+  const wsCallsBeforeScheme = wsListCalls;
+  homeView.refresh({ schemeOnly: true });
+  assert.equal(wsListCalls, wsCallsBeforeScheme, 'schemeOnly refresh must NOT re-fetch workspaces/sessions');
+  assert.equal(pane.querySelector('.lca-composer-input'), initialHomeTextarea, 'schemeOnly refresh must keep textarea identity');
+
+  // Escape closes open composer popover cleanly via handleEscape()
+  assert.equal(homeView.handleEscape(), true, 'handleEscape must close open Home popover and return true');
+  assert.equal(homeView.handleEscape(), false, 'Second handleEscape with nothing open returns false');
+
+  // Focusing textarea closes any open popover
+  await pane.querySelector('.lca-thinking-trigger').click();
+  assert.equal(pane.querySelector('.lca-at-popover').style.display, 'block');
+  await initialHomeTextarea.dispatchEvent('focus');
+  assert.equal(pane.querySelector('.lca-at-popover').style.display, 'none', 'Focusing textarea must dismiss open composer popover');
+  homeView.destroy();
+
+  // 2. ChatView: mutually exclusive popover button states, persistent model searchInp during fetch, smart '@' trigger, & keyboard scroll guard
+  let resolveChatModels;
+  let chatGlobalClose = 0;
+  const chatView = createChatView(pane, {
+    apiClient: {
+      getSession: async () => ({ session: { id: 's_chat7', workspaceId: '_sandbox', title: 'Chat7', messages: [] } }),
+      getCardDiffSummary: async () => ({ hasChanges: false }),
+      fetchCustomModels: () => new Promise((r) => { resolveChatModels = r; }),
+    },
+    agentRunner: { isRunning: () => false, stop: () => {} },
+    getSettings,
+    getHealth: () => ({ ok: true }),
+    onCloseGlobalPopovers: () => { chatGlobalClose += 1; },
+  });
+  await chatView.activate({ workspaceId: '_sandbox', sessionId: 's_chat7' });
+
+  // Clear cached models so opening model picker triggers async fetch
+  updateProfileFetchedModels(prof.id, []);
+  const ctxBtn = pane.querySelector('.lca-ctx-ring-btn');
+  const thinkingBtn = pane.querySelector('.lca-thinking-trigger');
+  const modelBtn = pane.querySelector('.lca-compact-trigger');
+  const chatTextarea = pane.querySelector('.lca-composer-input');
+
+  await ctxBtn.click();
+  assert.equal(ctxBtn.classList.contains('is-active'), true);
+  await thinkingBtn.click();
+  assert.equal(ctxBtn.classList.contains('is-active'), false, 'Switching from context to thinking must clear ctxBtn active state');
+  assert.equal(thinkingBtn.classList.contains('is-open'), true);
+
+  await modelBtn.click();
+  assert.equal(thinkingBtn.classList.contains('is-open'), false, 'Switching from thinking to model must clear thinkingBtn open state');
+  const chatSearchInp = pane.querySelector('.lca-at-popover').querySelector('input');
+  assert.ok(chatSearchInp);
+  resolveChatModels({ models: [{ id: 'deepseek-chat' }, { id: 'claude-sonnet-4-5' }] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(pane.querySelector('.lca-at-popover').querySelector('input'), chatSearchInp, 'Chat model picker searchInp MUST NOT be destroyed on fetch resolve');
+  assert.ok(chatGlobalClose >= 3);
+
+  // Focusing textarea closes popover; typing email '@' does NOT trigger @ menu, while standalone ' @' DOES
+  await chatTextarea.dispatchEvent('focus');
+  assert.equal(pane.querySelector('.lca-at-popover').style.display, 'none');
+
+  chatTextarea.value = 'contact@';
+  await chatTextarea.dispatchEvent('input');
+  assert.equal(pane.querySelector('.lca-at-popover').style.display, 'none', 'Email prefix "contact@" must NOT falsely open @ menu');
+
+  chatTextarea.value = '请检查 @';
+  await chatTextarea.dispatchEvent('input');
+  assert.equal(pane.querySelector('.lca-at-popover').style.display, 'block', 'Whitespace-preceded "@" must open @ menu');
+  chatView.closePopovers();
+
+  // Keyboard resize/scroll while user is scrolled UP must NOT yank scrollTop to bottom!
+  const messagesEl = pane.querySelector('.lca-messages');
+  messagesEl.scrollHeight = 1200;
+  messagesEl.clientHeight = 240;
+  messagesEl.scrollTop = 100; // user manually scrolled up (far from bottom!)
+  chatView.onKeyboardStateChange({ keyboardLikelyOpen: true });
+  chatView.onKeyboardStateChange({ keyboardLikelyOpen: true });
+  assert.equal(messagesEl.scrollTop, 100, 'Repeated keyboard events must NOT yank up-scrolled user back to bottom');
+  chatView.destroy();
+
+  // 3. IDE View: Save keeps exact textarea DOM node (zero cursor/scroll loss), out-of-order list_files race ignored, schemeOnly skips diff reload!
+  let resolveTwList;
+  let diffSummaryCalls = 0;
+  const ideView = createIdeView(pane, {
+    apiClient: {
+      getSession: async () => ({ session: { id: 's_ide7', workspaceId: '_sandbox', title: 'IDE7', messages: [] } }),
+      getCardDiffSummary: async () => { diffSummaryCalls += 1; return { hasChanges: false, files: [] }; },
+      listCardCheckpoints: async () => ({ checkpoints: [], maxCheckpoints: 10 }),
+      executeTool: async (_ws, name, args) => {
+        if (name === TOOL_NAMES.LIST_FILES) {
+          if (args.scope === 'tw') {
+            return new Promise((r) => { resolveTwList = r; });
+          }
+          return { output: { entries: [{ path: 'src/description.md', type: 'file', size: 120 }] } };
+        }
+        if (name === TOOL_NAMES.READ_FILE) {
+          return { output: { path: args.path, start_line: 1, end_line: 1, total_lines: 1, has_more: false, content: 'OldBio' } };
+        }
+        if (name === TOOL_NAMES.WRITE_FILE) {
+          return { output: { path: args.path } };
+        }
+        return { output: {} };
+      },
+    },
+    agentRunner: { isRunning: () => false, stop: () => {} },
+    getSettings,
+    getHealth: () => ({ ok: true }),
+  });
+
+  await ideView.activate({ workspaceId: '_sandbox', sessionId: 's_ide7' });
+  const origCodeArea = pane.querySelector('.lca-code-editor');
+  assert.ok(origCodeArea);
+  origCodeArea.value = 'NewEditedBio';
+  origCodeArea.scrollTop = 75;
+  await origCodeArea.dispatchEvent('input');
+  const saveBtn = pane.querySelectorAll('button').find((b) => b.textContent === '保存文件');
+  await saveBtn.click();
+  assert.equal(pane.querySelector('.lca-code-editor'), origCodeArea, 'Saving in IDE must keep the EXACT same textarea DOM node');
+  assert.equal(origCodeArea.scrollTop, 75, 'Saving in IDE must preserve editor scrollTop');
+  assert.ok(pane.querySelector('.lca-ide-editor-head').textContent.includes('已同步'));
+
+  // Race: click 'TW 只读' (slow), then immediately click '卡源码' (fast), then slow TW resolves -> MUST NOT overwrite card tree!
+  const twScopeBtn = pane.querySelectorAll('button').find((b) => b.textContent === 'TW 只读');
+  const cardScopeBtn = pane.querySelectorAll('button').find((b) => b.textContent === '卡源码');
+  const twClick = twScopeBtn.click();
+  await cardScopeBtn.click();
+  resolveTwList({ output: { entries: [{ path: 'AGENTS.md', type: 'file', size: 100 }] } });
+  await twClick;
+  assert.ok(pane.querySelector('.lca-ide-tree-list').textContent.includes('src/description.md'));
+  assert.ok(!pane.querySelector('.lca-ide-tree-list').textContent.includes('AGENTS.md'), 'Stale TW list response must NOT overwrite card file tree');
+
+  // schemeOnly refresh in IDE must NOT reload Diff panel
+  const diffTabBtn = pane.querySelector('.lca-ide-center-tabs').querySelectorAll('button').find((b) => b.textContent.includes('Diff'));
+  await diffTabBtn.click();
+  const diffCallsBefore = diffSummaryCalls;
+  ideView.refresh({ schemeOnly: true });
+  assert.equal(diffSummaryCalls, diffCallsBefore, 'IDE schemeOnly refresh must NOT reload Diff panel');
+  ideView.destroy();
+
+  // 4. Settings Panel: API editor show/hide key, /models fetch, and topbar theme switch keep input DOM nodes intact!
+  const settingsView = renderSettingsPanel(pane, {
+    apiClient: {
+      fetchCustomModels: async () => ({ models: [{ id: 'deepseek-chat', label: 'deepseek-chat' }] }),
+    },
+    health: { ok: true },
+    onSettingsChanged: () => {},
+  });
+  await pane.querySelectorAll('button').find((b) => b.textContent.includes('API 与模型方案')).click();
+  await pane.querySelectorAll('button').find((b) => b.textContent === '编辑').click();
+
+  const keyInputBefore = pane.querySelectorAll('input').find((inp) => inp.getAttribute('type') === 'password');
+  assert.ok(keyInputBefore);
+  const toggleBtn = pane.querySelectorAll('button').find((b) => b.textContent === '显示');
+  await toggleBtn.click();
+  assert.equal(keyInputBefore.type, 'text', 'Show/hide key must toggle type in-place');
+
+  const pullBtn = pane.querySelectorAll('button').find((b) => b.textContent === '一键拉取模型列表');
+  await pullBtn.click();
+  assert.ok(pane.querySelectorAll('input').includes(keyInputBefore), 'Fetching models in API editor MUST NOT destroy form inputs');
+
+  settingsView.refresh({ reason: 'theme' });
+  assert.ok(pane.querySelectorAll('input').includes(keyInputBefore), 'Theme toggle MUST NOT destroy active API editor form');
+  settingsView.destroy();
+});
+
+// ── Scenario 8: Streaming Stale-rAF Guard, Scroll/Pill Preservation, Double-Tap Send Lock, Strict-Confirm Abort & Live Read-Only Switch ──
+
+test('SIMULATION 8: Streaming stale-rAF cancel, scroll/pill preservation on complete, double-tap send dedup, strict-confirm stop abort, and mid-run read_only switch', async (t) => {
+  const { doc, body } = createFakeDom({ innerWidth: 360, innerHeight: 650 });
+  const fakeLs = new Map();
+  const stExtSettings = {};
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevLs = globalThis.localStorage;
+  const prevST = globalThis.SillyTavern;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+
+  // Deterministic controllable rAF queue to test stale-rAF cancellation explicitly!
+  let rafSeq = 0;
+  const pendingRafs = new Map();
+  globalThis.requestAnimationFrame = (fn) => {
+    const id = ++rafSeq;
+    pendingRafs.set(id, fn);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    pendingRafs.delete(id);
+  };
+
+  globalThis.document = doc;
+  globalThis.window = { innerWidth: 360, innerHeight: 650 };
+  globalThis.localStorage = {
+    getItem: (k) => (fakeLs.has(k) ? fakeLs.get(k) : null),
+    setItem: (k, v) => fakeLs.set(k, String(v)),
+    removeItem: (k) => fakeLs.delete(k),
+  };
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      extensionSettings: stExtSettings,
+      saveSettingsDebounced: () => {},
+      chatCompletionSettings: { chat_completion_source: 'openai', openai_model: 'gpt-4o', prompts: [] },
+      chat: [],
+      characters: [],
+    }),
+    libs: {},
+  };
+  t.after(() => {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevLs;
+    globalThis.SillyTavern = prevST;
+    globalThis.requestAnimationFrame = prevRAF;
+    globalThis.cancelAnimationFrame = prevCAF;
+  });
+
+  const pane = doc.createElement('div');
+  body.appendChild(pane);
+
+  // 1. Strict confirm modal + clicking Stop immediately dismisses modal and aborts runner (ZERO deadlock!)
+  updateSettings({ channel: CHANNEL_MODES.ST, permissionMode: PERMISSION_MODES.STRICT });
+  const strictSession = { id: 's_strict', workspaceId: '_sandbox', title: '严格测试', messages: [], stepCount: 0, touchedFiles: [] };
+  const runner = createAgentRunner({
+    apiClient: {
+      persistSessionStep: async (_ws, _sid, patch) => ({ session: { ...strictSession, ...patch } }),
+      executeTool: async () => ({ output: { ok: true }, durationMs: 1 }),
+    },
+    llmDispatcher: {
+      runCompletion: async () => ({
+        text: [
+          '准备写入文件',
+          PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+          'name: write_file',
+          'path: src/test.md',
+          '<<<LCA_ARG:content>>>',
+          'hi',
+          '<<<LCA_END_ARG:content>>>',
+          PROTOCOL_MARKERS.TOOL_CALL_END,
+          PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
+        ].join('\n'),
+        abortedBySentinel: true,
+      }),
+    },
+    getSettings,
+    getActiveCustomProfile: () => null,
+    getHealthSnapshot: () => ({ ok: true, twWorkspace: { installed: true } }),
+    listPresetEntriesFn: () => [],
+    inspectStContextFn: () => ({ available: true }),
+  });
+
+  const chatView = createChatView(pane, {
+    apiClient: {
+      getSession: async () => ({ session: strictSession }),
+      getCardDiffSummary: async () => ({ hasChanges: false }),
+    },
+    agentRunner: runner,
+    getSettings,
+    getHealth: () => ({ ok: true }),
+  });
+  await chatView.activate({ workspaceId: '_sandbox', sessionId: 's_strict' });
+
+  const ta = pane.querySelector('.lca-composer-input');
+  const sendBtn = pane.querySelector('.lca-send-btn');
+  ta.value = '帮我写 src/test.md';
+  const runPromise = sendBtn.click();
+
+  // Wait briefly until strict confirm modal appears
+  for (let i = 0; i < 20 && !pane.querySelector('.lca-confirm-modal'); i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.ok(pane.querySelector('.lca-confirm-modal'), 'Strict confirm modal must be visible');
+  assert.equal(runner.isRunning(), true);
+
+  // Click Stop button while modal is waiting -> modal MUST dismiss & runner MUST abort cleanly!
+  await sendBtn.click();
+  await runPromise;
+  assert.equal(pane.querySelector('.lca-confirm-modal'), null, 'Stop must dismiss open strict confirm modal');
+  assert.equal(runner.isRunning(), false, 'AgentRunner must NOT deadlock when stopped during strict confirm modal');
+  assert.equal(strictSession.status, 'paused');
+  chatView.destroy();
+
+  // 2. Double-tap Send dedup during slow ensureActiveSession + Scroll & open <details> preservation + stale rAF cancel
+  let resolveSlowGet;
+  let sendCount = 0;
+  let capturedCallbacks = null;
+  const activeSess = {
+    id: 's_stream8',
+    workspaceId: '_sandbox',
+    title: '流式测试',
+    messages: [],
+    stepCount: 0,
+    touchedFiles: [],
+  };
+
+  const chatView2 = createChatView(pane, {
+    apiClient: {
+      getSession: () => new Promise((r) => { resolveSlowGet = r; }),
+      getCardDiffSummary: async () => ({ hasChanges: false }),
+    },
+    agentRunner: {
+      isRunning: () => false,
+      stop: () => {},
+      sendUserMessage: async (sess, _payload, cbs) => {
+        sendCount += 1;
+        capturedCallbacks = cbs;
+        sess.messages.push({ role: 'user', content: '测试双点' });
+        cbs.onTurnStart?.({ stepIndex: 1 });
+        cbs.onStreamDelta?.({ cleanSoFar: 'STALE_STREAM_CHUNK' });
+        // Wait for 100ms throttle to enqueue rAF, then fire onTurnParsed BEFORE rAF runs!
+        await new Promise((r) => setTimeout(r, 120));
+        assert.ok(pendingRafs.size >= 1, 'Throttle must have scheduled rAF');
+        cbs.onTurnParsed?.({ parsed: { prose: 'FINAL_CLEAN_PROSE', toolCalls: [{ id: 'call_1', name: 'read_file', args: { path: 'src/a.md' } }] } });
+        assert.equal(pendingRafs.size, 0, 'onTurnParsed MUST cancel pending stale rAF');
+
+        cbs.onToolStart?.({ call: { id: 'call_1', name: 'read_file', args: { path: 'src/a.md' } } });
+        cbs.onToolFinish?.({ call: { id: 'call_1', name: 'read_file', args: { path: 'src/a.md' } }, result: { ok: true, output: { path: 'src/a.md' }, durationMs: 5 } });
+
+        // User expands the live tool pill AND scrolls up to read earlier messages before completion
+        const livePill = pane.querySelector('.lca-step-pill');
+        assert.ok(livePill);
+        livePill.open = true;
+        const msgList = pane.querySelector('.lca-messages');
+        msgList.scrollHeight = 1000;
+        msgList.clientHeight = 200;
+        msgList.scrollTop = 60;
+
+        sess.messages.push(
+          { role: 'assistant', content: 'FINAL_CLEAN_PROSE', meta: { kind: 'tool_turn', toolCalls: [{ id: 'call_1', name: 'read_file', args: { path: 'src/a.md' } }] } },
+          { role: 'user', content: 'tool result', meta: { kind: 'tool_result', toolResults: [{ id: 'call_1', name: 'read_file', ok: true, summary: 'src/a.md', durationMs: 5 }] } },
+        );
+        cbs.onComplete?.(sess);
+      },
+    },
+    getSettings,
+    getHealth: () => ({ ok: true }),
+  });
+
+  // Trigger activate (still waiting on getSession) then rapidly double-tap Send!
+  const ta2 = pane.querySelector('.lca-composer-input');
+  const sendBtn2 = pane.querySelector('.lca-send-btn');
+  ta2.value = '双击发送防重';
+  const tap1 = sendBtn2.click();
+  const tap2 = sendBtn2.click();
+  resolveSlowGet({ session: activeSess });
+  await Promise.all([tap1, tap2]);
+
+  assert.equal(sendCount, 1, 'Double-tap Send during async session fetch MUST send strictly once');
+  assert.ok(capturedCallbacks);
+  assert.equal(pane.querySelector('.lca-messages').scrollTop, 60, 'onComplete MUST preserve up-scrolled scrollTop');
+  const finalPill = pane.querySelector('.lca-step-pill');
+  assert.equal(finalPill.open, true, 'onComplete MUST preserve user-expanded tool step pill open state');
+  chatView2.destroy();
+
+  // 3. Live mid-run permission switch to read_only blocks step 2 mutating tool immediately
+  let livePermMode = PERMISSION_MODES.WORKSPACE_AUTO;
+  let stepNum = 0;
+  let writeAttemptedOnServer = false;
+  const liveRunner = createAgentRunner({
+    apiClient: {
+      persistSessionStep: async (_ws, _sid, patch) => ({ session: patch }),
+      executeTool: async (_ws, name) => {
+        if (name === TOOL_NAMES.LIST_FILES) {
+          // User flips permission shield to read_only right while step 1 tool finishes!
+          livePermMode = PERMISSION_MODES.READ_ONLY;
+          return { output: { entries: [] }, durationMs: 2 };
+        }
+        if (name === TOOL_NAMES.WRITE_FILE) {
+          writeAttemptedOnServer = true;
+        }
+        return { output: {}, durationMs: 2 };
+      },
+    },
+    llmDispatcher: {
+      runCompletion: async () => {
+        stepNum += 1;
+        if (stepNum === 1) {
+          return {
+            text: `${PROTOCOL_MARKERS.TOOL_CALL_BEGIN}\nname: list_files\n${PROTOCOL_MARKERS.TOOL_CALL_END}\n${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL}`,
+            abortedBySentinel: true,
+          };
+        }
+        if (stepNum === 2) {
+          return {
+            text: `${PROTOCOL_MARKERS.TOOL_CALL_BEGIN}\nname: write_file\npath: src/hack.md\n<<<LCA_ARG:content>>>\nx\n<<<LCA_END_ARG:content>>>\n${PROTOCOL_MARKERS.TOOL_CALL_END}\n${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL}`,
+            abortedBySentinel: true,
+          };
+        }
+        return { text: '检测到已切换为只读模式，停止写入。', abortedBySentinel: false };
+      },
+    },
+    getSettings: () => ({
+      channel: CHANNEL_MODES.ST,
+      activeWorkspaceId: '_sandbox',
+      maxSteps: 6,
+      permissionMode: livePermMode,
+      selectedPresetPromptIds: [],
+      stParams: {},
+      subagent: { mode: SUBAGENT_MODES.FOLLOW_MAIN, fixedProfileId: 'st', pool: [] },
+      webSearch: { enabled: false },
+    }),
+    getActiveCustomProfile: () => null,
+    getHealthSnapshot: () => ({ ok: true, twWorkspace: { installed: true } }),
+    listPresetEntriesFn: () => [],
+    inspectStContextFn: () => ({ available: true }),
+  });
+
+  const liveSess = { id: 's_live_ro', workspaceId: '_sandbox', title: '动态只读', messages: [], stepCount: 0, touchedFiles: [] };
+  await liveRunner.sendUserMessage(liveSess, { text: '列出并修改文件' });
+  assert.equal(writeAttemptedOnServer, false, 'Mid-run switch to read_only MUST block step 2 write_file immediately');
+  assert.equal(liveSess.status, 'completed');
+});
+
+// ── Scenario 9: Contract & Edge-Case Matrix (Binary Asset Diff, Cover-Only Diff, lca-media Metadata, Anthropic SSE Error, Single-File Search, Non-JSON 2xx, Profile Removal) ──
+
+test('SIMULATION 9: Binary asset diff safety, cover-only diff sync, lca-media dimension persistence, Anthropic error object SSE, single-file search, non-JSON 2xx error, and profile removal fallback', async (t) => {
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'lca-sim9-'));
+  t.after(() => fs.rm(tmpBase, { recursive: true, force: true }));
+
+  const aliceRoot = path.join(tmpBase, 'alice');
+  await fs.mkdir(path.join(aliceRoot, 'characters'), { recursive: true });
+  await fs.mkdir(path.join(aliceRoot, 'worlds'), { recursive: true });
+  const aliceCtx = {
+    handle: 'alice',
+    userRoot: aliceRoot,
+    pluginRoot: path.join(aliceRoot, 'local-card-agent'),
+    twWorkspaceDir: path.join(aliceRoot, 'local-card-agent', 'tw-workspace'),
+    cardsRoot: path.join(aliceRoot, 'local-card-agent', 'cards'),
+    charactersDir: path.join(aliceRoot, 'characters'),
+    worldsDir: path.join(aliceRoot, 'worlds'),
+  };
+
+  await createBlankCardWorkspace(aliceCtx, { workspaceId: 'contract_ws', name: 'ContractCard' });
+
+  // 1. Cover-only upload (no src/ edits) MUST report hasChanges=true + hasCustomCover=true so Chat & Diff expose hot-apply!
+  const pngBuf = await createMinimalPngBuffer({ width: 12, height: 12 });
+  await uploadCardWorkspaceAsset(aliceCtx, 'contract_ws', {
+    mode: 'cover',
+    filename: 'custom.png',
+    dataBase64: pngBuf.toString('base64'),
+  });
+  const coverOnlyDiff = await getWorkspaceDiffSummary(aliceCtx, 'contract_ws');
+  assert.equal(coverOnlyDiff.hasChanges, true, 'Pending custom cover PNG MUST mark workspace hasChanges=true');
+  assert.equal(coverOnlyDiff.hasCustomCover, true);
+  assert.equal(coverOnlyDiff.meta.hasCustomCover, true);
+
+  // Verify createChatChangeSummaryCard renders a valid card for cover-only pending change!
+  const { doc, body } = createFakeDom({ innerWidth: 360, innerHeight: 650 });
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => { globalThis.document = prevDoc; });
+  const cardEl = await createChatChangeSummaryCard({
+    apiClient: { getCardDiffSummary: async () => coverOnlyDiff },
+    workspaceId: 'contract_ws',
+    modalParent: body,
+  });
+  assert.ok(cardEl, 'Chat change summary card MUST appear when only custom cover PNG changed');
+  assert.ok(cardEl.textContent.includes('自定义封面 PNG'));
+
+  // 2. Binary asset upload (src/assets/bg.png) MUST NOT be UTF-8 decoded or Myers line-diffed!
+  await uploadCardWorkspaceAsset(aliceCtx, 'contract_ws', {
+    mode: 'asset',
+    filename: 'bg.png',
+    dataBase64: pngBuf.toString('base64'),
+  });
+  const assetSummary = await getWorkspaceDiffSummary(aliceCtx, 'contract_ws');
+  const bgItem = assetSummary.files.find((f) => f.path === 'src/assets/bg.png');
+  assert.ok(bgItem, 'Uploaded asset must appear in diff summary');
+  assert.equal(bgItem.binary, true, 'PNG asset must be flagged binary=true');
+  assert.equal(bgItem.addedLines, 0);
+  assert.equal(bgItem.removedLines, 0);
+
+  const bgFileDiff = await getSingleFileDiff(aliceCtx, 'contract_ws', 'src/assets/bg.png');
+  assert.equal(bgFileDiff.binary, true);
+  assert.deepEqual(bgFileDiff.hunks, []);
+  assert.ok(bgFileDiff.binaryNotice.includes('二进制资产'));
+
+  // 3. Session lca-media:// persistence keeps width & height intact across subsequent persistSessionStep turns!
+  const sess = await createStoredSession(aliceCtx, 'contract_ws', { title: '多模态尺寸测试' });
+  const dataUrl = `data:image/png;base64,${pngBuf.toString('base64')}`;
+  const step1 = await persistStoredSessionStep(aliceCtx, 'contract_ws', sess.id, {
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: '图1' },
+        { type: 'image_url', image_url: { url: dataUrl }, name: 'p.png', mimeType: 'image/png', width: 640, height: 480 },
+      ],
+    }],
+  });
+  const partAfter1 = step1.messages[0].content[1];
+  assert.equal(partAfter1.width, 640);
+  assert.equal(partAfter1.height, 480);
+
+  const step2 = await persistStoredSessionStep(aliceCtx, 'contract_ws', sess.id, {
+    messages: [...step1.messages, { role: 'assistant', content: '已收到' }],
+  });
+  const partAfter2 = step2.messages[0].content[1];
+  assert.equal(partAfter2.width, 640, 'Subsequent persistSessionStep MUST preserve image width');
+  assert.equal(partAfter2.height, 480, 'Subsequent persistSessionStep MUST preserve image height');
+
+  // 4. Anthropic SSE object error frame extracts real message instead of "[object Object]"
+  const prevST = globalThis.SillyTavern;
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      getRequestHeaders: () => ({}),
+      chatCompletionSettings: { chat_completion_source: 'claude', claude_model: 'claude-sonnet-4-5' },
+    }),
+  };
+  t.after(() => { globalThis.SillyTavern = prevST; });
+
+  const anthDispatcher = createLlmDispatcher({
+    fetchImpl: async () => new Response(
+      'data: {"type":"error","error":{"type":"overloaded_error","message":"Anthropic backend overloaded"}}\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } },
+    ),
+  });
+  await assert.rejects(
+    () => anthDispatcher.runCompletion({ channel: CHANNEL_MODES.ST, messages: [{ role: 'user', content: 'hi' }] }),
+    (err) => err.message.includes('Anthropic backend overloaded') && !err.message.includes('[object Object]'),
+  );
+
+  // 5. search_files on a single file path returns matches cleanly (NOT ENOTDIR 500) & edit_file on a directory returns 400 NOT_A_FILE
+  const singleSearch = await toolSearchFiles(aliceCtx, 'contract_ws', {
+    scope: 'card',
+    path: 'src/description.md',
+    query: 'ContractCard',
+  });
+  assert.ok(singleSearch.matches.length >= 1 && singleSearch.matches[0].path === 'src/description.md');
+
+  await assert.rejects(
+    () => executeSandboxTool(aliceCtx, 'contract_ws', TOOL_NAMES.EDIT_FILE, {
+      path: 'src',
+      old_text: 'a',
+      new_text: 'b',
+    }),
+    (err) => err.statusCode === 400 && err.code === 'NOT_A_FILE',
+  );
+
+  // 6. apiClient.requestJson rejects HTML 200 login-page responses cleanly with INVALID_JSON_RESPONSE
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('<html><body>Login Required</body></html>', {
+    status: 200,
+    headers: { 'content-type': 'text/html' },
+  });
+  t.after(() => { globalThis.fetch = prevFetch; });
+  await assert.rejects(
+    () => apiClientModule.getHealth(),
+    (err) => err.code === 'INVALID_JSON_RESPONSE',
+  );
+
+  // 7. Removing last custom profile falls back channel to ST cleanly
+  const prevLs = globalThis.localStorage;
+  const lsMap = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  const extObj = {};
+  globalThis.SillyTavern = {
+    getContext: () => ({ extensionSettings: extObj, saveSettingsDebounced: () => {} }),
+  };
+  t.after(() => { globalThis.localStorage = prevLs; });
+
+  const onlyProf = upsertCustomProfile({ name: 'Solo', baseUrl: 'https://a.test/v1', model: 'm1', apiKey: 'k' });
+  updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: onlyProf.id });
+  removeCustomProfile(onlyProf.id);
+  assert.equal(getSettings().channel, CHANNEL_MODES.ST, 'Removing last custom profile MUST fall back channel to ST');
 });

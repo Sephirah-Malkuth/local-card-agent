@@ -11,7 +11,7 @@ export function registerLlmRoutes(router) {
 
   router.post('/llm/models', async (req, res, next) => {
     try {
-      const result = await fetchCustomModelsProxy(req.body || {});
+      const result = await fetchCustomModelsProxy(req.body || {}, { req, res });
       res.json(result);
     } catch (error) {
       next(error);

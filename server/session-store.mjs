@@ -57,13 +57,19 @@ async function externalizeImagePart(dirs, part) {
   if (trimmed.startsWith(LCA_MEDIA_REF_PREFIX)) {
     const mediaId = trimmed.slice(LCA_MEDIA_REF_PREFIX.length);
     if (SAFE_MEDIA_ID_RE.test(mediaId)) {
+      const imgObj = { url: `${LCA_MEDIA_REF_PREFIX}${mediaId}` };
+      if (part?.image_url && typeof part.image_url === 'object' && typeof part.image_url.detail === 'string') {
+        imgObj.detail = part.image_url.detail;
+      }
       return {
         type: 'image_url',
-        image_url: { url: `${LCA_MEDIA_REF_PREFIX}${mediaId}` },
+        image_url: imgObj,
         mediaId,
         name,
         mimeType: String(part?.mimeType || EXT_TO_MIME[mediaId.split('.').pop()] || 'image/png'),
         byteLength: Number(part?.byteLength) || 0,
+        ...(Number(part?.width) > 0 ? { width: Number(part.width) } : {}),
+        ...(Number(part?.height) > 0 ? { height: Number(part.height) } : {}),
       };
     }
     return { type: 'text', text: `[图片附件: ${name}]` };

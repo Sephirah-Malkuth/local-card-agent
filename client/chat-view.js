@@ -17,10 +17,10 @@ import {
   readLocalFileForWorkspaceUpload,
 } from './attachment-upload.js';
 import {
-  buildContextRingSvgMarkup,
   estimateContextUsage,
   formatTokenCount,
   renderContextPopoverContent,
+  updateContextRingButton,
 } from './context-meter.js';
 import { createChatChangeSummaryCard } from './diff-view.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
@@ -237,6 +237,7 @@ export function createChatView(container, {
   onBackHome,
   onToggleIde = null,
   onSettingsChanged = null,
+  onCloseGlobalPopovers = null,
   onSessionArchived,
   onSessionMutated,
   onWorkspaceDiffChanged = null,
@@ -253,6 +254,7 @@ export function createChatView(container, {
   let stModelsSource = '';
   let pendingAssetUploadMode = 'asset'; // 'cover' | 'asset'
   let activeModelsFetchCtrl = null;
+  let modelPickerRefs = null;
   let liveStreamMsgEl = null;
   let liveStreamBubbleEl = null;
   let liveStepsContainer = null;
@@ -260,9 +262,13 @@ export function createChatView(container, {
   let pendingStreamText = null;
   let throttleTimer = null;
   let rafId = null;
+  let ringScheduleTimer = null;
+  let sendingLock = false;
+  let lastKeyboardOpen = false;
   let destroyed = false;
   let diffCardSeq = 0;
   let cancelPendingConfirmModal = null;
+  const viewAbortCtrl = new AbortController();
 
   // Build static chrome once
   container.innerHTML = '';
@@ -364,9 +370,16 @@ export function createChatView(container, {
       return;
     }
     if (res.attachment.kind === 'uploaded_image') {
-      const imgCount = attachments.filter((a) => a.kind === 'uploaded_image').length;
-      if (imgCount >= DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG) {
+      const existingImgs = attachments.filter((a) => a.kind === 'uploaded_image');
+      if (existingImgs.length >= DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG) {
         appendSystemNotice(`单条消息最多附加 ${DEFAULT_LIMITS.MULTIMODAL_MAX_IMAGES_PER_MSG} 张图片。`, true);
+        return;
+      }
+      const totalImgBytes = existingImgs.reduce((sum, a) => sum + (Number(a.byteLength) || 0), 0)
+        + (Number(res.attachment.byteLength) || 0);
+      if (totalImgBytes > DEFAULT_LIMITS.MULTIMODAL_TOTAL_IMAGE_MAX_BYTES) {
+        const limitMb = (DEFAULT_LIMITS.MULTIMODAL_TOTAL_IMAGE_MAX_BYTES / (1024 * 1024)).toFixed(1);
+        appendSystemNotice(`当前消息附加图片总大小超出上限（${limitMb} MB），请移除部分图片后再试（避免超过 4MB 请求限制）。`, true);
         return;
       }
     }
@@ -488,6 +501,16 @@ export function createChatView(container, {
     syncComposerControls();
   }
 
+  function syncPopoverButtonStates() {
+    const isReadOnly = (getSettings()?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO) === PERMISSION_MODES.READ_ONLY;
+    const isAtRootGroup = atPopoverOpen && ['root', 'files', 'recent', 'upload-asset'].includes(atPopoverMode);
+    atBtn.classList.toggle('is-active', isAtRootGroup);
+    modelBtn.classList.toggle('is-open', atPopoverOpen && atPopoverMode === 'model');
+    thinkingBtn.classList.toggle('is-open', atPopoverOpen && atPopoverMode === 'thinking');
+    ctxBtn.classList.toggle('is-active', atPopoverOpen && atPopoverMode === 'context');
+    permBtn.classList.toggle('is-active', isReadOnly || (atPopoverOpen && atPopoverMode === 'permission'));
+  }
+
   function syncComposerControls() {
     const scheme = getActiveApiSchemeSummary();
     const modelDisplay = scheme.model && scheme.model !== '未填模型' ? scheme.model : '选择模型';
@@ -507,11 +530,11 @@ export function createChatView(container, {
       ? ICON_MARKUP.shieldLock
       : (isStrict ? ICON_MARKUP.shieldAlert : ICON_MARKUP.shieldCheck);
     permBtn.classList.toggle('is-warn', isStrict);
-    permBtn.classList.toggle('is-active', isReadOnly || (atPopoverOpen && atPopoverMode === 'permission'));
     permBtn.title = isReadOnly
       ? '读写权限：纯只读问答（完全禁写，点击切换）'
       : (isStrict ? '读写权限：严格确认模式（点击切换）' : '读写权限：工作区自动放行（点击切换）');
 
+    syncPopoverButtonStates();
     syncContextRing();
   }
 
@@ -525,17 +548,28 @@ export function createChatView(container, {
       attachments,
       settings: getSettings(),
     });
-    ctxBtn.innerHTML = buildContextRingSvgMarkup(usage.ratio, usage.level);
+    updateContextRingButton(ctxBtn, usage.ratio, usage.level);
     const modeTag = usage.isRealUsage ? '真实 usage' : '约';
     ctxBtn.title = `上下文与总 Token（${modeTag}）：${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
     ctxBtn.classList.toggle('is-active', atPopoverOpen && atPopoverMode === 'context');
     return usage;
   }
 
+  function scheduleContextRingSync() {
+    if (ringScheduleTimer !== null) return;
+    ringScheduleTimer = setTimeout(() => {
+      ringScheduleTimer = null;
+      if (!destroyed) syncContextRing();
+    }, 60);
+  }
+
   function openContextPopover() {
+    onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'context';
+    modelPickerRefs = null;
     atPopover.style.display = 'block';
+    syncPopoverButtonStates();
     const usage = syncContextRing();
     renderContextPopoverContent(atPopover, usage, {
       onWindowChanged: () => {
@@ -620,9 +654,9 @@ export function createChatView(container, {
   function closeAtPopover() {
     atPopoverOpen = false;
     atPopoverMode = 'root';
+    modelPickerRefs = null;
     atPopover.style.display = 'none';
-    ctxBtn.classList.remove('is-active');
-    permBtn.classList.toggle('is-active', getSettings()?.permissionMode === PERMISSION_MODES.READ_ONLY);
+    syncPopoverButtonStates();
   }
 
   async function openAtFilePicker() {
@@ -688,6 +722,7 @@ export function createChatView(container, {
         atPopover.appendChild(btn);
       }
     } catch (err) {
+      if (destroyed || !atPopoverOpen || atPopoverMode !== 'files') return;
       atPopover.innerHTML = '';
       const errDiv = document.createElement('div');
       errDiv.className = 'lca-callout is-danger';
@@ -772,6 +807,7 @@ export function createChatView(container, {
 
       if (boundWorld && apiClient?.readStWorldbook) {
         const wb = await apiClient.readStWorldbook(boundWorld);
+        if (destroyed) return;
         if (wb?.found) {
           const lines = [
             `酒馆绑定世界书：${wb.name}（共 ${wb.entryCount} 条，严格只读）`,
@@ -836,27 +872,54 @@ export function createChatView(container, {
     textarea.focus();
   }
 
+  function updateChatModelPickerInPlace() {
+    if (!modelPickerRefs || !atPopoverOpen || atPopoverMode !== 'model') {
+      return;
+    }
+    const scheme = getActiveApiSchemeSummary();
+    const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
+    const expectedKey = scheme.isCustom ? `custom:${customProf?.id || ''}` : `st:${scheme.source || ''}`;
+    if (modelPickerRefs.key !== expectedKey) {
+      openModelPickerPopover(false);
+      return;
+    }
+    const { pullBtn, errSlot, renderList } = modelPickerRefs;
+    pullBtn.disabled = fetchingModels;
+    pullBtn.textContent = fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型');
+    errSlot.innerHTML = '';
+    if (fetchModelsError) {
+      const errDiv = document.createElement('div');
+      errDiv.className = `lca-callout ${scheme.isCustom ? 'is-danger' : 'is-warn'}`;
+      errDiv.textContent = fetchModelsError;
+      errSlot.appendChild(errDiv);
+    }
+    renderList();
+  }
+
   async function fetchStModelsForChatPicker() {
     if (fetchingModels) return;
     fetchingModels = true;
     fetchModelsError = '';
     activeModelsFetchCtrl?.abort();
-    activeModelsFetchCtrl = new AbortController();
-    openModelPickerPopover(false);
+    const ctrl = new AbortController();
+    activeModelsFetchCtrl = ctrl;
+    updateChatModelPickerInPlace();
     try {
-      const res = await fetchStChannelModels({ signal: activeModelsFetchCtrl.signal });
-      if (destroyed) return;
+      const res = await fetchStChannelModels({ signal: ctrl.signal });
+      if (destroyed || activeModelsFetchCtrl !== ctrl) return;
       stModelsSource = res.source;
       stModelsCache = res.models || [];
       if (res.warning) fetchModelsError = res.warning;
     } catch (err) {
-      if (destroyed || err?.name === 'AbortError') return;
+      if (destroyed || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
       fetchModelsError = err?.message || '拉取酒馆模型列表失败';
     } finally {
-      activeModelsFetchCtrl = null;
-      fetchingModels = false;
-      if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
-        openModelPickerPopover(false);
+      if (activeModelsFetchCtrl === ctrl) {
+        activeModelsFetchCtrl = null;
+        fetchingModels = false;
+        if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
+          updateChatModelPickerInPlace();
+        }
       }
     }
   }
@@ -864,37 +927,48 @@ export function createChatView(container, {
   async function fetchModelsForChatPicker() {
     const prof = getActiveCustomProfile();
     if (!prof?.baseUrl || !apiClient?.fetchCustomModels || fetchingModels) return;
+    const targetProfId = prof.id;
     fetchingModels = true;
     fetchModelsError = '';
     activeModelsFetchCtrl?.abort();
-    activeModelsFetchCtrl = new AbortController();
-    openModelPickerPopover(false);
+    const ctrl = new AbortController();
+    activeModelsFetchCtrl = ctrl;
+    updateChatModelPickerInPlace();
     try {
       const res = await apiClient.fetchCustomModels(
         { baseUrl: prof.baseUrl, apiKey: prof.apiKey || '' },
-        activeModelsFetchCtrl.signal,
+        ctrl.signal,
       );
-      if (destroyed) return;
+      if (destroyed || activeModelsFetchCtrl !== ctrl) return;
       const ids = (res?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
-      updateProfileFetchedModels(prof.id, ids);
-      if (ids.length === 0) fetchModelsError = '上游返回了空模型列表，可在设置中手动输入。';
+      updateProfileFetchedModels(targetProfId, ids);
+      if (ids.length === 0 && getActiveCustomProfile()?.id === targetProfId) {
+        fetchModelsError = '上游返回了空模型列表，可在设置中手动输入。';
+      }
     } catch (err) {
-      if (destroyed || err?.name === 'AbortError') return;
-      fetchModelsError = err?.message || '拉取模型列表失败';
+      if (destroyed || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
+      if (getActiveCustomProfile()?.id === targetProfId) {
+        fetchModelsError = err?.message || '拉取模型列表失败';
+      }
     } finally {
-      activeModelsFetchCtrl = null;
-      fetchingModels = false;
-      if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
-        openModelPickerPopover(false);
+      if (activeModelsFetchCtrl === ctrl) {
+        activeModelsFetchCtrl = null;
+        fetchingModels = false;
+        if (!destroyed && atPopoverOpen && atPopoverMode === 'model') {
+          updateChatModelPickerInPlace();
+        }
       }
     }
   }
 
   function openModelPickerPopover(autoFetchIfEmpty = true) {
+    onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'model';
+    modelPickerRefs = null;
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
+    syncPopoverButtonStates();
 
     const scheme = getActiveApiSchemeSummary();
     const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
@@ -918,13 +992,14 @@ export function createChatView(container, {
     head.appendChild(pullBtn);
     atPopover.appendChild(head);
 
+    const errSlot = document.createElement('div');
+
     if (!scheme.isCustom) {
       const localSt = listStChannelModels();
       if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
         stModelsSource = localSt.source;
         stModelsCache = localSt.models;
       }
-      const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
 
       const followBtn = document.createElement('button');
       followBtn.type = 'button';
@@ -953,19 +1028,14 @@ export function createChatView(container, {
       });
       atPopover.appendChild(followBtn);
 
-      if (fetchModelsError) {
-        const errDiv = document.createElement('div');
-        errDiv.className = 'lca-callout is-warn';
-        errDiv.textContent = fetchModelsError;
-        atPopover.appendChild(errDiv);
-      }
-
       const listWrap = document.createElement('div');
       listWrap.style.maxHeight = '160px';
       listWrap.style.overflowY = 'auto';
 
       const renderStList = () => {
         listWrap.innerHTML = '';
+        const liveScheme = getActiveApiSchemeSummary();
+        const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
         const q = modelSearchQuery.trim().toLowerCase();
         const filtered = q ? stIds.filter((id) => id.toLowerCase().includes(q)) : stIds;
         if (filtered.length === 0) {
@@ -981,7 +1051,7 @@ export function createChatView(container, {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'lca-popover-item';
-            const isCur = scheme.isModelOverridden && scheme.stModelOverride === id;
+            const isCur = liveScheme.isModelOverridden && liveScheme.stModelOverride === id;
             const lbl = document.createElement('span');
             lbl.style.fontFamily = 'var(--lca-mono)';
             lbl.style.fontSize = '12px';
@@ -1033,8 +1103,9 @@ export function createChatView(container, {
         renderStList();
       });
 
-      renderStList();
-      atPopover.append(searchInp, listWrap);
+      modelPickerRefs = { key: `st:${scheme.source || ''}`, pullBtn, errSlot, listWrap, searchInp, renderList: renderStList };
+      updateChatModelPickerInPlace();
+      atPopover.append(errSlot, searchInp, listWrap);
 
       const sep = document.createElement('div');
       sep.className = 'lca-popover-sep';
@@ -1061,20 +1132,14 @@ export function createChatView(container, {
       return;
     }
 
-    if (fetchModelsError) {
-      const errDiv = document.createElement('div');
-      errDiv.className = 'lca-callout is-danger';
-      errDiv.textContent = fetchModelsError;
-      atPopover.appendChild(errDiv);
-    }
-
-    const cached = Array.isArray(customProf.fetchedModelsCache) ? customProf.fetchedModelsCache : [];
     const listWrap = document.createElement('div');
     listWrap.style.maxHeight = '180px';
     listWrap.style.overflowY = 'auto';
 
     const renderList = () => {
       listWrap.innerHTML = '';
+      const profNow = getActiveCustomProfile();
+      const cached = Array.isArray(profNow?.fetchedModelsCache) ? profNow.fetchedModelsCache : [];
       if (fetchingModels && cached.length === 0) {
         const loadingDiv = document.createElement('div');
         loadingDiv.className = 'lca-muted';
@@ -1097,7 +1162,7 @@ export function createChatView(container, {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'lca-popover-item';
-        const isCur = id === customProf.model;
+        const isCur = id === (profNow?.model || '');
         const lbl = document.createElement('span');
         lbl.style.fontFamily = 'var(--lca-mono)';
         lbl.style.fontSize = '12px';
@@ -1134,19 +1199,24 @@ export function createChatView(container, {
       renderList();
     });
 
-    renderList();
-    atPopover.append(searchInp, listWrap);
+    modelPickerRefs = { key: `custom:${customProf.id}`, pullBtn, errSlot, listWrap, searchInp, renderList };
+    updateChatModelPickerInPlace();
+    atPopover.append(errSlot, searchInp, listWrap);
 
-    if (autoFetchIfEmpty && cached.length === 0 && !fetchingModels) {
+    const cachedInitial = Array.isArray(customProf.fetchedModelsCache) ? customProf.fetchedModelsCache : [];
+    if (autoFetchIfEmpty && cachedInitial.length === 0 && !fetchingModels) {
       fetchModelsForChatPicker();
     }
   }
 
   function openThinkingPopover() {
+    onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'thinking';
+    modelPickerRefs = null;
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
+    syncPopoverButtonStates();
 
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
@@ -1179,11 +1249,13 @@ export function createChatView(container, {
   }
 
   function openPermissionPopover() {
+    onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'permission';
+    modelPickerRefs = null;
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
-    permBtn.classList.add('is-active');
+    syncPopoverButtonStates();
 
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
@@ -1288,10 +1360,13 @@ export function createChatView(container, {
   }
 
   function openAtRootMenu() {
+    onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'root';
+    modelPickerRefs = null;
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
+    syncPopoverButtonStates();
 
     const items = [
       {
@@ -1380,7 +1455,39 @@ export function createChatView(container, {
     scrollToBottom(true);
   }
 
-  function renderSessionMessages() {
+  function clearStreamRenderState({ resetLiveNodes = true } = {}) {
+    if (throttleTimer !== null) {
+      clearTimeout(throttleTimer);
+      throttleTimer = null;
+    }
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    pendingStreamText = null;
+    if (resetLiveNodes) {
+      liveStreamMsgEl = null;
+      liveStreamBubbleEl = null;
+      liveStepsContainer = null;
+      liveToolPills.clear();
+    }
+  }
+
+  function renderSessionMessages({ preserveScroll = false } = {}) {
+    const wasNearBottom = isNearBottom();
+    const prevScrollTop = messagesEl.scrollTop;
+
+    // Remember any tool step pills the user had expanded so completion refresh doesn't slam them shut
+    const openPillKeys = new Set();
+    const existingPills = messagesEl.querySelectorAll('.lca-step-pill');
+    for (let idx = 0; idx < existingPills.length; idx += 1) {
+      const p = existingPills[idx];
+      if (p.open) {
+        const key = p.getAttribute('data-step-key');
+        if (key) openPillKeys.add(key);
+      }
+    }
+
     messagesEl.innerHTML = '';
     const msgs = activeSession?.messages || [];
 
@@ -1400,6 +1507,7 @@ export function createChatView(container, {
       return;
     }
 
+    const frag = document.createDocumentFragment();
     for (let i = 0; i < msgs.length; i += 1) {
       const msg = msgs[i];
       const kind = msg?.meta?.kind;
@@ -1416,7 +1524,7 @@ export function createChatView(container, {
         bubble.className = 'lca-bubble';
         bubble.textContent = extractPlainTextFromMessageContent(msg.content);
         wrap.appendChild(bubble);
-        messagesEl.appendChild(wrap);
+        frag.appendChild(wrap);
         continue;
       }
 
@@ -1444,14 +1552,20 @@ export function createChatView(container, {
           for (const call of toolCalls) {
             const res = resultsById.get(call.id);
             const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
-            group.appendChild(makeStepPill({
+            const pill = makeStepPill({
               name: call.name,
               target,
               status: res ? (res.ok ? 'ok' : 'error') : 'ok',
               durationMs: res?.durationMs,
               args: call.args,
               outputText: res?.error || res?.summary || '',
-            }));
+            });
+            const stepKey = `${i}:${call.id}:${call.name}`;
+            pill.setAttribute('data-step-key', stepKey);
+            if (openPillKeys.has(stepKey) || openPillKeys.has(`live:${call.id}:${call.name}`)) {
+              pill.open = true;
+            }
+            group.appendChild(pill);
           }
           wrap.appendChild(group);
         } else if (!parsed.prose && msg.content.trim()) {
@@ -1461,11 +1575,16 @@ export function createChatView(container, {
           wrap.appendChild(bubble);
         }
 
-        messagesEl.appendChild(wrap);
+        frag.appendChild(wrap);
       }
     }
 
-    scrollToBottom(true);
+    messagesEl.appendChild(frag);
+    if (preserveScroll && !wasNearBottom) {
+      messagesEl.scrollTop = prevScrollTop;
+    } else {
+      scrollToBottom(true);
+    }
   }
 
   function flushStreamRender() {
@@ -1514,16 +1633,26 @@ export function createChatView(container, {
     scrollToBottom(true);
   }
 
-  function showStrictConfirmModal(call) {
-    if (destroyed) return Promise.resolve(false);
+  function showStrictConfirmModal(call, { signal = null } = {}) {
+    if (destroyed || signal?.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       let settled = false;
       const overlay = document.createElement('div');
       overlay.className = 'lca-confirm-modal';
 
+      const onKeyDown = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          finish(false);
+        }
+      };
+
       const finish = (decision) => {
         if (settled) return;
         settled = true;
+        document.removeEventListener('keydown', onKeyDown, true);
+        signal?.removeEventListener?.('abort', finishFalse);
         if (cancelPendingConfirmModal === finishFalse) {
           cancelPendingConfirmModal = null;
         }
@@ -1532,6 +1661,8 @@ export function createChatView(container, {
       };
       const finishFalse = () => finish(false);
       cancelPendingConfirmModal = finishFalse;
+      document.addEventListener('keydown', onKeyDown, true);
+      signal?.addEventListener?.('abort', finishFalse, { once: true });
 
       const dialog = document.createElement('div');
       dialog.className = 'lca-confirm-dialog';
@@ -1576,11 +1707,13 @@ export function createChatView(container, {
     const ws = getWorkspaceId();
     if (!apiClient?.getCardDiffSummary || destroyed) return;
     const seq = ++diffCardSeq;
+    const wasNearBottom = isNearBottom();
     try {
       const cardEl = await createChatChangeSummaryCard({
         apiClient,
         workspaceId: ws,
         modalParent: container,
+        signal: viewAbortCtrl.signal,
         onApplied: () => {
           onWorkspaceDiffChanged?.();
           onSessionMutated?.();
@@ -1590,7 +1723,7 @@ export function createChatView(container, {
       messagesEl.querySelectorAll('.lca-change-summary-card').forEach((n) => n.remove());
       if (cardEl) {
         messagesEl.appendChild(cardEl);
-        scrollToBottom(true);
+        if (wasNearBottom) scrollToBottom(true);
       }
     } catch {
       // ignore if workspace has no card baseline yet
@@ -1614,11 +1747,7 @@ export function createChatView(container, {
       },
       onTurnParsed: ({ parsed }) => {
         if (destroyed) return;
-        if (throttleTimer) {
-          clearTimeout(throttleTimer);
-          throttleTimer = null;
-        }
-        pendingStreamText = null;
+        clearStreamRenderState({ resetLiveNodes: false });
         if (liveStreamBubbleEl) {
           if (parsed.prose) {
             updateBubbleContentIncremental(liveStreamBubbleEl, parsed.prose);
@@ -1637,6 +1766,7 @@ export function createChatView(container, {
           status: 'running',
           args: call.args,
         });
+        pill.setAttribute('data-step-key', `live:${call.id}:${call.name}`);
         liveToolPills.set(call.id, pill);
         liveStepsContainer.appendChild(pill);
         scrollToBottom(false);
@@ -1644,6 +1774,7 @@ export function createChatView(container, {
       onToolFinish: ({ call, result }) => {
         if (destroyed) return;
         const oldPill = liveToolPills.get(call.id);
+        const wasOpen = Boolean(oldPill?.open);
         const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
         const outputText = result.ok
           ? (typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2))
@@ -1656,6 +1787,8 @@ export function createChatView(container, {
           args: call.args,
           outputText,
         });
+        nextPill.setAttribute('data-step-key', `live:${call.id}:${call.name}`);
+        if (wasOpen) nextPill.open = true;
         if (oldPill && oldPill.parentNode) {
           oldPill.replaceWith(nextPill);
         } else if (liveStepsContainer) {
@@ -1664,7 +1797,7 @@ export function createChatView(container, {
         liveToolPills.set(call.id, nextPill);
         scrollToBottom(false);
       },
-      onConfirmTool: (call) => showStrictConfirmModal(call),
+      onConfirmTool: (call, opts) => showStrictConfirmModal(call, opts),
       onStepUpdate: ({ type, attempt, errors }) => {
         if (destroyed) return;
         if (type === 'format_retry') {
@@ -1677,37 +1810,36 @@ export function createChatView(container, {
       },
       onComplete: () => {
         if (destroyed) return;
-        if (throttleTimer) {
-          clearTimeout(throttleTimer);
-          throttleTimer = null;
-        }
-        pendingStreamText = null;
+        clearStreamRenderState({ resetLiveNodes: true });
         syncToolbarMeta();
-        renderSessionMessages();
+        renderSessionMessages({ preserveScroll: true });
         onWorkspaceDiffChanged?.();
         onSessionMutated?.();
         appendChangeSummaryCardIfDirty();
       },
       onAborted: () => {
         if (destroyed) return;
+        clearStreamRenderState({ resetLiveNodes: true });
         syncToolbarMeta();
-        renderSessionMessages();
+        renderSessionMessages({ preserveScroll: true });
         appendSystemNotice('已停止当前生成，进度已落盘，随时可点击上方【继续执行】续接。');
         updateResumeBanner();
         onSessionMutated?.();
       },
       onMaxStepsReached: ({ maxSteps }) => {
         if (destroyed) return;
+        clearStreamRenderState({ resetLiveNodes: true });
         syncToolbarMeta();
-        renderSessionMessages();
+        renderSessionMessages({ preserveScroll: true });
         appendSystemNotice(`已达到单次任务步数上限（${maxSteps} 步），可点击上方【继续执行】推进后续步骤。`);
         updateResumeBanner();
         onSessionMutated?.();
       },
       onError: (err) => {
         if (destroyed) return;
+        clearStreamRenderState({ resetLiveNodes: true });
         syncToolbarMeta();
-        renderSessionMessages();
+        renderSessionMessages({ preserveScroll: true });
         if (err?.code === 'REASONING_XHIGH_UNSUPPORTED' || err?.suggestedReasoningEffort === 'high') {
           const box = document.createElement('div');
           box.className = 'lca-callout is-danger';
@@ -1720,17 +1852,21 @@ export function createChatView(container, {
           downHighBtn.type = 'button';
           downHighBtn.className = 'lca-btn is-sm is-primary';
           downHighBtn.textContent = '一键降级为 high';
+          const downAutoBtn = document.createElement('button');
+          downAutoBtn.type = 'button';
+          downAutoBtn.className = 'lca-btn is-sm';
+          downAutoBtn.textContent = '切换为 AUTO 默认';
           downHighBtn.addEventListener('click', () => {
+            downHighBtn.disabled = true;
+            downAutoBtn.disabled = true;
             setActiveReasoningEffort('high');
             syncComposerControls();
             onSettingsChanged?.();
             appendSystemNotice('已将思考档位降级为 high，可点击【继续执行】或重新发送。');
           });
-          const downAutoBtn = document.createElement('button');
-          downAutoBtn.type = 'button';
-          downAutoBtn.className = 'lca-btn is-sm';
-          downAutoBtn.textContent = '切换为 AUTO 默认';
           downAutoBtn.addEventListener('click', () => {
+            downHighBtn.disabled = true;
+            downAutoBtn.disabled = true;
             setActiveReasoningEffort('');
             syncComposerControls();
             onSettingsChanged?.();
@@ -1761,6 +1897,7 @@ export function createChatView(container, {
 
     if (opts.createNew) {
       const resp = await apiClient.createSession(ws, opts.title || '写卡对话');
+      if (destroyed) return null;
       activeSession = resp.session;
       updateSettings({ activeWorkspaceId: ws, activeSessionId: activeSession.id });
       syncToolbarMeta();
@@ -1773,6 +1910,7 @@ export function createChatView(container, {
     if (opts.sessionId) {
       try {
         const resp = await apiClient.getSession(ws, opts.sessionId);
+        if (destroyed) return null;
         activeSession = resp.session;
         updateSettings({ activeWorkspaceId: ws, activeSessionId: activeSession.id });
         syncToolbarMeta();
@@ -1780,6 +1918,7 @@ export function createChatView(container, {
         updateResumeBanner();
         return activeSession;
       } catch {
+        if (destroyed) return null;
         // Fallback below if session no longer exists
       }
     }
@@ -1793,6 +1932,7 @@ export function createChatView(container, {
     if (settings?.activeSessionId) {
       try {
         const resp = await apiClient.getSession(ws, settings.activeSessionId);
+        if (destroyed) return null;
         if (resp?.session && !resp.session.archived) {
           activeSession = resp.session;
           syncToolbarMeta();
@@ -1801,17 +1941,21 @@ export function createChatView(container, {
           return activeSession;
         }
       } catch {
+        if (destroyed) return null;
         // ignore missing saved activeSessionId
       }
     }
 
     const listResp = await apiClient.listSessions(ws, { includeArchived: false }).catch(() => ({ sessions: [] }));
+    if (destroyed) return null;
     const available = listResp?.sessions || [];
     if (available.length > 0) {
       const resp = await apiClient.getSession(ws, available[0].id);
+      if (destroyed) return null;
       activeSession = resp.session;
     } else {
       const resp = await apiClient.createSession(ws, '写卡对话');
+      if (destroyed) return null;
       activeSession = resp.session;
       onSessionMutated?.();
     }
@@ -1827,6 +1971,7 @@ export function createChatView(container, {
       agentRunner.stop();
       return;
     }
+    if (sendingLock) return;
 
     const text = textarea.value.trim();
     if (!text && attachments.length === 0) return;
@@ -1838,40 +1983,48 @@ export function createChatView(container, {
       return;
     }
 
+    sendingLock = true;
+    sendBtn.disabled = true;
     closeAtPopover();
-    const session = await ensureActiveSession();
-    if (!session) return;
-
-    const sendingAttachments = attachments.slice();
-    const effectiveText = text || '请查看我附加的上下文/附件内容并给出分析或修改建议。';
-    attachments = [];
-    renderAttachments();
-    textarea.value = '';
-    autoResizeTextarea();
-
-    // Immediately render user message in UI
-    const emptyEl = messagesEl.querySelector('.lca-empty-state');
-    if (emptyEl) emptyEl.remove();
-    const userWrap = document.createElement('div');
-    userWrap.className = 'lca-msg is-user';
-    const userBubble = document.createElement('div');
-    userBubble.className = 'lca-bubble';
-    const attLabels = sendingAttachments.map((a) => a.chipLabel || a.path).join(', ');
-    userBubble.textContent = sendingAttachments.length > 0
-      ? (text ? `${text}\n\n[已附 ${attLabels}]` : `[已附 ${attLabels}]`)
-      : text;
-    userWrap.appendChild(userBubble);
-    messagesEl.appendChild(userWrap);
-    scrollToBottom(true);
-
     try {
-      await agentRunner.sendUserMessage(
-        session,
-        { text: effectiveText, attachments: sendingAttachments },
-        buildRunnerCallbacks(),
-      );
-    } catch {
-      // handled in onError callback
+      const session = await ensureActiveSession();
+      if (destroyed || !session) return;
+
+      const sendingAttachments = attachments.slice();
+      const effectiveText = text || '请查看我附加的上下文/附件内容并给出分析或修改建议。';
+      attachments = [];
+      renderAttachments();
+      textarea.value = '';
+      autoResizeTextarea();
+
+      // Immediately render user message in UI
+      const emptyEl = messagesEl.querySelector('.lca-empty-state');
+      if (emptyEl) emptyEl.remove();
+      const userWrap = document.createElement('div');
+      userWrap.className = 'lca-msg is-user';
+      const userBubble = document.createElement('div');
+      userBubble.className = 'lca-bubble';
+      const attLabels = sendingAttachments.map((a) => a.chipLabel || a.path).join(', ');
+      userBubble.textContent = sendingAttachments.length > 0
+        ? (text ? `${text}\n\n[已附 ${attLabels}]` : `[已附 ${attLabels}]`)
+        : text;
+      userWrap.appendChild(userBubble);
+      messagesEl.appendChild(userWrap);
+      scrollToBottom(true);
+
+      sendBtn.disabled = false;
+      try {
+        await agentRunner.sendUserMessage(
+          session,
+          { text: effectiveText, titleHint: text, attachments: sendingAttachments },
+          buildRunnerCallbacks(),
+        );
+      } catch {
+        // handled in onError callback
+      }
+    } finally {
+      sendingLock = false;
+      if (!destroyed) updateSendButtonState();
     }
   }
 
@@ -1910,10 +2063,15 @@ export function createChatView(container, {
     else openPermissionPopover();
   });
 
+  textarea.addEventListener('focus', () => {
+    if (atPopoverOpen) closeAtPopover();
+    onCloseGlobalPopovers?.();
+  });
+
   textarea.addEventListener('input', () => {
     autoResizeTextarea();
-    syncContextRing();
-    if (textarea.value.endsWith('@') && !atPopoverOpen) {
+    scheduleContextRingSync();
+    if (/(?:^|\s)@$/.test(textarea.value) && !atPopoverOpen) {
       openAtRootMenu();
     }
   });
@@ -1922,6 +2080,7 @@ export function createChatView(container, {
   textarea.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && atPopoverOpen) {
       e.preventDefault();
+      e.stopPropagation();
       closeAtPopover();
     }
   });
@@ -1994,8 +2153,14 @@ export function createChatView(container, {
       }
       await appendChangeSummaryCardIfDirty();
     },
-    refresh() {
+    refresh({ schemeOnly = false } = {}) {
       if (destroyed) return;
+      if (schemeOnly) {
+        activeModelsFetchCtrl?.abort('SCHEME_CHANGED');
+        activeModelsFetchCtrl = null;
+        fetchingModels = false;
+        fetchModelsError = '';
+      }
       syncToolbarMeta();
       if (atPopoverOpen) {
         if (atPopoverMode === 'model') openModelPickerPopover(false);
@@ -2003,6 +2168,22 @@ export function createChatView(container, {
         else if (atPopoverMode === 'context') openContextPopover();
         else if (atPopoverMode === 'permission') openPermissionPopover();
       }
+    },
+    closePopovers() {
+      if (destroyed) return;
+      if (atPopoverOpen) closeAtPopover();
+    },
+    handleEscape() {
+      if (destroyed) return false;
+      if (cancelPendingConfirmModal) {
+        cancelPendingConfirmModal();
+        return true;
+      }
+      if (atPopoverOpen) {
+        closeAtPopover();
+        return true;
+      }
+      return false;
     },
     getActiveSessionId() {
       return activeSession?.id || '';
@@ -2022,19 +2203,25 @@ export function createChatView(container, {
       };
     },
     onKeyboardStateChange({ keyboardLikelyOpen }) {
-      if (keyboardLikelyOpen) {
+      const openedNow = Boolean(keyboardLikelyOpen);
+      if (openedNow && !lastKeyboardOpen && isNearBottom()) {
         scrollToBottom(true);
       }
+      lastKeyboardOpen = openedNow;
     },
     destroy() {
       destroyed = true;
+      viewAbortCtrl.abort('VIEW_UNMOUNTED');
       activeModelsFetchCtrl?.abort('VIEW_UNMOUNTED');
       activeModelsFetchCtrl = null;
       cancelPendingConfirmModal?.();
       cancelPendingConfirmModal = null;
       document.removeEventListener('click', onDocClickOutside);
-      if (throttleTimer) clearTimeout(throttleTimer);
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (ringScheduleTimer !== null) {
+        clearTimeout(ringScheduleTimer);
+        ringScheduleTimer = null;
+      }
+      clearStreamRenderState({ resetLiveNodes: true });
       container.innerHTML = '';
     },
   };
