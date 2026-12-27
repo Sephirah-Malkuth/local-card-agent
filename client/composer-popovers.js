@@ -12,8 +12,8 @@ import {
   getActiveStProfile,
   setActiveCustomProfileModel,
   setActiveReasoningEffort,
-  setActiveStProfileModel,
   setStModelOverride,
+  setStProfileModelOverride,
   updateProfileFetchedModels,
   updateSettings,
   updateStProfileFetchedModels,
@@ -94,8 +94,7 @@ export function createSharedComposerPopovers({
     updateModelPickerInPlace();
     try {
       const res = await fetchStChannelModels({
-        sourceOverride: stProf.source,
-        customUrlOverride: stProf.source === 'custom' ? (stProf.customUrl || '') : '',
+        connectionProfile: stProf,
         signal: ctrl.signal,
       });
       if (isDestroyed() || activeModelsFetchCtrl !== ctrl) return;
@@ -228,8 +227,36 @@ export function createSharedComposerPopovers({
 
     if (scheme.isStProfile && stProf) {
       const localSt = listStChannelModels({ sourceOverride: stProf.source });
+
+      const followProfileBtn = document.createElement('button');
+      followProfileBtn.type = 'button';
+      followProfileBtn.className = 'lca-popover-item';
+      const followBox = document.createElement('div');
+      followBox.style.minWidth = '0';
+      followBox.style.flex = '1';
+      const fTitle = document.createElement('div');
+      fTitle.style.fontWeight = !stProf.modelOverride ? '500' : '400';
+      fTitle.textContent = `跟随该连接配置模型 (${stProf.model || '未指定'})`;
+      const fSub = document.createElement('div');
+      fSub.className = 'lca-popover-item-sub';
+      fSub.textContent = '留空局部覆写，默认使用酒馆「插头」中保存的模型';
+      followBox.append(fTitle, fSub);
+      followProfileBtn.appendChild(followBox);
+      if (!stProf.modelOverride) {
+        const dot = document.createElement('span');
+        dot.className = 'lca-halo-dot';
+        followProfileBtn.appendChild(dot);
+      }
+      followProfileBtn.addEventListener('click', () => {
+        setStProfileModelOverride(stProf.id, '');
+        close();
+        syncControls?.();
+        onSettingsChanged?.();
+      });
+      popoverEl.appendChild(followProfileBtn);
+
       const listWrap = document.createElement('div');
-      listWrap.style.maxHeight = '170px';
+      listWrap.style.maxHeight = '160px';
       listWrap.style.overflowY = 'auto';
 
       const renderStProfList = () => {
@@ -239,7 +266,7 @@ export function createSharedComposerPopovers({
         const localIds = (localSt.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
         const mergedIds = [];
         const seen = new Set();
-        for (const id of [profNow?.model || '', ...cached, ...localIds]) {
+        for (const id of [profNow?.modelOverride || '', profNow?.model || '', ...cached, ...localIds]) {
           if (!id || seen.has(id)) continue;
           seen.add(id);
           mergedIds.push(id);
@@ -259,15 +286,15 @@ export function createSharedComposerPopovers({
           empty.className = 'lca-muted';
           empty.style.padding = '6px 8px';
           empty.textContent = mergedIds.length === 0
-            ? '暂无缓存模型，点右上「拉取酒馆模型」或在上方直接输入模型 ID。'
-            : '未匹配到已有模型，可点击下方直接使用输入值。';
+            ? '暂无缓存模型，点右上「拉取酒馆模型」或在上方直接输入模型 ID 局部覆写。'
+            : '未匹配到已有模型，可点击下方直接使用输入值局部覆写。';
           listWrap.appendChild(empty);
         } else {
           for (const id of filtered.slice(0, 80)) {
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'lca-popover-item';
-            const isCur = id === (profNow?.model || '');
+            const isCur = Boolean(profNow?.modelOverride) && profNow.modelOverride === id;
             const lbl = document.createElement('span');
             lbl.style.fontFamily = 'var(--lca-mono)';
             lbl.style.fontSize = '12px';
@@ -283,7 +310,7 @@ export function createSharedComposerPopovers({
               btn.appendChild(dot);
             }
             btn.addEventListener('click', () => {
-              setActiveStProfileModel(id);
+              setStProfileModelOverride(stProf.id, id);
               close();
               syncControls?.();
               onSettingsChanged?.();
@@ -296,9 +323,9 @@ export function createSharedComposerPopovers({
           const manualBtn = document.createElement('button');
           manualBtn.type = 'button';
           manualBtn.className = 'lca-popover-item';
-          manualBtn.textContent = `切换该方案模型为：${manualId}`;
+          manualBtn.textContent = `使用局部覆写：${manualId}`;
           manualBtn.addEventListener('click', () => {
-            setActiveStProfileModel(manualId);
+            setStProfileModelOverride(stProf.id, manualId);
             close();
             syncControls?.();
             onSettingsChanged?.();
@@ -312,7 +339,7 @@ export function createSharedComposerPopovers({
       searchInp.style.height = '32px';
       searchInp.style.margin = '4px 0 6px';
       searchInp.style.fontSize = '12.5px';
-      searchInp.placeholder = '筛选或输入模型 ID（仅改本方案，不改酒馆全局）...';
+      searchInp.placeholder = '筛选或输入局部覆写模型 ID（不改酒馆连接配置）...';
       searchInp.value = modelSearchQuery;
       searchInp.addEventListener('input', (e) => {
         modelSearchQuery = e.target.value;
@@ -327,7 +354,7 @@ export function createSharedComposerPopovers({
       sep.className = 'lca-popover-sep';
       const note = document.createElement('div');
       note.className = 'lca-ctx-note';
-      note.textContent = '酒馆穿透方案（穿透双马尾等拦截插件 · 复用酒馆已存 Key · 不改酒馆全局设置）。';
+      note.textContent = '酒馆穿透方案（读取自酒馆「插头 → 连接配置」· 穿透双马尾等拦截插件 · 局部覆写不改酒馆全局设置）。';
       const goBtn = document.createElement('button');
       goBtn.type = 'button';
       goBtn.className = 'lca-popover-item';

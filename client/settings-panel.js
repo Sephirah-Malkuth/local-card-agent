@@ -8,8 +8,10 @@ import {
   normalizeLlmParams,
 } from '../shared/constants.js';
 import { createIcon } from './icons.js';
+import { listStConnectionProfiles } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
+  getActiveStProfile,
   getProfileApiKey,
   getSettings,
   getWebSearchApiKey,
@@ -22,7 +24,6 @@ import {
 import {
   renderApiEditorSubPage,
   renderApiSubPage,
-  renderStProfileEditorSubPage,
 } from './settings/api-pages.js';
 import {
   renderPresetsSubPage,
@@ -64,7 +65,6 @@ export function renderSettingsPanel(container, {
     includeParseSnippet: false,
     presetFilter: '',
     confirmDeleteProfileId: '',
-    confirmDeleteStProfileId: '',
     armedBrowserClean: false,
     twBusy: false,
     twActionMsg: '',
@@ -72,7 +72,6 @@ export function renderSettingsPanel(container, {
     twSmartStaged: null,
     showSmartConfirmModal: false,
     editorDraft: null,
-    stProfileEditorDraft: null,
     fetchedModels: [],
     modelSearch: '',
     fetchingModels: false,
@@ -82,6 +81,8 @@ export function renderSettingsPanel(container, {
     destroyed: false,
     activeFetchCtrl: null,
     stParamsDraft: { ...normalizeLlmParams(getSettings().stParams) },
+    stProfileParamsDraftId: '',
+    stProfileParamsDraft: { ...normalizeLlmParams(getActiveStProfile()?.params) },
     webSearchDraft: null,
     showSearchKeyPlain: false,
     customPromptDraft: null,
@@ -120,10 +121,12 @@ export function renderSettingsPanel(container, {
     state.statusBanner = '';
     state.statusIsError = false;
     state.confirmDeleteProfileId = '';
-    state.confirmDeleteStProfileId = '';
     state.armedBrowserClean = false;
     if (nextPage === 'api') {
       state.stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+      const activeStProf = getActiveStProfile();
+      state.stProfileParamsDraftId = activeStProf?.id || '';
+      state.stProfileParamsDraft = { ...normalizeLlmParams(activeStProf?.params) };
     }
     if (nextPage === 'agent') {
       state.customPromptDraft = getSettings().customSystemPrompt || '';
@@ -142,27 +145,6 @@ export function renderSettingsPanel(container, {
       state.showSearchKeyPlain = false;
     }
     render({ resetScroll: changed });
-  }
-
-  function openStProfileEditor(profile = null) {
-    state.stProfileEditorDraft = {
-      id: profile?.id || '',
-      name: profile?.name || '',
-      source: profile?.source || 'custom',
-      model: profile?.model || '',
-      customUrl: profile?.customUrl || '',
-      params: { ...normalizeLlmParams(profile?.params) },
-    };
-    state.fetchedModels = Array.isArray(profile?.fetchedModelsCache)
-      ? profile.fetchedModelsCache.map((id) => ({ id, label: id }))
-      : [];
-    state.modelSearch = '';
-    state.fetchingModels = false;
-    state.fetchModelsMsg = state.fetchedModels.length > 0
-      ? `已载入上次缓存的 ${state.fetchedModels.length} 个模型，可点击重新拉取。`
-      : '';
-    state.fetchModelsErr = false;
-    navigateTo('st-profile-editor');
   }
 
   function openProfileEditor(profile = null) {
@@ -222,9 +204,9 @@ export function renderSettingsPanel(container, {
         desc: scheme.isCustom
           ? `自定义独立：${scheme.name} · ${scheme.model}（不穿透拦截插件）`
           : (scheme.isStProfile
-            ? `酒馆穿透方案：${scheme.name} · ${scheme.source}/${scheme.model}（穿透拦截插件）`
+            ? `酒馆连接配置：${scheme.name} · ${scheme.source}/${scheme.model}（穿透拦截插件）`
             : `跟随酒馆当前 API (${scheme.model} · 穿透拦截插件)`),
-        badge: `${1 + (settings.stProfiles?.length || 0) + (settings.customProfiles?.length || 0)} 方案`,
+        badge: `${1 + listStConnectionProfiles().profiles.length + (settings.customProfiles?.length || 0)} 方案`,
         badgeCls: scheme.isCustom ? 'is-ok' : 'is-accent',
       },
       {
@@ -348,7 +330,6 @@ export function renderSettingsPanel(container, {
     render,
     notifyChange,
     navigateTo,
-    openStProfileEditor,
     openProfileEditor,
   };
 
@@ -359,7 +340,6 @@ export function renderSettingsPanel(container, {
     const scroll = document.createDocumentFragment();
 
     if (state.subPage === 'api') renderApiSubPage(scroll, settings, pageCtx);
-    else if (state.subPage === 'st-profile-editor') renderStProfileEditorSubPage(scroll, pageCtx);
     else if (state.subPage === 'api-editor') renderApiEditorSubPage(scroll, pageCtx);
     else if (state.subPage === 'presets') renderPresetsSubPage(scroll, settings, pageCtx);
     else if (state.subPage === 'tw') renderTwSubPage(scroll, settings, pageCtx);

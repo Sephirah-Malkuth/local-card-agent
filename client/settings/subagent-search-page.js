@@ -3,6 +3,7 @@ import {
   SUBAGENT_MODES,
   WEB_SEARCH_AUTH_MODES,
 } from '../../shared/constants.js';
+import { listStConnectionProfiles } from '../st-bridge.js';
 import {
   getSettings,
   getWebSearchApiKey,
@@ -92,9 +93,9 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
 
   const allSchemes = [
     { id: 'st', label: '跟随酒馆当前 API（穿透拦截插件）' },
-    ...(settings.stProfiles || []).map((p) => ({
+    ...listStConnectionProfiles().profiles.map((p) => ({
       id: p.id,
-      label: `酒馆穿透 · ${p.name} (${p.source} / ${p.model || '默认'} · 穿透拦截)`,
+      label: `酒馆连接配置 · ${p.name} (${p.source} / ${p.model || '默认'} · 穿透拦截)`,
     })),
     ...(settings.customProfiles || []).map((p) => ({
       id: p.id,

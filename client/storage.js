@@ -19,6 +19,8 @@ import {
   getChatCompletionSettings,
   getContextSafe,
   getLibsSafe,
+  getStConnectionProfileById,
+  listStConnectionProfiles,
 } from './st-bridge.js';
 
 const MAX_CACHED_MODELS = 200;
@@ -28,8 +30,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   channel: CHANNEL_MODES.ST,
   stModelOverride: '', // Empty = follow active ST model; non-empty = local plugin-only override (NEVER mutates ST)
   stParams: { ...DEFAULT_LLM_PARAMS },
-  activeStProfileId: '',
-  stProfiles: [], // [{ id, name, source, model, customUrl, fetchedModelsCache, params }] — passthrough ST profiles, zero apiKey!
+  activeStProfileId: '', // Selected ST native Connection Profile ID (from ST plug / connectionManager.profiles)
+  stProfileOverrides: {}, // { [cmProfileId]: { modelOverride, fetchedModelsCache, params } } — plugin-local only, zero apiKey!
   activeCustomProfileId: '',
   customProfiles: [], // [{ id, name, baseUrl, model, fetchedModelsCache, params }] — NEVER stores apiKey!
   selectedPresetPromptIds: [],
@@ -107,19 +109,25 @@ function sanitizeFetchedModelsCache(models) {
   return out;
 }
 
-function normalizeStProfileMeta(raw) {
+function normalizeStProfileOverride(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const id = String(src.id || '').trim() || `stprof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const rawParams = src.params && typeof src.params === 'object' ? src.params : src;
   return {
-    id,
-    name: String(src.name || '酒馆穿透方案').trim().slice(0, 60) || '酒馆穿透方案',
-    source: String(src.source || 'custom').trim().slice(0, 60) || 'custom',
-    model: String(src.model || '').trim().slice(0, 160),
-    customUrl: String(src.customUrl || '').trim().slice(0, 512),
+    modelOverride: typeof src.modelOverride === 'string' ? src.modelOverride.trim().slice(0, 160) : '',
     fetchedModelsCache: sanitizeFetchedModelsCache(src.fetchedModelsCache),
     params: normalizeLlmParams(rawParams),
   };
+}
+
+function normalizeStProfileOverridesMap(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    const id = String(k || '').trim();
+    if (!id) continue;
+    out[id] = normalizeStProfileOverride(v);
+  }
+  return out;
 }
 
 function normalizeCustomProfileMeta(raw) {
@@ -238,10 +246,12 @@ export function getSettings() {
   target.showArchivedSessions = Boolean(target.showArchivedSessions);
   target.sidebarCollapsed = Boolean(target.sidebarCollapsed);
 
-  if (!Array.isArray(target.stProfiles)) {
-    target.stProfiles = [];
-  } else {
-    target.stProfiles = target.stProfiles.map((p) => normalizeStProfileMeta(p));
+  target.activeStProfileId = typeof target.activeStProfileId === 'string'
+    ? target.activeStProfileId.trim()
+    : '';
+  target.stProfileOverrides = normalizeStProfileOverridesMap(target.stProfileOverrides);
+  if (Object.prototype.hasOwnProperty.call(target, 'stProfiles')) {
+    delete target.stProfiles;
   }
   if (!Array.isArray(target.customProfiles)) {
     target.customProfiles = [];
@@ -267,10 +277,10 @@ export function getSettings() {
 export function saveSettings() {
   const settings = getSettings();
   // Re-enforce zero apiKey inside ST extensionSettings
-  if (Array.isArray(settings.stProfiles)) {
-    for (const profile of settings.stProfiles) {
-      if (profile && Object.prototype.hasOwnProperty.call(profile, 'apiKey')) {
-        delete profile.apiKey;
+  if (settings.stProfileOverrides && typeof settings.stProfileOverrides === 'object') {
+    for (const ov of Object.values(settings.stProfileOverrides)) {
+      if (ov && Object.prototype.hasOwnProperty.call(ov, 'apiKey')) {
+        delete ov.apiKey;
       }
     }
   }
@@ -309,9 +319,15 @@ export function updateSettings(patch) {
   if (Object.prototype.hasOwnProperty.call(safePatch, 'webSearch')) {
     safePatch.webSearch = normalizeWebSearchConfig(safePatch.webSearch);
   }
-  if (Array.isArray(safePatch.stProfiles)) {
-    safePatch.stProfiles = safePatch.stProfiles.map((p) => normalizeStProfileMeta(p));
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'activeStProfileId')) {
+    safePatch.activeStProfileId = typeof safePatch.activeStProfileId === 'string'
+      ? safePatch.activeStProfileId.trim()
+      : '';
   }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'stProfileOverrides')) {
+    safePatch.stProfileOverrides = normalizeStProfileOverridesMap(safePatch.stProfileOverrides);
+  }
+  delete safePatch.stProfiles;
   if (Array.isArray(safePatch.customProfiles)) {
     safePatch.customProfiles = safePatch.customProfiles.map((p) => normalizeCustomProfileMeta(p));
   }
@@ -407,23 +423,32 @@ export function setWebSearchApiKey(apiKey) {
 
 export function getStProfileById(profileId) {
   if (!profileId || profileId === 'st') return null;
+  const cmProfile = getStConnectionProfileById(profileId);
+  if (!cmProfile) return null;
   const settings = getSettings();
-  const profile = (settings.stProfiles || []).find((p) => p.id === profileId) || null;
-  if (!profile) return null;
+  const ov = normalizeStProfileOverride(settings.stProfileOverrides?.[cmProfile.id]);
   return {
-    ...profile,
-    params: normalizeLlmParams(profile.params),
+    ...cmProfile,
+    modelOverride: ov.modelOverride,
+    effectiveModel: ov.modelOverride || cmProfile.model || cmProfile.source,
+    fetchedModelsCache: ov.fetchedModelsCache,
+    params: ov.params,
   };
 }
 
 export function getActiveStProfile() {
   const settings = getSettings();
-  const list = settings.stProfiles || [];
-  const profile = list.find((p) => p.id === settings.activeStProfileId) || list[0] || null;
-  if (!profile) return null;
+  const { profiles } = listStConnectionProfiles();
+  if (profiles.length === 0) return null;
+  const target = profiles.find((p) => p.id === settings.activeStProfileId) || profiles[0] || null;
+  if (!target) return null;
+  const ov = normalizeStProfileOverride(settings.stProfileOverrides?.[target.id]);
   return {
-    ...profile,
-    params: normalizeLlmParams(profile.params),
+    ...target,
+    modelOverride: ov.modelOverride,
+    effectiveModel: ov.modelOverride || target.model || target.source,
+    fetchedModelsCache: ov.fetchedModelsCache,
+    params: ov.params,
   };
 }
 
@@ -446,14 +471,20 @@ export function getSubagentPoolDescriptors(settingsOverride = null) {
     return [];
   }
   const customById = new Map((settings.customProfiles || []).map((p) => [p.id, p]));
-  const stById = new Map((settings.stProfiles || []).map((p) => [p.id, p]));
+  const stById = new Map(listStConnectionProfiles().profiles.map((p) => [p.id, p]));
   const out = [];
   for (const item of sub.pool) {
     if (item.profileId === 'st') {
       out.push({ id: 'st', name: '跟随酒馆当前 API（穿透拦截）', model: 'ST', specialty: item.specialty });
     } else if (stById.has(item.profileId)) {
       const sp = stById.get(item.profileId);
-      out.push({ id: sp.id, name: `${sp.name} [酒馆穿透:${sp.source}]`, model: sp.model || sp.source, specialty: item.specialty });
+      const ov = normalizeStProfileOverride(settings.stProfileOverrides?.[sp.id]);
+      out.push({
+        id: sp.id,
+        name: `${sp.name} [酒馆连接:${sp.source}]`,
+        model: ov.modelOverride || sp.model || sp.source,
+        specialty: item.specialty,
+      });
     } else {
       const prof = customById.get(item.profileId);
       if (prof) {
@@ -530,14 +561,14 @@ export function getActiveApiSchemeSummary() {
         isStProfile: true,
         passesThroughStHooks: true,
         profileId: stProf.id,
-        label: `酒馆方案:${stProf.name}`,
+        label: `酒馆连接:${stProf.name}`,
         name: stProf.name,
         source: stProf.source,
-        customUrl: stProf.customUrl || '',
-        stFollowModel: '',
-        stModelOverride: '',
-        isModelOverridden: false,
-        model: stProf.model || stProf.source,
+        apiUrl: stProf.apiUrl || '',
+        stFollowModel: stProf.model || stProf.source,
+        stModelOverride: stProf.modelOverride || '',
+        isModelOverridden: Boolean(stProf.modelOverride),
+        model: stProf.effectiveModel || stProf.source,
         hasKey: true,
         explicitParamCount: explicitCount,
       };
@@ -566,93 +597,53 @@ export function getActiveApiSchemeSummary() {
   };
 }
 
-export function setActiveStProfileModel(modelId) {
-  const clean = String(modelId || '').trim().slice(0, 160);
-  if (!clean) return false;
+export function setStProfileModelOverride(profileId, modelId) {
+  const id = String(profileId || '').trim();
+  if (!id) return false;
   const settings = getSettings();
-  const list = settings.stProfiles || [];
-  const prof = list.find((p) => p.id === settings.activeStProfileId) || list[0] || null;
-  if (!prof) return false;
-  prof.model = clean;
+  if (!settings.stProfileOverrides || typeof settings.stProfileOverrides !== 'object') {
+    settings.stProfileOverrides = {};
+  }
+  const existing = normalizeStProfileOverride(settings.stProfileOverrides[id]);
+  existing.modelOverride = typeof modelId === 'string' ? modelId.trim().slice(0, 160) : '';
+  settings.stProfileOverrides[id] = existing;
   saveSettings();
   return true;
 }
 
-export function upsertStProfile(profileInput) {
-  const settings = getSettings();
-  const id = profileInput.id || `stprof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-  const existing = (settings.stProfiles || []).find((p) => p.id === id) || null;
-  const rawParams = profileInput.params !== undefined ? profileInput.params : profileInput;
-  const meta = {
-    id,
-    name: String(profileInput.name || '酒馆穿透方案').trim().slice(0, 60) || '酒馆穿透方案',
-    source: String(profileInput.source || 'custom').trim().slice(0, 60) || 'custom',
-    model: String(profileInput.model || '').trim().slice(0, 160),
-    customUrl: String(profileInput.customUrl || '').trim().slice(0, 512),
-    fetchedModelsCache: profileInput.fetchedModelsCache !== undefined
-      ? sanitizeFetchedModelsCache(profileInput.fetchedModelsCache)
-      : (existing ? sanitizeFetchedModelsCache(existing.fetchedModelsCache) : []),
-    params: normalizeLlmParams(rawParams),
-  };
-
-  if (!Array.isArray(settings.stProfiles)) settings.stProfiles = [];
-  const idx = settings.stProfiles.findIndex((p) => p.id === id);
-  if (idx >= 0) {
-    settings.stProfiles[idx] = meta;
-  } else {
-    settings.stProfiles.push(meta);
-  }
-  if (!settings.activeStProfileId) {
-    settings.activeStProfileId = id;
-  }
-  saveSettings();
-  return meta;
+export function setActiveStProfileModel(modelId) {
+  const active = getActiveStProfile();
+  if (!active) return false;
+  return setStProfileModelOverride(active.id, modelId);
 }
 
-export function duplicateStProfile(profileId) {
+export function setStProfileParams(profileId, params) {
+  const id = String(profileId || '').trim();
+  if (!id) return false;
   const settings = getSettings();
-  const source = (settings.stProfiles || []).find((p) => p.id === profileId);
-  if (!source) return null;
-  const baseName = source.name.replace(/\s*\(副本(?:\s*\d+)?\)$/, '');
-  return upsertStProfile({
-    name: `${baseName} (副本)`.slice(0, 60),
-    source: source.source,
-    model: source.model,
-    customUrl: source.customUrl,
-    fetchedModelsCache: source.fetchedModelsCache,
-    params: { ...source.params },
-  });
+  if (!settings.stProfileOverrides || typeof settings.stProfileOverrides !== 'object') {
+    settings.stProfileOverrides = {};
+  }
+  const existing = normalizeStProfileOverride(settings.stProfileOverrides[id]);
+  existing.params = normalizeLlmParams(params);
+  settings.stProfileOverrides[id] = existing;
+  saveSettings();
+  return true;
 }
 
 export function updateStProfileFetchedModels(profileId, models) {
-  if (!profileId) return [];
-  const settings = getSettings();
-  const target = (settings.stProfiles || []).find((p) => p.id === profileId);
+  const id = String(profileId || '').trim();
   const cleaned = sanitizeFetchedModelsCache(models);
-  if (!target) return cleaned;
-  target.fetchedModelsCache = cleaned;
+  if (!id) return cleaned;
+  const settings = getSettings();
+  if (!settings.stProfileOverrides || typeof settings.stProfileOverrides !== 'object') {
+    settings.stProfileOverrides = {};
+  }
+  const existing = normalizeStProfileOverride(settings.stProfileOverrides[id]);
+  existing.fetchedModelsCache = cleaned;
+  settings.stProfileOverrides[id] = existing;
   saveSettings();
   return cleaned;
-}
-
-export function removeStProfile(profileId) {
-  const settings = getSettings();
-  settings.stProfiles = (settings.stProfiles || []).filter((p) => p.id !== profileId);
-  if (settings.activeStProfileId === profileId) {
-    settings.activeStProfileId = settings.stProfiles[0]?.id || '';
-  }
-  if (settings.stProfiles.length === 0 && settings.channel === CHANNEL_MODES.ST_PROFILE) {
-    settings.channel = CHANNEL_MODES.ST;
-  }
-  if (settings.subagent && typeof settings.subagent === 'object') {
-    if (settings.subagent.fixedProfileId === profileId) {
-      settings.subagent.fixedProfileId = 'st';
-    }
-    if (Array.isArray(settings.subagent.pool)) {
-      settings.subagent.pool = settings.subagent.pool.filter((item) => item?.profileId !== profileId);
-    }
-  }
-  saveSettings();
 }
 
 export function getStModelOverride() {
@@ -687,9 +678,7 @@ export function getActiveReasoningEffort() {
     return normalizeLlmParams(prof?.params).reasoningEffort || '';
   }
   if (settings.channel === CHANNEL_MODES.ST_PROFILE) {
-    const stProf = (settings.stProfiles || []).find((p) => p.id === settings.activeStProfileId)
-      || (settings.stProfiles || [])[0]
-      || null;
+    const stProf = getActiveStProfile();
     if (stProf) {
       return normalizeLlmParams(stProf.params).reasoningEffort || '';
     }
@@ -711,12 +700,9 @@ export function setActiveReasoningEffort(effort) {
     }
   }
   if (settings.channel === CHANNEL_MODES.ST_PROFILE) {
-    const stProf = (settings.stProfiles || []).find((p) => p.id === settings.activeStProfileId)
-      || (settings.stProfiles || [])[0]
-      || null;
+    const stProf = getActiveStProfile();
     if (stProf) {
-      stProf.params = normalizeLlmParams({ ...(stProf.params || {}), reasoningEffort: clean });
-      saveSettings();
+      setStProfileParams(stProf.id, { ...(stProf.params || {}), reasoningEffort: clean });
       return clean;
     }
   }
@@ -831,13 +817,9 @@ export function importLocalConfigBundle(jsonText) {
     throw new Error('配置文件格式不匹配（需要 local-card-agent-config JSON）。');
   }
   const incoming = parsed.settings;
-  const safeStProfiles = Array.isArray(incoming.stProfiles)
-    ? incoming.stProfiles.map((p) => normalizeStProfileMeta(p))
-    : [];
-  const incomingActiveStId = String(incoming.activeStProfileId || '');
-  const resolvedActiveStId = safeStProfiles.some((p) => p.id === incomingActiveStId)
-    ? incomingActiveStId
-    : (safeStProfiles[0]?.id || '');
+  const incomingActiveStId = typeof incoming.activeStProfileId === 'string' ? incoming.activeStProfileId.trim() : '';
+  const safeStProfileOverrides = normalizeStProfileOverridesMap(incoming.stProfileOverrides);
+  const liveStProfiles = listStConnectionProfiles().profiles;
 
   const safeProfiles = Array.isArray(incoming.customProfiles)
     ? incoming.customProfiles.map((p) => normalizeCustomProfileMeta(p))
@@ -851,7 +833,7 @@ export function importLocalConfigBundle(jsonText) {
   let resolvedChannel = CHANNEL_MODES.ST;
   if (incoming.channel === CHANNEL_MODES.CUSTOM && safeProfiles.length > 0) {
     resolvedChannel = CHANNEL_MODES.CUSTOM;
-  } else if (incoming.channel === CHANNEL_MODES.ST_PROFILE && safeStProfiles.length > 0) {
+  } else if (incoming.channel === CHANNEL_MODES.ST_PROFILE && (liveStProfiles.length > 0 || incomingActiveStId)) {
     resolvedChannel = CHANNEL_MODES.ST_PROFILE;
   }
 
@@ -859,8 +841,8 @@ export function importLocalConfigBundle(jsonText) {
     channel: resolvedChannel,
     stModelOverride: typeof incoming.stModelOverride === 'string' ? incoming.stModelOverride.trim().slice(0, 160) : '',
     stParams: normalizeLlmParams(incoming.stParams),
-    activeStProfileId: resolvedActiveStId,
-    stProfiles: safeStProfiles,
+    activeStProfileId: incomingActiveStId,
+    stProfileOverrides: safeStProfileOverrides,
     activeCustomProfileId: resolvedActiveId,
     customProfiles: safeProfiles,
     selectedPresetPromptIds: Array.isArray(incoming.selectedPresetPromptIds)

@@ -35,7 +35,243 @@ const SOURCE_MODEL_KEY_MAP = Object.freeze({
   azure_openai: 'azure_openai_model',
   zai: 'zai_model',
   siliconflow: 'siliconflow_model',
+  chutes: 'chutes_model',
+  electronhub: 'electronhub_model',
+  nanogpt: 'nanogpt_model',
+  minimax: 'minimax_model',
+  workers_ai: 'workers_ai_model',
 });
+
+const FALLBACK_CC_API_SOURCE_MAP = Object.freeze({
+  openai: 'openai',
+  oai: 'openai',
+  claude: 'claude',
+  openrouter: 'openrouter',
+  ai21: 'ai21',
+  google: 'makersuite',
+  makersuite: 'makersuite',
+  vertexai: 'vertexai',
+  mistralai: 'mistralai',
+  custom: 'custom',
+  cohere: 'cohere',
+  perplexity: 'perplexity',
+  groq: 'groq',
+  deepseek: 'deepseek',
+  aimlapi: 'aimlapi',
+  xai: 'xai',
+  pollinations: 'pollinations',
+  moonshot: 'moonshot',
+  fireworks: 'fireworks',
+  cometapi: 'cometapi',
+  azure_openai: 'azure_openai',
+  zai: 'zai',
+  siliconflow: 'siliconflow',
+  chutes: 'chutes',
+  electronhub: 'electronhub',
+  nanogpt: 'nanogpt',
+  minimax: 'minimax',
+  workers_ai: 'workers_ai',
+});
+
+let cachedStProxies = null;
+let proxyHydrationPromise = null;
+
+/**
+ * Lazily reads ST's in-memory `proxies` array from `/scripts/openai.js` (browser-only, read-only)
+ * so ST Connection Profiles referencing named proxy presets can resolve `{ url, password }`
+ * without ever modifying ST global state. No-op in Node/offline tests.
+ */
+export async function hydrateStProxyPresets() {
+  if (Array.isArray(cachedStProxies)) return cachedStProxies;
+  if (
+    typeof globalThis.window === 'undefined'
+    || typeof globalThis.location?.origin !== 'string'
+    || !/^https?:/.test(globalThis.location.origin)
+  ) {
+    return null;
+  }
+  if (!proxyHydrationPromise) {
+    const modPath = '/scripts/openai.js';
+    proxyHydrationPromise = import(modPath)
+      .then((mod) => {
+        if (Array.isArray(mod?.proxies)) {
+          cachedStProxies = mod.proxies;
+        }
+        return cachedStProxies;
+      })
+      .catch(() => null);
+  }
+  return proxyHydrationPromise;
+}
+
+export function resolveStProxyPreset(proxyName) {
+  const cleanName = String(proxyName || '').trim();
+  if (!cleanName || cleanName === 'None') return null;
+  const oai = getChatCompletionSettings();
+  const candidates = [];
+  if (Array.isArray(oai?.proxies)) candidates.push(...oai.proxies);
+  if (Array.isArray(cachedStProxies)) candidates.push(...cachedStProxies);
+  const found = candidates.find((p) => p && typeof p === 'object' && p.name === cleanName && typeof p.url === 'string' && p.url.trim());
+  if (!found) return null;
+  return {
+    name: found.name,
+    url: found.url.trim(),
+    password: typeof found.password === 'string' ? found.password : '',
+  };
+}
+
+function resolveStConnectionApi(apiKey) {
+  const key = String(apiKey || '').trim();
+  if (!key) return { selected: '', source: '' };
+  const ctx = getContextSafe();
+  const mapped = ctx?.CONNECT_API_MAP?.[key];
+  if (mapped && typeof mapped === 'object') {
+    return {
+      selected: String(mapped.selected || ''),
+      source: String(mapped.source || ''),
+    };
+  }
+  const fallbackSource = FALLBACK_CC_API_SOURCE_MAP[key];
+  if (fallbackSource) {
+    return { selected: 'openai', source: fallbackSource };
+  }
+  return { selected: '', source: '' };
+}
+
+function safeParseJsonObject(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object' && !Array.isArray(raw)) return { ...raw };
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeParseJsonArray(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw)) return [...raw];
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strictly read-only reader for SillyTavern's built-in Connection Profiles
+ * (`SillyTavern.getContext().extensionSettings.connectionManager.profiles`),
+ * i.e. the profiles users create and save inside ST's topbar API Connections plug ("插头").
+ * Filters to Chat Completion profiles supported by `/api/backends/chat-completions/generate`.
+ * NEVER mutates ST `connectionManager.profiles`.
+ */
+export function listStConnectionProfiles() {
+  const ctx = getContextSafe();
+  const extSettings = ctx?.extensionSettings;
+  const disabledList = Array.isArray(extSettings?.disabledExtensions) ? extSettings.disabledExtensions : [];
+  const disabled = disabledList.includes('connection-manager');
+  const cm = extSettings?.connectionManager;
+  const rawProfiles = Array.isArray(cm?.profiles) ? cm.profiles : [];
+  const selectedInStId = typeof cm?.selectedProfile === 'string' ? cm.selectedProfile : '';
+
+  if (disabled) {
+    return {
+      available: false,
+      disabled: true,
+      selectedInStId: '',
+      profiles: [],
+      unsupportedCount: 0,
+    };
+  }
+
+  const profiles = [];
+  let unsupportedCount = 0;
+
+  for (const raw of rawProfiles) {
+    if (!raw || typeof raw !== 'object') continue;
+    const id = String(raw.id || '').trim();
+    if (!id) continue;
+
+    const apiKey = String(raw.api || '').trim();
+    const apiMap = resolveStConnectionApi(apiKey);
+    const hasCustomConn = Object.prototype.hasOwnProperty.call(raw, 'custom-connection');
+    const customConnRaw = hasCustomConn ? raw['custom-connection'] : undefined;
+    const customConnExcluded = Boolean(customConnRaw && customConnRaw.excluded === true);
+
+    if (apiMap.selected !== 'openai' || !apiMap.source || customConnExcluded) {
+      unsupportedCount += 1;
+      continue;
+    }
+
+    let customConnection = null;
+    if (
+      customConnRaw
+      && typeof customConnRaw === 'object'
+      && customConnRaw.version === 1
+      && customConnRaw.settings
+      && typeof customConnRaw.settings === 'object'
+    ) {
+      customConnection = {
+        version: 1,
+        settings: {
+          custom_url: String(customConnRaw.settings.custom_url || '').trim(),
+          custom_model: String(customConnRaw.settings.custom_model || '').trim(),
+          custom_include_headers: String(customConnRaw.settings.custom_include_headers || ''),
+          custom_include_body: String(customConnRaw.settings.custom_include_body || ''),
+          custom_exclude_body: String(customConnRaw.settings.custom_exclude_body || ''),
+          custom_prompt_post_processing: String(customConnRaw.settings.custom_prompt_post_processing || '').trim(),
+        },
+        auth: customConnRaw.auth && typeof customConnRaw.auth === 'object' ? { ...customConnRaw.auth } : null,
+        credential: customConnRaw.credential && typeof customConnRaw.credential === 'object' ? { ...customConnRaw.credential } : null,
+      };
+    }
+
+    const rawPostProc = customConnection?.settings?.custom_prompt_post_processing
+      || String(raw['prompt-post-processing'] || '').trim();
+    const promptPostProcessing = rawPostProc === 'none' ? '' : rawPostProc;
+    const rawProxy = String(raw.proxy || '').trim();
+    const proxyName = rawProxy === 'None' ? '' : rawProxy;
+    const secretId = String(raw['secret-id'] || '').trim();
+    const apiUrl = String(customConnection?.settings?.custom_url || raw['api-url'] || '').trim();
+    const model = String(customConnection?.settings?.custom_model || raw.model || '').trim();
+
+    profiles.push({
+      id,
+      name: String(raw.name || id).trim().slice(0, 80) || id,
+      mode: String(raw.mode || 'cc'),
+      api: apiKey,
+      source: apiMap.source,
+      model,
+      apiUrl,
+      secretId,
+      proxyName,
+      openrouterProviders: safeParseJsonArray(raw['openrouter-providers']),
+      promptPostProcessing,
+      additionalParameters: safeParseJsonObject(raw['additional-parameters']),
+      customConnection,
+      hasSecretRef: Boolean(secretId || customConnection?.credential?.id || proxyName),
+    });
+  }
+
+  return {
+    available: Boolean(cm && typeof cm === 'object'),
+    disabled: false,
+    selectedInStId,
+    profiles,
+    unsupportedCount,
+  };
+}
+
+export function getStConnectionProfileById(profileId) {
+  const targetId = String(profileId || '').trim();
+  if (!targetId || targetId === 'st') return null;
+  const { profiles } = listStConnectionProfiles();
+  return profiles.find((p) => p.id === targetId) || null;
+}
 
 const SOURCE_SELECT_ID_MAP = Object.freeze({
   openai: 'model_openai_select',
@@ -193,10 +429,12 @@ export async function fetchStChannelModels({
   signal = undefined,
   sourceOverride = '',
   customUrlOverride = '',
+  connectionProfile = null,
 } = {}) {
-  const local = listStChannelModels({ doc, sourceOverride });
-  const oai = getChatCompletionSettings();
-  if (!oai) {
+  const effectiveSourceOverride = connectionProfile?.source || sourceOverride;
+  const local = listStChannelModels({ doc, sourceOverride: effectiveSourceOverride });
+  const oai = getChatCompletionSettings() || {};
+  if (!connectionProfile && !getChatCompletionSettings()) {
     return { ...local, fetchedRemote: false, warning: '未检测到 SillyTavern Chat Completion 设置。' };
   }
 
@@ -208,23 +446,66 @@ export async function fetchStChannelModels({
   }
 
   const source = local.source;
-  const explicitSource = String(sourceOverride || '').trim();
-  const sameAsActiveStSource = !explicitSource || explicitSource === String(oai.chat_completion_source || 'openai');
   const body = { chat_completion_source: source };
-  const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
-  const explicitCustomUrl = String(customUrlOverride || '').trim();
-  const effectiveCustomUrl = explicitCustomUrl || stCustomUrlTrimmed;
-  const sameCustomUrlAsSt = !explicitCustomUrl || explicitCustomUrl === stCustomUrlTrimmed;
-  if (source === 'custom' && effectiveCustomUrl) {
-    body.custom_url = effectiveCustomUrl;
-    if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
-      body.custom_include_headers = oai.custom_include_headers;
+
+  if (connectionProfile) {
+    if (connectionProfile.customConnection) {
+      const cc = connectionProfile.customConnection;
+      if (cc.settings.custom_url) body.custom_url = cc.settings.custom_url;
+      if (cc.settings.custom_include_headers && cc.settings.custom_include_headers.trim()) {
+        body.custom_include_headers = cc.settings.custom_include_headers;
+      }
+      if (cc.auth && cc.credential && cc.credential.mode !== 'unbound') {
+        body.custom_auth = { version: 1, auth: cc.auth, credential: cc.credential };
+      }
+      if (cc.credential?.mode === 'legacy-custom' && cc.credential.id) {
+        body.secret_id = cc.credential.id;
+      } else if (connectionProfile.secretId) {
+        body.secret_id = connectionProfile.secretId;
+      }
+    } else {
+      if (connectionProfile.secretId) {
+        body.secret_id = connectionProfile.secretId;
+      }
+      const effectiveUrl = connectionProfile.apiUrl || (source === 'custom' && typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '');
+      if (source === 'custom' && effectiveUrl) {
+        body.custom_url = effectiveUrl;
+        const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+        if ((!connectionProfile.apiUrl || connectionProfile.apiUrl === stCustomUrlTrimmed)
+          && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+          body.custom_include_headers = oai.custom_include_headers;
+        }
+      } else if (connectionProfile.apiUrl) {
+        if (source === 'vertexai') body.vertexai_region = connectionProfile.apiUrl;
+        else if (source === 'zai') body.zai_endpoint = connectionProfile.apiUrl;
+        else if (source === 'siliconflow') body.siliconflow_endpoint = connectionProfile.apiUrl;
+        else if (source === 'minimax') body.minimax_endpoint = connectionProfile.apiUrl;
+        else if (source === 'pollinations') body.pollinations_endpoint = connectionProfile.apiUrl;
+      }
+      const proxyPreset = resolveStProxyPreset(connectionProfile.proxyName);
+      if (proxyPreset?.url) {
+        body.reverse_proxy = proxyPreset.url;
+        if (proxyPreset.password) body.proxy_password = proxyPreset.password;
+      }
     }
-  }
-  if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
-    body.reverse_proxy = oai.reverse_proxy.trim();
-    if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
-      body.proxy_password = oai.proxy_password;
+  } else {
+    const explicitSource = String(sourceOverride || '').trim();
+    const sameAsActiveStSource = !explicitSource || explicitSource === String(oai.chat_completion_source || 'openai');
+    const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+    const explicitCustomUrl = String(customUrlOverride || '').trim();
+    const effectiveCustomUrl = explicitCustomUrl || stCustomUrlTrimmed;
+    const sameCustomUrlAsSt = !explicitCustomUrl || explicitCustomUrl === stCustomUrlTrimmed;
+    if (source === 'custom' && effectiveCustomUrl) {
+      body.custom_url = effectiveCustomUrl;
+      if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+        body.custom_include_headers = oai.custom_include_headers;
+      }
+    }
+    if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
+      body.reverse_proxy = oai.reverse_proxy.trim();
+      if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
+        body.proxy_password = oai.proxy_password;
+      }
     }
   }
 
@@ -370,29 +651,39 @@ export function listPresetPromptEntries() {
  * as non-empty overrides by the user.
  */
 export function buildStGeneratePayload(messages, overrides = {}) {
-  const mainApi = getMainApi();
-  if (mainApi && mainApi !== 'openai') {
-    const err = new Error(
-      `当前酒馆主 API 为 "${mainApi}"，酒馆通道（跟随酒馆 / 酒馆穿透方案）需要 Chat Completion（main_api === "openai"）。请切换至 Chat Completion，或在设置面板选择自定义独立 API。`,
-    );
-    err.code = 'ST_MAIN_API_UNSUPPORTED';
-    err.mainApi = mainApi;
-    throw err;
+  const connectionProfile = overrides?.connectionProfile && typeof overrides.connectionProfile === 'object'
+    ? overrides.connectionProfile
+    : null;
+
+  // Follow-ST mode requires active main_api === 'openai'; saved ST Connection Profiles
+  // carry their own explicit Chat Completion source & credentials so they work independently.
+  if (!connectionProfile) {
+    const mainApi = getMainApi();
+    if (mainApi && mainApi !== 'openai') {
+      const err = new Error(
+        `当前酒馆主 API 为 "${mainApi}"，跟随酒馆当前 API 模式需要 Chat Completion（main_api === "openai"）。请切换至 Chat Completion，或改选已保存的酒馆连接配置 / 自定义独立 API。`,
+      );
+      err.code = 'ST_MAIN_API_UNSUPPORTED';
+      err.mainApi = mainApi;
+      throw err;
+    }
   }
 
-  const oai = getChatCompletionSettings();
-  if (!oai) {
+  const oaiRaw = getChatCompletionSettings();
+  if (!oaiRaw && !connectionProfile) {
     throw new Error('无法读取 SillyTavern chatCompletionSettings，请确认当前酒馆版本为 1.19+ 且已初始化完成。');
   }
+  const oai = oaiRaw || {};
 
-  const stSourceOverride = String(overrides?.stSourceOverride ?? overrides?.source ?? '').trim();
+  const stSourceOverride = String(connectionProfile?.source ?? overrides?.stSourceOverride ?? overrides?.source ?? '').trim();
   const activeStSource = String(oai.chat_completion_source || 'openai');
   const source = stSourceOverride || activeStSource;
-  const sameAsActiveStSource = !stSourceOverride || stSourceOverride === activeStSource;
+  const sameAsActiveStSource = !connectionProfile && (!stSourceOverride || stSourceOverride === activeStSource);
   const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
-  // Local plugin-only model override (NEVER mutates ST global oai_settings!)
+  // Local plugin-only model override (NEVER mutates ST global oai_settings or connectionManager.profiles!)
   const stModelOverride = String(overrides?.stModelOverride ?? overrides?.model ?? '').trim();
-  const model = stModelOverride || String(oai[modelKey] || (sameAsActiveStSource ? oai.model : '') || '').trim();
+  const profileModel = String(connectionProfile?.model || '').trim();
+  const model = stModelOverride || profileModel || String(oai[modelKey] || (sameAsActiveStSource ? oai.model : '') || '').trim();
   const stCustomUrlOverride = String(overrides?.stCustomUrlOverride ?? overrides?.customUrl ?? '').trim();
 
   // Cross-provider reasoning parameter mapping & Claude 4.7+ sampling guard
@@ -417,27 +708,98 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     ...explicitParams,
   };
 
-  const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
-  const effectiveCustomUrl = stCustomUrlOverride || stCustomUrlTrimmed;
-  const sameCustomUrlAsSt = !stCustomUrlOverride || stCustomUrlOverride === stCustomUrlTrimmed;
-  if (source === 'custom' && effectiveCustomUrl) {
-    payload.custom_url = effectiveCustomUrl;
-    if (sameCustomUrlAsSt && typeof oai.custom_include_body === 'string' && oai.custom_include_body.trim()) {
-      payload.custom_include_body = oai.custom_include_body;
+  if (connectionProfile) {
+    if (connectionProfile.customConnection) {
+      const cc = connectionProfile.customConnection;
+      if (cc.settings.custom_url) payload.custom_url = cc.settings.custom_url;
+      if (cc.settings.custom_include_body && cc.settings.custom_include_body.trim()) {
+        payload.custom_include_body = cc.settings.custom_include_body;
+      }
+      if (cc.settings.custom_exclude_body && cc.settings.custom_exclude_body.trim()) {
+        payload.custom_exclude_body = cc.settings.custom_exclude_body;
+      }
+      if (cc.settings.custom_include_headers && cc.settings.custom_include_headers.trim()) {
+        payload.custom_include_headers = cc.settings.custom_include_headers;
+      }
+      if (cc.auth && cc.credential && cc.credential.mode !== 'unbound') {
+        payload.custom_auth = { version: 1, auth: cc.auth, credential: cc.credential };
+      }
+      if (cc.credential?.mode === 'legacy-custom' && cc.credential.id) {
+        payload.secret_id = cc.credential.id;
+      } else if (connectionProfile.secretId) {
+        payload.secret_id = connectionProfile.secretId;
+      }
+    } else {
+      if (connectionProfile.secretId) {
+        payload.secret_id = connectionProfile.secretId;
+      }
+      const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+      const effectiveCustomUrl = stCustomUrlOverride || connectionProfile.apiUrl || stCustomUrlTrimmed;
+      const sameCustomUrlAsSt = (!stCustomUrlOverride && !connectionProfile.apiUrl)
+        || effectiveCustomUrl === stCustomUrlTrimmed;
+      if (source === 'custom' && effectiveCustomUrl) {
+        payload.custom_url = effectiveCustomUrl;
+        if (sameCustomUrlAsSt && typeof oai.custom_include_body === 'string' && oai.custom_include_body.trim()) {
+          payload.custom_include_body = oai.custom_include_body;
+        }
+        if (sameCustomUrlAsSt && typeof oai.custom_exclude_body === 'string' && oai.custom_exclude_body.trim()) {
+          payload.custom_exclude_body = oai.custom_exclude_body;
+        }
+        if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+          payload.custom_include_headers = oai.custom_include_headers;
+        }
+      } else if (connectionProfile.apiUrl) {
+        if (source === 'vertexai') payload.vertexai_region = connectionProfile.apiUrl;
+        else if (source === 'zai') payload.zai_endpoint = connectionProfile.apiUrl;
+        else if (source === 'siliconflow') payload.siliconflow_endpoint = connectionProfile.apiUrl;
+        else if (source === 'minimax') payload.minimax_endpoint = connectionProfile.apiUrl;
+        else if (source === 'pollinations') payload.pollinations_endpoint = connectionProfile.apiUrl;
+      }
+      const proxyPreset = resolveStProxyPreset(connectionProfile.proxyName);
+      if (proxyPreset?.url) {
+        payload.reverse_proxy = proxyPreset.url;
+        if (proxyPreset.password) payload.proxy_password = proxyPreset.password;
+      }
     }
-    if (sameCustomUrlAsSt && typeof oai.custom_exclude_body === 'string' && oai.custom_exclude_body.trim()) {
-      payload.custom_exclude_body = oai.custom_exclude_body;
-    }
-    if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
-      payload.custom_include_headers = oai.custom_include_headers;
-    }
-  }
 
-  // Only forward ST's global reverse_proxy when following ST's active source (avoid leaking proxy across overridden sources)
-  if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
-    payload.reverse_proxy = oai.reverse_proxy.trim();
-    if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
-      payload.proxy_password = oai.proxy_password;
+    if (source === 'openrouter' && Array.isArray(connectionProfile.openrouterProviders) && connectionProfile.openrouterProviders.length > 0) {
+      payload.provider = connectionProfile.openrouterProviders;
+    }
+    if (connectionProfile.additionalParameters && Object.keys(connectionProfile.additionalParameters).length > 0) {
+      payload.additional_parameters = connectionProfile.additionalParameters;
+    }
+    if (connectionProfile.promptPostProcessing) {
+      payload.custom_prompt_post_processing = connectionProfile.promptPostProcessing;
+    } else if (typeof oai.custom_prompt_post_processing === 'string' && oai.custom_prompt_post_processing) {
+      payload.custom_prompt_post_processing = oai.custom_prompt_post_processing;
+    }
+  } else {
+    const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+    const effectiveCustomUrl = stCustomUrlOverride || stCustomUrlTrimmed;
+    const sameCustomUrlAsSt = !stCustomUrlOverride || stCustomUrlOverride === stCustomUrlTrimmed;
+    if (source === 'custom' && effectiveCustomUrl) {
+      payload.custom_url = effectiveCustomUrl;
+      if (sameCustomUrlAsSt && typeof oai.custom_include_body === 'string' && oai.custom_include_body.trim()) {
+        payload.custom_include_body = oai.custom_include_body;
+      }
+      if (sameCustomUrlAsSt && typeof oai.custom_exclude_body === 'string' && oai.custom_exclude_body.trim()) {
+        payload.custom_exclude_body = oai.custom_exclude_body;
+      }
+      if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+        payload.custom_include_headers = oai.custom_include_headers;
+      }
+    }
+
+    // Only forward ST's global reverse_proxy when following ST's active source
+    if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
+      payload.reverse_proxy = oai.reverse_proxy.trim();
+      if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
+        payload.proxy_password = oai.proxy_password;
+      }
+    }
+
+    if (typeof oai.custom_prompt_post_processing === 'string' && oai.custom_prompt_post_processing) {
+      payload.custom_prompt_post_processing = oai.custom_prompt_post_processing;
     }
   }
 
@@ -445,16 +807,12 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     if (typeof oai.vertexai_auth_mode === 'string' && oai.vertexai_auth_mode) {
       payload.vertexai_auth_mode = oai.vertexai_auth_mode;
     }
-    if (typeof oai.vertexai_region === 'string' && oai.vertexai_region) {
+    if (!payload.vertexai_region && typeof oai.vertexai_region === 'string' && oai.vertexai_region) {
       payload.vertexai_region = oai.vertexai_region;
     }
     if (typeof oai.vertexai_express_project_id === 'string' && oai.vertexai_express_project_id) {
       payload.vertexai_express_project_id = oai.vertexai_express_project_id;
     }
-  }
-
-  if (typeof oai.custom_prompt_post_processing === 'string' && oai.custom_prompt_post_processing) {
-    payload.custom_prompt_post_processing = oai.custom_prompt_post_processing;
   }
   if (typeof oai.use_sysprompt === 'boolean') {
     payload.use_sysprompt = oai.use_sysprompt;

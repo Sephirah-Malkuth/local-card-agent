@@ -75,13 +75,14 @@ export function resolveSubagentTarget({
     }
     const stProf = getStProfileFn?.(profileId);
     if (stProf && stProf.source) {
+      const effModel = stProf.effectiveModel || stProf.model || stProf.source;
       return {
         channel: CHANNEL_MODES.ST_PROFILE,
         profile: null,
         stProfile: stProf,
         stParams: null,
         stModelOverride: '',
-        label: `${stProf.name} [酒馆穿透:${stProf.source}] (${stProf.model || stProf.source})`,
+        label: `${stProf.name} [酒馆连接:${stProf.source}] (${effModel})`,
       };
     }
     const prof = getCustomProfileFn(profileId);
@@ -121,17 +122,19 @@ export function resolveSubagentTarget({
           stProf
           && stProf.source
           && (
-            (stProf.model && stProf.model.toLowerCase() === reqLower)
+            (stProf.effectiveModel && stProf.effectiveModel.toLowerCase() === reqLower)
+            || (stProf.model && stProf.model.toLowerCase() === reqLower)
             || stProf.name.toLowerCase() === reqLower
           )
         ) {
+          const effModel = stProf.effectiveModel || stProf.model || stProf.source;
           return {
             channel: CHANNEL_MODES.ST_PROFILE,
             profile: null,
             stProfile: stProf,
             stParams: null,
             stModelOverride: '',
-            label: `${stProf.name} [酒馆穿透:${stProf.source}] (${stProf.model || stProf.source})`,
+            label: `${stProf.name} [酒馆连接:${stProf.source}] (${effModel})`,
           };
         }
         const prof = getCustomProfileFn(item.profileId);
@@ -162,13 +165,14 @@ export function resolveSubagentTarget({
   }
 
   if (mainChannel === CHANNEL_MODES.ST_PROFILE && mainStProfile) {
+    const effModel = mainStProfile.effectiveModel || mainStProfile.model || mainStProfile.source;
     return {
       channel: CHANNEL_MODES.ST_PROFILE,
       profile: null,
       stProfile: mainStProfile,
       stParams: null,
       stModelOverride: '',
-      label: `${mainStProfile.name} [酒馆穿透:${mainStProfile.source}] (${mainStProfile.model || mainStProfile.source})`,
+      label: `${mainStProfile.name} [酒馆连接:${mainStProfile.source}] (${effModel})`,
     };
   }
 
@@ -805,7 +809,7 @@ export function createAgentRunner({
     const activeModelForUsage = channel === CHANNEL_MODES.CUSTOM
       ? (customProfile?.model || '')
       : (channel === CHANNEL_MODES.ST_PROFILE
-        ? (stProfile?.model || stProfile?.source || '')
+        ? (stProfile?.effectiveModel || stProfile?.model || stProfile?.source || '')
         : (settings.stModelOverride || getActiveStModelName() || ''));
 
     const recordCompletionUsage = (usage, nextMessageCount) => {

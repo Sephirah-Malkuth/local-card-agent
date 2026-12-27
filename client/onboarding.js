@@ -442,7 +442,7 @@ export function renderOnboardingView(container, {
         apiAlert.style.marginBottom = '8px';
         const apiAlertText = document.createElement('div');
         apiAlertText.style.marginBottom = '6px';
-        apiAlertText.textContent = `检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion / openai）。跟随酒馆当前 API 与酒馆穿透方案均仅支持 Chat Completion，建议直接切换至自定义独立 API，或先在酒馆切回 Chat Completion。`;
+        apiAlertText.textContent = `检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion / openai）。跟随酒馆当前 API 模式仅支持 Chat Completion，建议直接选择酒馆「插头」已保存的 Chat Completion 连接配置，或切换至自定义独立 API。`;
         const switchCustomBtn = document.createElement('button');
         switchCustomBtn.type = 'button';
         switchCustomBtn.className = 'lca-btn is-sm is-primary';
@@ -485,8 +485,8 @@ export function renderOnboardingView(container, {
       stProfileOpt.innerHTML = `
         <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.ST_PROFILE}" ${isStProfileSel ? 'checked' : ''} />
         <div class="lca-check-meta">
-          <div class="lca-check-title">酒馆穿透方案（多套独立来源/模型 · 穿透拦截插件）</div>
-          <div class="lca-check-preview">走酒馆接口，可穿透双马尾等拦截插件；复用酒馆对应来源已存 Key，不改酒馆全局设置（请在「设置 → API 与模型方案」新建方案，未建前自动跟随酒馆）</div>
+          <div class="lca-check-title">酒馆穿透方案（读取酒馆「插头」已保存连接配置 · 穿透拦截插件）</div>
+          <div class="lca-check-preview">直接拉取你在酒馆顶栏「插头 → 连接配置」保存的方案，穿透双马尾等拦截插件、复用对应 Key 且不改酒馆全局设置（在「设置 → API 与模型方案」点选，未选前自动跟随酒馆）</div>
         </div>
       `;
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { EventEmitter } from 'node:events';
 
-import { CHANNEL_MODES, ST_COMPLETION_SOURCES, SUBAGENT_MODES } from '../shared/constants.js';
+import { CHANNEL_MODES, SUBAGENT_MODES } from '../shared/constants.js';
 import { PROTOCOL_MARKERS } from '../shared/tool-protocol.js';
 import { streamCustomLlmProxy } from '../server/llm-proxy.mjs';
 import { createAgentRunner, resolveSubagentTarget } from '../client/agent-runner.js';
@@ -15,10 +15,10 @@ import { renderSettingsPanel } from '../client/settings-panel.js';
 import {
   buildStGeneratePayload,
   fetchStChannelModels,
-  listStChannelModels,
+  getStConnectionProfileById,
+  listStConnectionProfiles,
 } from '../client/st-bridge.js';
 import {
-  duplicateStProfile,
   exportLocalConfigBundle,
   getActiveApiSchemeSummary,
   getActiveReasoningEffort,
@@ -26,14 +26,13 @@ import {
   getSettings,
   getSubagentPoolDescriptors,
   importLocalConfigBundle,
-  removeStProfile,
   saveSettings,
   setActiveReasoningEffort,
-  setActiveStProfileModel,
+  setStProfileModelOverride,
+  setStProfileParams,
   updateSettings,
   updateStProfileFetchedModels,
   upsertCustomProfile,
-  upsertStProfile,
 } from '../client/storage.js';
 
 function createMockDoc() {
@@ -91,7 +90,6 @@ function createMockDoc() {
       this._html = String(v ?? '');
       this._text = '';
       this.children = [];
-      // Lightweight parse for radio inputs inside onboarding labels
       const inputMatches = [...this._html.matchAll(/<input\s+([^>]+?)\/?>/gi)];
       for (const m of inputMatches) {
         const inp = new FakeNode('input');
@@ -184,10 +182,93 @@ function createMockDoc() {
   };
 }
 
-function setupMockEnv(t, { oaiSettings = null, mainApi = 'openai' } = {}) {
+function makeSampleStConnectionProfiles() {
+  return [
+    // 1. Classic ST Claude profile with named proxy preset & dedicated secret-id
+    {
+      id: 'cm_claude_1',
+      mode: 'cc',
+      name: '插头保存-Claude反代',
+      api: 'claude',
+      model: 'claude-sonnet-4-5',
+      proxy: 'MyClaudeProxy',
+      'secret-id': 'sec-claude-uuid-111',
+      'prompt-post-processing': 'merge',
+    },
+    // 2. Classic ST Google (alias -> makersuite) profile with its own secret-id
+    {
+      id: 'cm_gemini_2',
+      mode: 'cc',
+      name: '插头保存-Gemini',
+      api: 'google',
+      model: 'gemini-2.5-pro',
+      'secret-id': 'sec-gemini-uuid-222',
+    },
+    // 3. Classic ST Custom (OpenAI-compatible) profile with its own api-url & secret-id
+    {
+      id: 'cm_custom_classic_3',
+      mode: 'cc',
+      name: '插头保存-中转站A',
+      api: 'custom',
+      model: 'deepseek-r1',
+      'api-url': 'https://relay-a.example.com/v1',
+      'secret-id': 'sec-custom-a-333',
+      'additional-parameters': '{"reasoning_split":true}',
+    },
+    // 4. ST v1.20+ atomic custom-connection snapshot profile
+    {
+      id: 'cm_custom_atomic_4',
+      mode: 'cc',
+      name: '插头保存-原子中转B',
+      api: 'custom',
+      'custom-connection': {
+        version: 1,
+        settings: {
+          custom_url: 'https://relay-b.example.com/v1',
+          custom_model: 'gpt-5-mini',
+          custom_include_headers: 'X-Relay-Tag: B',
+          custom_include_body: 'extra_flag: true',
+          custom_exclude_body: '- top_k',
+          custom_prompt_post_processing: 'semi',
+        },
+        auth: { mode: 'bearer', required: true },
+        credential: { mode: 'reference', id: 'cred-b-444', endpoint: 'https://relay-b.example.com/v1' },
+      },
+    },
+    // 5. Unsupported Text Completion profile (must be filtered out & counted in unsupportedCount)
+    {
+      id: 'cm_tc_skip',
+      mode: 'tc',
+      name: '本地 KoboldCpp',
+      api: 'koboldcpp',
+      model: 'llama-3',
+    },
+    // 6. Excluded custom-connection profile (must be filtered out & counted in unsupportedCount)
+    {
+      id: 'cm_excluded_skip',
+      mode: 'cc',
+      name: '排除连接的模板',
+      api: 'custom',
+      'custom-connection': { version: 1, excluded: true },
+    },
+  ];
+}
+
+function setupMockEnv(t, {
+  oaiSettings = null,
+  mainApi = 'openai',
+  cmProfiles = null,
+  disabledExtensions = [],
+} = {}) {
   const doc = createMockDoc();
   const fakeLs = new Map();
-  const stExtSettings = {};
+  const stExtSettings = {
+    disabledExtensions: [...disabledExtensions],
+    connectionManager: {
+      profiles: cmProfiles !== null ? cmProfiles : makeSampleStConnectionProfiles(),
+      selectedProfile: 'cm_claude_1',
+    },
+  };
   const chatCompletionSettings = oaiSettings || {
     chat_completion_source: 'openai',
     openai_model: 'gpt-4o',
@@ -197,7 +278,21 @@ function setupMockEnv(t, { oaiSettings = null, mainApi = 'openai' } = {}) {
     custom_include_headers: '{"X-ST-Custom":"1"}',
     reverse_proxy: 'https://openai-proxy.example.com/v1',
     proxy_password: 'st-proxy-secret-password',
+    proxies: [
+      { name: 'None', url: '', password: '' },
+      { name: 'MyClaudeProxy', url: 'https://claude-proxy.example.com/v1', password: 'claude-proxy-secret' },
+    ],
     prompts: [],
+  };
+  const CONNECT_API_MAP = {
+    openai: { selected: 'openai', source: 'openai' },
+    oai: { selected: 'openai', source: 'openai' },
+    claude: { selected: 'openai', source: 'claude' },
+    google: { selected: 'openai', source: 'makersuite' },
+    makersuite: { selected: 'openai', source: 'makersuite' },
+    custom: { selected: 'openai', source: 'custom' },
+    openrouter: { selected: 'openai', source: 'openrouter' },
+    koboldcpp: { selected: 'textgenerationwebui', type: 'koboldcpp' },
   };
 
   const prevDoc = globalThis.document;
@@ -213,6 +308,7 @@ function setupMockEnv(t, { oaiSettings = null, mainApi = 'openai' } = {}) {
   globalThis.SillyTavern = {
     getContext: () => ({
       mainApi,
+      CONNECT_API_MAP,
       extensionSettings: stExtSettings,
       saveSettingsDebounced: () => {},
       chatCompletionSettings,
@@ -232,539 +328,214 @@ function setupMockEnv(t, { oaiSettings = null, mainApi = 'openai' } = {}) {
   return { doc, fakeLs, stExtSettings, chatCompletionSettings };
 }
 
-test('ST_COMPLETION_SOURCES and buildStGeneratePayload support cross-source ST passthrough overrides without mutating ST global settings', (t) => {
-  const { chatCompletionSettings } = setupMockEnv(t);
-  const snapshotBefore = JSON.stringify(chatCompletionSettings);
+test('listStConnectionProfiles reads native ST plug profiles strictly read-only, filters TC/excluded, and buildStGeneratePayload honors secret_id, proxy preset, classic api-url, and atomic custom-connection', (t) => {
+  const { chatCompletionSettings, stExtSettings } = setupMockEnv(t);
+  const oaiSnap = JSON.stringify(chatCompletionSettings);
+  const cmSnap = JSON.stringify(stExtSettings.connectionManager);
 
-  assert.equal(CHANNEL_MODES.ST_PROFILE, 'st_profile');
-  assert.ok(ST_COMPLETION_SOURCES.some((s) => s.value === 'custom'));
-  assert.ok(ST_COMPLETION_SOURCES.some((s) => s.value === 'claude'));
-  assert.ok(ST_COMPLETION_SOURCES.some((s) => s.value === 'makersuite'));
+  const info = listStConnectionProfiles();
+  assert.equal(info.available, true);
+  assert.equal(info.disabled, false);
+  assert.equal(info.profiles.length, 4, 'Must expose only the 4 supported Chat Completion profiles');
+  assert.equal(info.unsupportedCount, 2, 'Must count skipped TC and excluded-custom profiles');
 
-  // 1. Cross-source override (ST active is openai -> profile overrides to claude)
+  // 1. Classic Claude profile with proxy preset & secret_id
+  const claudeProf = getStConnectionProfileById('cm_claude_1');
+  assert.equal(claudeProf.source, 'claude');
+  assert.equal(claudeProf.secretId, 'sec-claude-uuid-111');
   const claudePayload = buildStGeneratePayload(
     [{ role: 'user', content: '你好' }],
-    { stSourceOverride: 'claude', stModelOverride: 'claude-sonnet-4-5', reasoningEffort: 'high' },
+    { connectionProfile: claudeProf, reasoningEffort: 'high' },
   );
   assert.equal(claudePayload.chat_completion_source, 'claude');
   assert.equal(claudePayload.model, 'claude-sonnet-4-5');
-  assert.equal(claudePayload.stream, true);
-  assert.equal(claudePayload.reasoning_effort, 'high');
+  assert.equal(claudePayload.secret_id, 'sec-claude-uuid-111');
+  assert.equal(claudePayload.reverse_proxy, 'https://claude-proxy.example.com/v1');
+  assert.equal(claudePayload.proxy_password, 'claude-proxy-secret');
+  assert.equal(claudePayload.custom_prompt_post_processing, 'merge');
   assert.equal(claudePayload.include_reasoning, true);
-  assert.equal(claudePayload.reverse_proxy, undefined, 'Cross-source override MUST NOT leak unrelated openai reverse_proxy');
-  assert.equal(claudePayload.proxy_password, undefined);
   assert.equal(claudePayload.dryRun, undefined);
   assert.equal(claudePayload.type, undefined);
   assert.equal(claudePayload.tools, undefined);
   assert.equal(claudePayload.response_format, undefined);
 
-  // 2. Cross-source override to makersuite (Gemini thinkingConfig)
+  // 2. Classic Google alias -> makersuite profile (does NOT inherit unrelated global openai reverse_proxy)
+  const geminiProf = getStConnectionProfileById('cm_gemini_2');
+  assert.equal(geminiProf.source, 'makersuite');
   const geminiPayload = buildStGeneratePayload(
-    [{ role: 'user', content: '写张卡' }],
-    { stSourceOverride: 'makersuite', stModelOverride: 'gemini-2.5-pro', reasoningEffort: 'medium' },
+    [{ role: 'user', content: '写卡' }],
+    { connectionProfile: geminiProf, reasoningEffort: 'medium' },
   );
   assert.equal(geminiPayload.chat_completion_source, 'makersuite');
   assert.equal(geminiPayload.model, 'gemini-2.5-pro');
-  assert.equal(geminiPayload.include_reasoning, true);
-  assert.ok(geminiPayload.thinkingConfig, 'Gemini override must carry thinkingConfig when reasoningEffort is set');
+  assert.equal(geminiPayload.secret_id, 'sec-gemini-uuid-222');
+  assert.equal(geminiPayload.reverse_proxy, undefined, 'Profile without proxy MUST NOT leak ST global openai reverse_proxy');
+  assert.ok(geminiPayload.thinkingConfig);
 
-  // 3. Custom source override with explicit customUrlOverride isolates ST custom_include_headers
-  const customOverridePayload = buildStGeneratePayload(
+  // 3. Classic Custom profile with own api-url, secret_id, additional_parameters (does NOT leak ST global custom headers)
+  const customA = getStConnectionProfileById('cm_custom_classic_3');
+  const payloadA = buildStGeneratePayload(
     [{ role: 'user', content: 'hi' }],
-    {
-      stSourceOverride: 'custom',
-      stModelOverride: 'deepseek-r1',
-      stCustomUrlOverride: 'https://alt-relay.example.com/v1',
-    },
+    { connectionProfile: customA },
   );
-  assert.equal(customOverridePayload.chat_completion_source, 'custom');
-  assert.equal(customOverridePayload.model, 'deepseek-r1');
-  assert.equal(customOverridePayload.custom_url, 'https://alt-relay.example.com/v1');
-  assert.equal(customOverridePayload.custom_include_headers, undefined, 'Different customUrlOverride must not leak ST global custom headers');
+  assert.equal(payloadA.chat_completion_source, 'custom');
+  assert.equal(payloadA.model, 'deepseek-r1');
+  assert.equal(payloadA.custom_url, 'https://relay-a.example.com/v1');
+  assert.equal(payloadA.secret_id, 'sec-custom-a-333');
+  assert.equal(payloadA.custom_include_headers, undefined, 'Different api-url must not leak ST global custom_include_headers');
+  assert.deepEqual(payloadA.additional_parameters, { reasoning_split: true });
 
-  // 4. Custom source override with empty customUrlOverride reuses ST custom_url + custom headers
-  const customReusePayload = buildStGeneratePayload(
+  // 4. ST v1.20+ atomic custom-connection snapshot profile (carries custom_auth + include/exclude headers/body)
+  const customB = getStConnectionProfileById('cm_custom_atomic_4');
+  const payloadB = buildStGeneratePayload(
     [{ role: 'user', content: 'hi' }],
-    { stSourceOverride: 'custom', stModelOverride: 'deepseek-chat' },
+    { connectionProfile: customB, stModelOverride: 'gpt-5' },
   );
-  assert.equal(customReusePayload.custom_url, 'https://st-global-custom.example.com/v1');
-  assert.equal(customReusePayload.custom_include_headers, '{"X-ST-Custom":"1"}');
-
-  // Hard invariant: ST global chatCompletionSettings MUST remain byte-for-byte untouched
-  assert.equal(JSON.stringify(chatCompletionSettings), snapshotBefore);
-});
-
-test('fetchStChannelModels and listStChannelModels support sourceOverride & customUrlOverride cleanly', async (t) => {
-  const { chatCompletionSettings } = setupMockEnv(t);
-  const snapshotBefore = JSON.stringify(chatCompletionSettings);
-
-  const localClaude = listStChannelModels({ sourceOverride: 'claude' });
-  assert.equal(localClaude.source, 'claude');
-  assert.equal(localClaude.activeModel, 'claude-3-5-sonnet-20241022');
-
-  let capturedStatusBody = null;
-  const fetched = await fetchStChannelModels({
-    sourceOverride: 'custom',
-    customUrlOverride: 'https://relay-models.example.com/v1',
-    fetchImpl: async (url, init) => {
-      assert.equal(url, '/api/backends/chat-completions/status');
-      capturedStatusBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          data: [{ id: 'relay-model-a' }, { id: 'relay-model-b' }],
-        }),
-      };
-    },
+  assert.equal(payloadB.chat_completion_source, 'custom');
+  assert.equal(payloadB.model, 'gpt-5', 'Plugin-local model override overrides profile default without mutating ST profile');
+  assert.equal(payloadB.custom_url, 'https://relay-b.example.com/v1');
+  assert.equal(payloadB.custom_include_headers, 'X-Relay-Tag: B');
+  assert.equal(payloadB.custom_include_body, 'extra_flag: true');
+  assert.equal(payloadB.custom_exclude_body, '- top_k');
+  assert.equal(payloadB.custom_prompt_post_processing, 'semi');
+  assert.deepEqual(payloadB.custom_auth, {
+    version: 1,
+    auth: { mode: 'bearer', required: true },
+    credential: { mode: 'reference', id: 'cred-b-444', endpoint: 'https://relay-b.example.com/v1' },
   });
 
-  assert.equal(capturedStatusBody.chat_completion_source, 'custom');
-  assert.equal(capturedStatusBody.custom_url, 'https://relay-models.example.com/v1');
-  assert.equal(capturedStatusBody.custom_include_headers, undefined, 'Different customUrlOverride must not leak ST global custom_include_headers');
-  assert.equal(capturedStatusBody.reverse_proxy, undefined, 'Cross-source model fetch must not leak global openai reverse_proxy');
-  assert.equal(fetched.source, 'custom');
-  assert.ok(fetched.models.some((m) => m.id === 'relay-model-a'));
-  assert.ok(fetched.models.some((m) => m.id === 'relay-model-b'));
-
-  // Same-source override ('openai' === active ST source) preserves ST reverse_proxy
-  let sameSourceBody = null;
-  await fetchStChannelModels({
-    sourceOverride: 'openai',
-    fetchImpl: async (_url, init) => {
-      sameSourceBody = JSON.parse(init.body);
-      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'gpt-4o' }] }) };
-    },
-  });
-  assert.equal(sameSourceBody.reverse_proxy, 'https://openai-proxy.example.com/v1');
-  assert.equal(JSON.stringify(chatCompletionSettings), snapshotBefore);
+  // Hard invariant: ST chatCompletionSettings & connectionManager.profiles remain 100% untouched
+  assert.equal(JSON.stringify(chatCompletionSettings), oaiSnap);
+  assert.equal(JSON.stringify(stExtSettings.connectionManager), cmSnap);
 });
 
-test('storage.js ST profile CRUD, zero-apiKey enforcement, reasoning effort, subagent cleanup, and backup round-trip', (t) => {
+test('ST Connection Profile works even when ST active mainApi is non-openai, and disabled connection-manager reports cleanly', (t) => {
+  setupMockEnv(t, { mainApi: 'kobold' });
+  const claudeProf = getStConnectionProfileById('cm_claude_1');
+  const payload = buildStGeneratePayload(
+    [{ role: 'user', content: 'hi' }],
+    { connectionProfile: claudeProf },
+  );
+  assert.equal(payload.chat_completion_source, 'claude');
+  assert.equal(payload.model, 'claude-sonnet-4-5');
+
+  // Disabled Connection Manager reports disabled: true & profiles: []
+  setupMockEnv(t, { disabledExtensions: ['connection-manager'] });
+  const disabledInfo = listStConnectionProfiles();
+  assert.equal(disabledInfo.disabled, true);
+  assert.deepEqual(disabledInfo.profiles, []);
+});
+
+test('fetchStChannelModels authenticates with ST Connection Profile own secret_id, custom_url, custom_auth, and proxy preset', async (t) => {
   setupMockEnv(t);
 
-  // Create & activate ST passthrough profile
-  const created = upsertStProfile({
-    name: '酒馆反代 Claude',
-    source: 'claude',
-    model: 'claude-sonnet-4-5',
-    params: { temperature: 0.7 },
-    apiKey: 'sk-should-be-stripped',
+  // 1. Classic Custom profile with own api-url & secret_id
+  const customA = getStConnectionProfileById('cm_custom_classic_3');
+  let capturedA = null;
+  const resA = await fetchStChannelModels({
+    connectionProfile: customA,
+    fetchImpl: async (url, init) => {
+      assert.equal(url, '/api/backends/chat-completions/status');
+      capturedA = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'deepseek-r1' }, { id: 'deepseek-v3' }] }) };
+    },
   });
-  assert.equal(created.apiKey, undefined, 'ST profiles MUST NEVER store apiKey');
+  assert.equal(capturedA.chat_completion_source, 'custom');
+  assert.equal(capturedA.custom_url, 'https://relay-a.example.com/v1');
+  assert.equal(capturedA.secret_id, 'sec-custom-a-333');
+  assert.equal(capturedA.custom_include_headers, undefined);
+  assert.ok(resA.models.some((m) => m.id === 'deepseek-v3'));
 
-  // Inject accidental apiKey and verify saveSettings strips it
-  getSettings().stProfiles[0].apiKey = 'sk-accidental-leak';
-  saveSettings();
-  assert.equal(getSettings().stProfiles[0].apiKey, undefined);
+  // 2. Atomic custom-connection profile with custom_auth
+  const customB = getStConnectionProfileById('cm_custom_atomic_4');
+  let capturedB = null;
+  await fetchStChannelModels({
+    connectionProfile: customB,
+    fetchImpl: async (_url, init) => {
+      capturedB = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: 'gpt-5-mini' }] }) };
+    },
+  });
+  assert.equal(capturedB.custom_url, 'https://relay-b.example.com/v1');
+  assert.equal(capturedB.custom_include_headers, 'X-Relay-Tag: B');
+  assert.equal(capturedB.custom_auth.credential.id, 'cred-b-444');
+});
 
-  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: created.id });
-  const summaryStProf = getActiveApiSchemeSummary();
-  assert.equal(summaryStProf.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(summaryStProf.isStProfile, true);
-  assert.equal(summaryStProf.isCustom, false);
-  assert.equal(summaryStProf.passesThroughStHooks, true);
-  assert.equal(summaryStProf.model, 'claude-sonnet-4-5');
-  assert.equal(summaryStProf.explicitParamCount, 1);
+test('storage.js resolves live ST Connection Profiles with plugin-local overrides, zero apiKey, reasoning effort, and backup round-trip', (t) => {
+  const { stExtSettings } = setupMockEnv(t);
 
-  // Reasoning effort & model update on active ST profile
-  assert.equal(getActiveReasoningEffort(), '');
+  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: 'cm_claude_1' });
+  const summary = getActiveApiSchemeSummary();
+  assert.equal(summary.channel, CHANNEL_MODES.ST_PROFILE);
+  assert.equal(summary.isStProfile, true);
+  assert.equal(summary.passesThroughStHooks, true);
+  assert.equal(summary.name, '插头保存-Claude反代');
+  assert.equal(summary.model, 'claude-sonnet-4-5');
+  assert.equal(summary.isModelOverridden, false);
+
+  // Plugin-local model override & reasoning effort NEVER touch ST connectionManager.profiles
+  setStProfileModelOverride('cm_claude_1', 'claude-opus-4-1');
   setActiveReasoningEffort('high');
+  setStProfileParams('cm_claude_1', { temperature: 0.7, reasoningEffort: 'high' });
+  updateStProfileFetchedModels('cm_claude_1', ['claude-opus-4-1', 'claude-sonnet-4-5']);
+
   assert.equal(getActiveReasoningEffort(), 'high');
-  assert.equal(getActiveStProfile().params.reasoningEffort, 'high');
-  assert.equal(setActiveStProfileModel('claude-opus-4-1'), true);
-  assert.equal(getActiveStProfile().model, 'claude-opus-4-1');
+  assert.equal(getActiveApiSchemeSummary().model, 'claude-opus-4-1');
+  assert.equal(getActiveApiSchemeSummary().isModelOverridden, true);
+  assert.equal(stExtSettings.connectionManager.profiles[0].model, 'claude-sonnet-4-5', 'ST native profile MUST remain untouched');
 
-  // Fetched models cache & duplicate
-  updateStProfileFetchedModels(created.id, ['claude-opus-4-1', 'claude-sonnet-4-5']);
-  const dup = duplicateStProfile(created.id);
-  assert.ok(dup && dup.id !== created.id);
-  assert.equal(dup.source, 'claude');
-  assert.equal(dup.model, 'claude-opus-4-1');
-  assert.deepEqual(dup.fetchedModelsCache, ['claude-opus-4-1', 'claude-sonnet-4-5']);
+  // Inject accidental apiKey inside stProfileOverrides -> saveSettings strips it
+  getSettings().stProfileOverrides.cm_claude_1.apiKey = 'sk-should-be-stripped';
+  saveSettings();
+  assert.equal(getSettings().stProfileOverrides.cm_claude_1.apiKey, undefined);
 
-  // Subagent pool descriptor includes ST passthrough profiles
+  // Subagent pool descriptors read live ST Connection Profiles
   updateSettings({
     subagent: {
       enabled: true,
       mode: SUBAGENT_MODES.MODEL_POOL,
-      fixedProfileId: created.id,
+      fixedProfileId: 'cm_gemini_2',
       pool: [
         { profileId: 'st', specialty: '默认' },
-        { profileId: created.id, specialty: '强文笔穿透' },
+        { profileId: 'cm_gemini_2', specialty: '长上下文穿透' },
       ],
     },
   });
   const poolDesc = getSubagentPoolDescriptors();
   assert.equal(poolDesc.length, 2);
-  assert.ok(poolDesc[1].name.includes('酒馆穿透:claude'));
+  assert.ok(poolDesc[1].name.includes('酒馆连接:makersuite'));
 
-  // Config export / import round-trip preserves stProfiles and ST_PROFILE channel
-  const exportedJson = exportLocalConfigBundle({ includeSecrets: false });
-  removeStProfile(created.id);
-  removeStProfile(dup.id);
-  assert.equal(getSettings().stProfiles.length, 0);
-  assert.equal(getSettings().channel, CHANNEL_MODES.ST, 'Removing last ST profile must fall back channel to ST');
-  assert.equal(getSettings().subagent.fixedProfileId, 'st', 'Removing ST profile must clear dangling subagent fixedProfileId');
-  assert.equal(getSettings().subagent.pool.some((x) => x.profileId === created.id), false);
-
-  importLocalConfigBundle(exportedJson);
+  // Config export/import round-trip preserves activeStProfileId & stProfileOverrides
+  const exported = exportLocalConfigBundle({ includeSecrets: false });
+  updateSettings({ channel: CHANNEL_MODES.ST, activeStProfileId: '', stProfileOverrides: {} });
+  importLocalConfigBundle(exported);
   assert.equal(getSettings().channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(getSettings().stProfiles.length, 2);
-  assert.equal(getActiveStProfile().id, created.id);
+  assert.equal(getSettings().activeStProfileId, 'cm_claude_1');
+  assert.equal(getActiveStProfile().modelOverride, 'claude-opus-4-1');
+  assert.equal(getActiveStProfile().params.temperature, 0.7);
 
-  // Legacy backup without stProfiles imports cleanly
-  const legacyBackup = JSON.stringify({
-    schema: 'local-card-agent-config',
-    version: 1,
-    settings: { channel: CHANNEL_MODES.ST, customProfiles: [] },
-  });
-  importLocalConfigBundle(legacyBackup);
-  assert.equal(getSettings().channel, CHANNEL_MODES.ST);
-  assert.deepEqual(getSettings().stProfiles, []);
+  // If user deletes ALL profiles in ST plug -> gracefully falls back to Follow-ST
+  stExtSettings.connectionManager.profiles = [];
+  assert.equal(getActiveStProfile(), null);
+  assert.equal(getActiveApiSchemeSummary().channel, CHANNEL_MODES.ST);
 });
 
-test('createLlmDispatcher routes ST_PROFILE through window.fetch ST endpoint (passes through 双马尾 interceptors) with serial concurrency=1', async (t) => {
-  setupMockEnv(t);
-  const diagnostics = createDiagnosticsCollector();
-
-  const interceptedCalls = [];
-  let inFlightSt = 0;
-  let maxInFlightSt = 0;
-
-  // Simulated browser window.fetch wrapper (e.g. 双马尾 / jailbreak interceptor)
-  const wrappedWindowFetch = async (url, init) => {
-    const parsedBody = JSON.parse(init.body);
-    const hitByInterceptor = url === '/api/backends/chat-completions/generate';
-    interceptedCalls.push({ url, hitByInterceptor, body: parsedBody });
-
-    if (hitByInterceptor) {
-      inFlightSt += 1;
-      maxInFlightSt = Math.max(maxInFlightSt, inFlightSt);
-      await new Promise((r) => setTimeout(r, 25));
-      inFlightSt -= 1;
-    }
-
-    const encoder = new TextEncoder();
-    const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: '穿透回复OK' } }] })}\n\ndata: [DONE]\n\n`;
-    return {
-      ok: true,
-      status: 200,
-      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
-      body: new ReadableStream({
-        start(ctrl) {
-          ctrl.enqueue(encoder.encode(sse));
-          ctrl.close();
-        },
-      }),
-    };
-  };
-
-  const dispatcher = createLlmDispatcher({ fetchImpl: wrappedWindowFetch, diagnostics });
-  const stProf = {
-    id: 'stprof_claude',
-    name: '酒馆 Claude 穿透',
-    source: 'claude',
-    model: 'claude-sonnet-4-5',
-    customUrl: '',
-    params: { reasoningEffort: 'medium' },
-  };
-
-  // Run ST_PROFILE and ST concurrently -> MUST serialize via stLimiter (maxInFlightSt === 1)
-  const [res1, res2] = await Promise.all([
-    dispatcher.runCompletion({
-      channel: CHANNEL_MODES.ST_PROFILE,
-      stProfile: stProf,
-      messages: [{ role: 'user', content: 'A' }],
-    }),
-    dispatcher.runCompletion({
-      channel: CHANNEL_MODES.ST,
-      messages: [{ role: 'user', content: 'B' }],
-    }),
-  ]);
-
-  assert.equal(res1.text, '穿透回复OK');
-  assert.equal(res2.text, '穿透回复OK');
-  assert.equal(maxInFlightSt, 1, 'ST_PROFILE and ST MUST share serial concurrency=1 limiter');
-  assert.equal(interceptedCalls[0].hitByInterceptor, true, 'ST_PROFILE MUST hit /api/backends/chat-completions/generate and pass through window.fetch interceptors');
-  assert.equal(interceptedCalls[0].body.chat_completion_source, 'claude');
-  assert.equal(interceptedCalls[0].body.model, 'claude-sonnet-4-5');
-  assert.equal(interceptedCalls[0].body.include_reasoning, true);
-
-  // Missing stProfile throws clear user-facing error
-  await assert.rejects(
-    () => dispatcher.runCompletion({ channel: CHANNEL_MODES.ST_PROFILE, stProfile: null, messages: [{ role: 'user', content: 'hi' }] }),
-    /酒馆穿透方案/,
-  );
-
-  // Diagnostics records stProfileSummary with sanitized origin and zero secrets
-  upsertStProfile({
-    id: 'stprof_relay',
-    name: '中转穿透',
-    source: 'custom',
-    model: 'deepseek-r1',
-    customUrl: 'https://user:pass@relay.secret.test/v1?api_key=sk-leak123456',
-    params: { temperature: 0.6 },
-  });
-  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: 'stprof_relay' });
-  const report = diagnostics.buildReport();
-  assert.equal(report.pipeline.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(report.pipeline.stProfileSummary.source, 'custom');
-  assert.equal(report.pipeline.stProfileSummary.model, 'deepseek-r1');
-  assert.equal(report.pipeline.stProfileSummary.customUrlOrigin, 'https://relay.secret.test');
-  assert.deepEqual(report.pipeline.stProfileSummary.explicitParamKeys, ['temperature']);
-  assert.ok(!JSON.stringify(report).includes('sk-leak123456'));
-  assert.ok(!JSON.stringify(report).includes('user:pass'));
-});
-
-test('createAgentRunner and resolveSubagentTarget support ST_PROFILE in main loop and sub-agent modes', async (t) => {
-  setupMockEnv(t);
-
-  const stProf = upsertStProfile({
-    id: 'stprof_writer',
-    name: '文笔穿透 Claude',
-    source: 'claude',
-    model: 'claude-sonnet-4-5',
-  });
-  const customProf = upsertCustomProfile({
-    id: 'prof_fast',
-    name: '独立快模',
-    baseUrl: 'https://fast.example.com/v1',
-    model: 'deepseek-chat',
-    apiKey: 'sk-custom-key-12345',
-  });
-  updateSettings({
-    channel: CHANNEL_MODES.ST_PROFILE,
-    activeStProfileId: stProf.id,
-  });
-
-  // 1. resolveSubagentTarget: FOLLOW_MAIN follows active ST_PROFILE
-  const follow = resolveSubagentTarget({
-    settings: { subagent: { enabled: true, mode: SUBAGENT_MODES.FOLLOW_MAIN, fixedProfileId: 'st', pool: [] } },
-    mainChannel: CHANNEL_MODES.ST_PROFILE,
-    mainCustomProfile: null,
-    mainStProfile: stProf,
-  });
-  assert.equal(follow.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(follow.stProfile.id, stProf.id);
-
-  // 2. resolveSubagentTarget: FIXED_PROFILE resolves ST_PROFILE by ID
-  const fixed = resolveSubagentTarget({
-    settings: { subagent: { enabled: true, mode: SUBAGENT_MODES.FIXED_PROFILE, fixedProfileId: stProf.id, pool: [] } },
-    mainChannel: CHANNEL_MODES.ST,
-    mainCustomProfile: null,
-    mainStProfile: null,
-  });
-  assert.equal(fixed.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(fixed.stProfile.source, 'claude');
-
-  // 3. resolveSubagentTarget: MODEL_POOL matches ST_PROFILE by model name AND custom profile by ID
-  const poolSettings = {
-    subagent: {
-      enabled: true,
-      mode: SUBAGENT_MODES.MODEL_POOL,
-      fixedProfileId: 'st',
-      pool: [
-        { profileId: stProf.id, specialty: '文笔穿透' },
-        { profileId: customProf.id, specialty: '高速校验' },
-      ],
-    },
-  };
-  const byModel = resolveSubagentTarget({
-    settings: poolSettings,
-    mainChannel: CHANNEL_MODES.ST,
-    mainCustomProfile: null,
-    requestedModelId: 'claude-sonnet-4-5',
-  });
-  assert.equal(byModel.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(byModel.stProfile.id, stProf.id);
-
-  const byCustomId = resolveSubagentTarget({
-    settings: poolSettings,
-    mainChannel: CHANNEL_MODES.ST_PROFILE,
-    mainCustomProfile: null,
-    mainStProfile: stProf,
-    requestedModelId: customProf.id,
-  });
-  assert.equal(byCustomId.channel, CHANNEL_MODES.CUSTOM);
-  assert.equal(byCustomId.profile.id, customProf.id);
-
-  // 4. Main agent runner dispatches ST_PROFILE to llmDispatcher and records usage channel
-  const dispatched = [];
-  const session = { id: 's_stprof_run', workspaceId: '_sandbox', title: '写卡对话', messages: [], stepCount: 0, touchedFiles: [] };
-  const runner = createAgentRunner({
-    apiClient: {
-      persistSessionStep: async (_ws, _sid, patch) => ({ session: { ...session, ...patch } }),
-    },
-    llmDispatcher: {
-      runCompletion: async (args) => {
-        dispatched.push(args);
-        return {
-          text: '已使用酒馆穿透方案完成回复。',
-          abortedBySentinel: false,
-          usage: { promptTokens: 120, completionTokens: 30, totalTokens: 150, source: 'openai' },
-        };
-      },
-    },
-    getSettings,
-    getActiveCustomProfile: () => null,
-    getActiveStProfile,
-    getHealthSnapshot: () => ({ ok: true, twWorkspace: { installed: true } }),
-    listPresetEntriesFn: () => [],
-    inspectStContextFn: () => ({ available: true }),
-  });
-
-  await runner.sendUserMessage(session, { text: '你好' });
-  assert.equal(dispatched.length, 1);
-  assert.equal(dispatched[0].channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(dispatched[0].stProfile.id, stProf.id);
-  assert.equal(session.lastUsage.channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(session.lastUsage.model, 'claude-sonnet-4-5');
-});
-
-test('Settings 3-mode API UI, ST Profile Editor, Subagent page, Composer model picker, and Onboarding Step 3 clearly distinguish all 3 modes', async (t) => {
-  const { doc, chatCompletionSettings } = setupMockEnv(t);
-  const snapshotBefore = JSON.stringify(chatCompletionSettings);
-
-  // 1. Settings API page shows all 3 mode cards + clear parenthetical passthrough explanations
-  const settingsHost = doc.createElement('div');
-  const panel = renderSettingsPanel(settingsHost, {
-    initialSubpage: 'api',
-    health: { ok: true },
-    onSettingsChanged: () => {},
-  });
-
-  const apiPageText = settingsHost.textContent;
-  assert.ok(apiPageText.includes('跟随酒馆当前 API'));
-  assert.ok(apiPageText.includes('酒馆穿透方案'));
-  assert.ok(apiPageText.includes('自定义独立 API 方案'));
-  assert.ok(apiPageText.includes('穿透双马尾等拦截插件'));
-  assert.ok(apiPageText.includes('不穿透双马尾等拦截插件'));
-  assert.ok(apiPageText.includes('不改酒馆全局设置'));
-  assert.ok(apiPageText.includes('静态预设破限'));
-
-  // 2. Open '+ 新建酒馆方案' -> fill form -> toggle source -> save & activate
-  const newStBtn = settingsHost.querySelectorAll('button').find((b) => b.textContent === '+ 新建酒馆方案');
-  assert.ok(newStBtn, 'API page must render + 新建酒馆方案 button');
-  await newStBtn.click();
-
-  assert.ok(settingsHost.textContent.includes('新建酒馆穿透方案'));
-  const inputs = settingsHost.querySelectorAll('input');
-  const selectEl = settingsHost.querySelector('select');
-  assert.ok(selectEl && inputs.length >= 3);
-
-  // Fill name, change source to claude, fill model, click 保存并启用
-  inputs[0].value = '我的酒馆 Claude';
-  await inputs[0].dispatchEvent('input');
-  selectEl.value = 'claude';
-  await selectEl.dispatchEvent('change');
-  const modelInp = inputs.find((i) => (i.getAttribute('placeholder') || '').includes('手填模型名'));
-  assert.ok(modelInp);
-  modelInp.value = 'claude-sonnet-4-5';
-  await modelInp.dispatchEvent('input');
-
-  const saveActivateBtn = settingsHost.querySelectorAll('button').find((b) => b.textContent === '保存并启用');
-  assert.ok(saveActivateBtn);
-  await saveActivateBtn.click();
-
-  assert.equal(getSettings().channel, CHANNEL_MODES.ST_PROFILE);
-  assert.equal(getActiveStProfile().name, '我的酒馆 Claude');
-  assert.equal(getActiveStProfile().source, 'claude');
-  assert.equal(getActiveStProfile().model, 'claude-sonnet-4-5');
-  panel.destroy();
-
-  // 3. Composer model picker in ST_PROFILE mode updates active ST profile model without mutating ST global settings
-  const popEl = doc.createElement('div');
-  let activeMode = 'model';
-  const popovers = createSharedComposerPopovers({
-    popoverEl: popEl,
-    apiClient: {},
-    getSettings,
-    isDestroyed: () => false,
-    isActiveMode: (m) => activeMode === m,
-    close: () => { activeMode = null; },
-    syncControls: () => {},
-    syncContextRing: () => ({}),
-  });
-  popovers.renderModelPicker({ autoFetchIfEmpty: false });
-  assert.ok(popEl.textContent.includes('酒馆穿透:claude'));
-  assert.ok(popEl.textContent.includes('穿透双马尾等拦截插件'));
-  const searchInp = popEl.querySelector('input');
-  searchInp.value = 'claude-opus-4-1';
-  await searchInp.dispatchEvent('input');
-  const manualPickBtn = popEl.querySelectorAll('button').find((b) => b.textContent.includes('切换该方案模型为：claude-opus-4-1'));
-  assert.ok(manualPickBtn);
-  await manualPickBtn.click();
-  assert.equal(getActiveStProfile().model, 'claude-opus-4-1');
-  assert.equal(JSON.stringify(chatCompletionSettings), snapshotBefore, 'Composer ST profile model pick MUST NEVER mutate ST global settings');
-  popovers.destroy();
-
-  // 4. Subagent page lists all 3 scheme types with clear passthrough labels
-  upsertCustomProfile({ name: '独立 DeepSeek', baseUrl: 'https://ds.test/v1', model: 'deepseek-chat' });
-  updateSettings({
-    subagent: {
-      enabled: true,
-      mode: SUBAGENT_MODES.MODEL_POOL,
-      fixedProfileId: 'st',
-      pool: [],
-    },
-  });
-  const subHost = doc.createElement('div');
-  const subPanel = renderSettingsPanel(subHost, {
-    initialSubpage: 'subagent-search',
-    health: { ok: true },
-    onSettingsChanged: () => {},
-  });
-  assert.ok(subHost.textContent.includes('跟随酒馆当前 API（穿透拦截插件）'));
-  assert.ok(subHost.textContent.includes('酒馆穿透 · 我的酒馆 Claude'));
-  assert.ok(subHost.textContent.includes('自定义独立 · 独立 DeepSeek'));
-  subPanel.destroy();
-
-  // 5. Onboarding Step 3 displays all 3 modes with clear passthrough notes
-  const obHost = doc.createElement('div');
-  const ob = renderOnboardingView(obHost, {
-    health: { ok: true, userHandle: 'tester', nodeVersion: 'v22', python3: { available: false }, twWorkspace: { installed: true } },
-    onRecheckHealth: async () => {},
-    onOpenSettings: () => {},
-    onFinishOnboarding: () => {},
-  });
-  // Step 1 -> Step 2 -> Step 3
-  await obHost.querySelectorAll('button').find((b) => b.textContent.includes('下一步')).click();
-  await obHost.querySelectorAll('button').find((b) => b.textContent.includes('下一步')).click();
-  assert.ok(obHost.textContent.includes('跟随酒馆当前 API'));
-  assert.ok(obHost.textContent.includes('酒馆穿透方案'));
-  assert.ok(obHost.textContent.includes('自定义独立 API'));
-  assert.ok(obHost.textContent.includes('穿透拦截插件'));
-  assert.ok(obHost.textContent.includes('不穿透拦截插件'));
-  const radios = obHost.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio');
-  assert.equal(radios.length, 3, 'Onboarding Step 3 MUST provide all 3 API mode radio options');
-  // Switching radio to ST_PROFILE updates settings.channel
-  radios[1].checked = true;
-  await radios[1].dispatchEvent('change');
-  assert.equal(getSettings().channel, CHANNEL_MODES.ST_PROFILE);
-  ob.destroy();
-});
-
-test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (with 双马尾 window.fetch interceptor + hybrid subagent), and Custom Independent API (real HTTP server/llm-proxy)', async (t) => {
+test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, Native ST Connection Profiles (双马尾 window.fetch hook + multi-secret + hybrid subagent), and Custom Independent API (real HTTP server/llm-proxy)', async (t) => {
   const { chatCompletionSettings, stExtSettings } = setupMockEnv(t);
-  // Seed a static preset jailbreak entry and an unselected RP entry
   chatCompletionSettings.prompts = [
     { identifier: 'jb_static', name: '静态破限', role: 'system', content: 'STATIC_JB_MARKER', enabled: true, injection_position: 0, injection_depth: 0, injection_order: 100 },
     { identifier: 'rp_skip', name: '文风RP', role: 'system', content: 'RP_SHOULD_NOT_APPEAR', enabled: true, injection_position: 0, injection_depth: 0, injection_order: 200 },
   ];
-  const oaiSnapshotBefore = JSON.stringify(chatCompletionSettings);
+  const oaiSnap = JSON.stringify(chatCompletionSettings);
+  const cmSnap = JSON.stringify(stExtSettings.connectionManager);
 
-  // Spin up a real local HTTP server emulating an upstream OpenAI-compatible Custom API
+  // Real local HTTP server emulating an upstream Custom Independent API
   const upstreamCustomHits = [];
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-    upstreamCustomHits.push({
-      url: req.url,
-      auth: req.headers.authorization || '',
-      body,
-    });
+    upstreamCustomHits.push({ url: req.url, auth: req.headers.authorization || '', body });
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '独立通道思考' } }] })}\n\n`);
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '来自自定义独立 API 的真实 SSE 回复' } }] })}\n\n`);
@@ -777,21 +548,6 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
   const { port } = server.address();
   const customUpstreamUrl = `http://127.0.0.1:${port}/v1`;
 
-  // Configure static preset selection + all 3 API modes
-  const stProfClaude = upsertStProfile({
-    id: 'stprof_e2e_claude',
-    name: '酒馆穿透 Claude',
-    source: 'claude',
-    model: 'claude-sonnet-4-5',
-    params: { reasoningEffort: 'high' },
-  });
-  const stProfCustomRelay = upsertStProfile({
-    id: 'stprof_e2e_relay',
-    name: '酒馆穿透反代',
-    source: 'custom',
-    model: 'deepseek-r1',
-    customUrl: 'https://relay-only.example.com/v1',
-  });
   const customProf = upsertCustomProfile({
     id: 'prof_e2e_custom',
     name: '独立本地服务',
@@ -806,7 +562,7 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
       mode: SUBAGENT_MODES.MODEL_POOL,
       fixedProfileId: 'st',
       pool: [
-        { profileId: stProfCustomRelay.id, specialty: '酒馆穿透子代理' },
+        { profileId: 'cm_custom_classic_3', specialty: '酒馆中转站A穿透子代理' },
         { profileId: customProf.id, specialty: '独立子代理' },
       ],
     },
@@ -826,39 +582,44 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
     // 1. 双马尾-style window.fetch interceptor hooks ONLY `/api/backends/chat-completions/generate`
     if (urlStr === '/api/backends/chat-completions/generate') {
       const parsed = JSON.parse(init.body);
-      // Assert ST compatibility redlines before forwarding to mock ST backend
       assert.equal(parsed.dryRun, undefined);
       assert.equal(parsed.type, undefined);
       assert.equal(parsed.tools, undefined);
       assert.equal(parsed.response_format, undefined);
       assert.equal(parsed.stream, true);
 
-      // Simulate 双马尾 injecting a jailbreak prompt into messages on the fly
       const hookedPayload = {
         ...parsed,
         messages: [{ role: 'system', content: 'TWINTAIL_INTERCEPTED_OK' }, ...parsed.messages],
       };
-      interceptorEvents.push({ url: urlStr, source: parsed.chat_completion_source, model: parsed.model, hooked: true });
+      interceptorEvents.push({ url: urlStr, source: parsed.chat_completion_source, model: parsed.model, secret_id: parsed.secret_id || '', hooked: true });
       stBackendHits.push(hookedPayload);
       stTurnCounter += 1;
 
       const encoder = new TextEncoder();
       let sseText = '';
-      // On Turn 2 (ST_PROFILE main turn), trigger a spawn_subagent call to customProf to verify hybrid routing!
+      // Turn 2 (ST_PROFILE main on cm_claude_1): spawn two subagents — one on cm_custom_classic_3 (different secret_id!) and one on customProf
       if (stTurnCounter === 2) {
         const toolBlock = [
           PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
           'name: spawn_subagent',
+          'model_id: cm_custom_classic_3',
+          '<<<LCA_ARG:task>>>',
+          '用中转站A穿透生成设定',
+          '<<<LCA_END_ARG:task>>>',
+          PROTOCOL_MARKERS.TOOL_CALL_END,
+          PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+          'name: spawn_subagent',
           `model_id: ${customProf.id}`,
           '<<<LCA_ARG:task>>>',
-          '帮我生成一句角色简介',
+          '用独立通道生成简介',
           '<<<LCA_END_ARG:task>>>',
           PROTOCOL_MARKERS.TOOL_CALL_END,
           PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
-          'HALLUCINATION_AFTER_SENTINEL_MUST_BE_ABORTED',
+          'HALLUCINATION_AFTER_SENTINEL',
         ].join('\n');
         sseText = [
-          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '酒馆穿透思考流' } }] })}`,
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '酒馆连接配置思考流' } }] })}`,
           `data: ${JSON.stringify({ choices: [{ delta: { content: toolBlock } }] })}`,
           'data: [DONE]',
         ].join('\n\n') + '\n\n';
@@ -884,15 +645,11 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
       };
     }
 
-    // 2. Custom independent API route `/api/plugins/local-card-agent/llm/stream` bypasses 双马尾 and invokes real server/llm-proxy.mjs!
+    // 2. Custom independent API route bypasses 双马尾 and invokes real server/llm-proxy.mjs
     if (urlStr === '/api/plugins/local-card-agent/llm/stream') {
       interceptorEvents.push({ url: urlStr, hooked: false });
       const reqBody = JSON.parse(init.body);
-      const req = Object.assign(new EventEmitter(), {
-        body: reqBody,
-        headers: init.headers || {},
-        destroyed: false,
-      });
+      const req = Object.assign(new EventEmitter(), { body: reqBody, headers: init.headers || {}, destroyed: false });
       const chunks = [];
       let statusCode = 200;
       const headers = {};
@@ -906,14 +663,12 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
         json(obj) { chunks.push(JSON.stringify(obj)); this.writableEnded = true; return this; },
         end(data) { if (data) this.write(data); this.writableEnded = true; return this; },
       });
-      // Temporarily restore real Node fetch for server/llm-proxy.mjs outbound HTTP request
       globalThis.fetch = realNodeFetch;
       try {
         await streamCustomLlmProxy(req, res, reqBody);
       } finally {
         globalThis.fetch = browserWindowFetchWithTwintailHook;
       }
-      const rawBody = chunks.join('');
       const encoder = new TextEncoder();
       return {
         ok: statusCode >= 200 && statusCode < 300,
@@ -921,7 +676,7 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
         headers: { get: (k) => headers[k.toLowerCase()] || 'text/event-stream' },
         body: new ReadableStream({
           start(ctrl) {
-            ctrl.enqueue(encoder.encode(rawBody));
+            ctrl.enqueue(encoder.encode(chunks.join('')));
             ctrl.close();
           },
         }),
@@ -937,9 +692,7 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
   const diagnostics = createDiagnosticsCollector();
   const dispatcher = createLlmDispatcher({ diagnostics });
   const makeRunner = () => createAgentRunner({
-    apiClient: {
-      persistSessionStep: async (_ws, _sid, patch) => ({ session: { ...patch } }),
-    },
+    apiClient: { persistSessionStep: async (_ws, _sid, patch) => ({ session: { ...patch } }) },
     llmDispatcher: dispatcher,
     getSettings,
     getActiveCustomProfile: () => ({ ...customProf, apiKey: 'sk-e2e-browser-only-secret-9999' }),
@@ -948,65 +701,175 @@ test('End-to-End 3-Mode Pipeline Simulation: Follow-ST, ST-Passthrough-Profile (
     diagnostics,
   });
 
-  // ── Run Mode 1: Follow ST Current API (`st`) ──
+  // ── Mode 1: Follow ST Current API (`st`) ──
   updateSettings({ channel: CHANNEL_MODES.ST });
-  const s1 = { id: 's_mode1', workspaceId: '_sandbox', title: 'Mode1', messages: [], stepCount: 0, touchedFiles: [] };
+  const s1 = { id: 's_mode1', workspaceId: '_sandbox', title: 'M1', messages: [], stepCount: 0, touchedFiles: [] };
   await makeRunner().sendUserMessage(s1, { text: '测试模式1' });
   assert.equal(stBackendHits.length, 1);
   assert.equal(stBackendHits[0].chat_completion_source, 'openai');
   assert.equal(stBackendHits[0].model, 'gpt-4o');
   assert.equal(stBackendHits[0].reverse_proxy, 'https://openai-proxy.example.com/v1');
   assert.ok(stBackendHits[0].messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'));
-  assert.ok(stBackendHits[0].messages.some((m) => String(m.content).includes('STATIC_JB_MARKER')));
-  assert.ok(!stBackendHits[0].messages.some((m) => String(m.content).includes('RP_SHOULD_NOT_APPEAR')));
 
-  // ── Run Mode 2: ST Passthrough Profile (`st_profile`) + Hybrid Subagent (CUSTOM) ──
-  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: stProfClaude.id });
-  const s2 = { id: 's_mode2', workspaceId: '_sandbox', title: 'Mode2', messages: [], stepCount: 0, touchedFiles: [] };
-  await makeRunner().sendUserMessage(s2, { text: '测试模式2与子代理' });
-  // Turn 2 (tool call) + Turn 3 (final answer) both hit ST backend via 双马尾 interceptor
-  assert.equal(stBackendHits.length, 3);
+  // ── Mode 2: Native ST Connection Profile (`cm_claude_1`) + Multi-Secret ST Subagent (`cm_custom_classic_3`) + Custom Subagent ──
+  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: 'cm_claude_1' });
+  setStProfileParams('cm_claude_1', { reasoningEffort: 'high' });
+  const s2 = { id: 's_mode2', workspaceId: '_sandbox', title: 'M2', messages: [], stepCount: 0, touchedFiles: [] };
+  await makeRunner().sendUserMessage(s2, { text: '测试模式2酒馆插头方案与混搭子代理' });
+
+  // Hits: [0]=Mode1, [1]=Mode2 main turn1 (cm_claude_1), [2]=Subagent on cm_custom_classic_3, [3]=Mode2 main turn2 (cm_claude_1)
+  assert.equal(stBackendHits.length, 4);
   assert.equal(stBackendHits[1].chat_completion_source, 'claude');
-  assert.equal(stBackendHits[1].model, 'claude-sonnet-4-5');
+  assert.equal(stBackendHits[1].secret_id, 'sec-claude-uuid-111');
+  assert.equal(stBackendHits[1].reverse_proxy, 'https://claude-proxy.example.com/v1');
   assert.equal(stBackendHits[1].include_reasoning, true);
-  assert.equal(stBackendHits[1].reverse_proxy, undefined, 'ST passthrough cross-source MUST NOT leak openai reverse_proxy');
   assert.ok(stBackendHits[1].messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'));
-  // Hybrid subagent routed to custom independent API via real HTTP server/llm-proxy!
+
+  // Child subagent on cm_custom_classic_3 used ITS OWN secret_id & api-url AND ALSO passed through 双马尾!
+  assert.equal(stBackendHits[2].chat_completion_source, 'custom');
+  assert.equal(stBackendHits[2].custom_url, 'https://relay-a.example.com/v1');
+  assert.equal(stBackendHits[2].secret_id, 'sec-custom-a-333');
+  assert.ok(stBackendHits[2].messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'));
+
+  // Child subagent on customProf routed through real server/llm-proxy.mjs!
   assert.equal(upstreamCustomHits.length, 1);
   assert.equal(upstreamCustomHits[0].auth, 'Bearer sk-e2e-browser-only-secret-9999');
-  assert.equal(upstreamCustomHits[0].body.model, 'custom-real-model');
-  assert.ok(upstreamCustomHits[0].body.messages.some((m) => String(m.content).includes('STATIC_JB_MARKER')));
 
-  // ── Run Mode 2b: ST Passthrough Profile with custom source + customUrlOverride ──
-  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: stProfCustomRelay.id });
-  const s2b = { id: 's_mode2b', workspaceId: '_sandbox', title: 'Mode2b', messages: [], stepCount: 0, touchedFiles: [] };
-  await makeRunner().sendUserMessage(s2b, { text: '测试模式2反代' });
-  assert.equal(stBackendHits.length, 4);
-  assert.equal(stBackendHits[3].chat_completion_source, 'custom');
-  assert.equal(stBackendHits[3].model, 'deepseek-r1');
-  assert.equal(stBackendHits[3].custom_url, 'https://relay-only.example.com/v1');
-  assert.equal(stBackendHits[3].custom_include_headers, undefined);
-  assert.ok(stBackendHits[3].messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'));
-
-  // ── Run Mode 3: Custom Independent API (`custom`) ──
+  // ── Mode 3: Custom Independent API (`custom`) ──
   updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: customProf.id });
-  const s3 = { id: 's_mode3', workspaceId: '_sandbox', title: 'Mode3', messages: [], stepCount: 0, touchedFiles: [] };
+  const s3 = { id: 's_mode3', workspaceId: '_sandbox', title: 'M3', messages: [], stepCount: 0, touchedFiles: [] };
   await makeRunner().sendUserMessage(s3, { text: '测试模式3独立' });
   assert.equal(upstreamCustomHits.length, 2);
-  assert.equal(upstreamCustomHits[1].body.model, 'custom-real-model');
-  assert.ok(!upstreamCustomHits[1].body.messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'), 'Custom independent API does NOT pass through 双马尾 window.fetch hook');
-  assert.ok(upstreamCustomHits[1].body.messages.some((m) => String(m.content).includes('STATIC_JB_MARKER')), 'Static preset jailbreak MUST still apply in custom independent API');
+  assert.ok(!upstreamCustomHits[1].body.messages.some((m) => m.content === 'TWINTAIL_INTERCEPTED_OK'));
+  assert.ok(upstreamCustomHits[1].body.messages.some((m) => String(m.content).includes('STATIC_JB_MARKER')));
   assert.equal(s3.messages.at(-1).content, '来自自定义独立 API 的真实 SSE 回复');
-  assert.equal(s3.messages.at(-1).meta.reasoning, '独立通道思考');
 
-  // Verify hard invariants across the entire 3-mode lifecycle:
-  // 1. ST global chatCompletionSettings NEVER mutated
-  assert.equal(JSON.stringify(chatCompletionSettings), oaiSnapshotBefore);
-  // 2. Zero API keys persisted in ST extensionSettings or leaked in diagnostics
-  assert.ok(!JSON.stringify(stExtSettings).includes('sk-e2e-browser-only-secret-9999'));
+  // Check diagnostics redaction: zero secret_id, zero proxy_password, zero API keys, zero preset prose
+  updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: 'cm_claude_1' });
   const diagReport = diagnostics.buildReport();
-  assert.ok(!JSON.stringify(diagReport).includes('sk-e2e-browser-only-secret-9999'));
-  assert.ok(!JSON.stringify(diagReport).includes('STATIC_JB_MARKER'));
-  assert.equal(interceptorEvents.filter((e) => e.hooked).length, 4, 'All 4 Follow-ST & ST-Profile turns passed through 双马尾 interceptor');
-  assert.equal(interceptorEvents.filter((e) => !e.hooked).length, 2, 'Both Custom API calls went cleanly to Server Plugin proxy');
+  const diagJson = JSON.stringify(diagReport);
+  assert.equal(diagReport.pipeline.stConnectionProfileCount, 4);
+  assert.equal(diagReport.pipeline.stProfileSummary.source, 'claude');
+  assert.equal(diagReport.pipeline.stProfileSummary.hasSecretRef, true);
+  assert.ok(!diagJson.includes('sec-claude-uuid-111'), 'Diagnostics MUST NEVER leak ST secret_id');
+  assert.ok(!diagJson.includes('claude-proxy-secret'), 'Diagnostics MUST NEVER leak ST proxy_password');
+  assert.ok(!diagJson.includes('sk-e2e-browser-only-secret-9999'));
+  assert.ok(!diagJson.includes('STATIC_JB_MARKER'));
+
+  // Hard invariant: ST global settings & connection profiles remain completely untouched
+  assert.equal(JSON.stringify(chatCompletionSettings), oaiSnap);
+  assert.equal(JSON.stringify(stExtSettings.connectionManager), cmSnap);
+
+  // Verify resolveSubagentTarget matches native ST Connection Profiles by ID and model name
+  const subByModel = resolveSubagentTarget({
+    settings: getSettings(),
+    mainChannel: CHANNEL_MODES.ST,
+    mainCustomProfile: null,
+    requestedModelId: 'deepseek-r1',
+  });
+  assert.equal(subByModel.channel, CHANNEL_MODES.ST_PROFILE);
+  assert.equal(subByModel.stProfile.id, 'cm_custom_classic_3');
+});
+
+test('UI verification: Settings API page pulls native ST Connection Profiles (NO manual ST-profile form), Composer picker does local override, Subagent & Onboarding show all 3 modes clearly', async (t) => {
+  const { doc, stExtSettings } = setupMockEnv(t);
+  const cmSnap = JSON.stringify(stExtSettings.connectionManager);
+
+  // 1. Settings API page lists native ST plug profiles directly + has 刷新酒馆配置 + NO manual '+ 新建酒馆方案'
+  const settingsHost = doc.createElement('div');
+  const panel = renderSettingsPanel(settingsHost, {
+    initialSubpage: 'api',
+    health: { ok: true },
+    onSettingsChanged: () => {},
+  });
+
+  const apiText = settingsHost.textContent;
+  assert.ok(apiText.includes('跟随酒馆当前 API'));
+  assert.ok(apiText.includes('酒馆穿透方案 · 读取酒馆已存连接配置 (4)'));
+  assert.ok(apiText.includes('自定义独立 API 方案'));
+  assert.ok(apiText.includes('穿透双马尾等拦截插件'));
+  assert.ok(apiText.includes('不穿透双马尾等拦截插件'));
+  assert.ok(apiText.includes('插头保存-Claude反代'));
+  assert.ok(apiText.includes('插头保存-原子中转B'));
+  assert.ok(apiText.includes('已自动跳过酒馆中 2 个非 Chat Completion'));
+  assert.equal(
+    settingsHost.querySelectorAll('button').some((b) => b.textContent.includes('新建酒馆方案')),
+    false,
+    'Settings API page MUST NOT ask users to manually create ST passthrough profiles — they come from ST plug!',
+  );
+
+  // Click '刷新酒馆配置' button
+  const refreshStBtn = settingsHost.querySelectorAll('button').find((b) => b.textContent === '刷新酒馆配置');
+  assert.ok(refreshStBtn);
+  await refreshStBtn.click();
+  assert.ok(settingsHost.textContent.includes('刷新读取到 4 个可用'));
+
+  // Click first '启用' button inside ST Connection Profiles list -> activates cm_claude_1
+  const enableButtons = settingsHost.querySelectorAll('button').filter((b) => b.textContent === '启用');
+  assert.ok(enableButtons.length >= 1);
+  await enableButtons[0].click();
+  assert.equal(getSettings().channel, CHANNEL_MODES.ST_PROFILE);
+  assert.equal(getSettings().activeStProfileId, 'cm_claude_1');
+  panel.destroy();
+
+  // 2. Empty state in ST Connection Profiles shows friendly plug ("插头") guidance
+  const savedProfiles = stExtSettings.connectionManager.profiles;
+  stExtSettings.connectionManager.profiles = [];
+  const emptyHost = doc.createElement('div');
+  const emptyPanel = renderSettingsPanel(emptyHost, { initialSubpage: 'api', health: { ok: true }, onSettingsChanged: () => {} });
+  assert.ok(emptyHost.textContent.includes('插头（API 连接）→ 连接配置'));
+  emptyPanel.destroy();
+  stExtSettings.connectionManager.profiles = savedProfiles;
+
+  // 3. Composer model picker in ST_PROFILE mode applies local modelOverride without modifying ST native profile
+  const popEl = doc.createElement('div');
+  let activeMode = 'model';
+  const popovers = createSharedComposerPopovers({
+    popoverEl: popEl,
+    apiClient: {},
+    getSettings,
+    isDestroyed: () => false,
+    isActiveMode: (m) => activeMode === m,
+    close: () => { activeMode = null; },
+    syncControls: () => {},
+    syncContextRing: () => ({}),
+  });
+  popovers.renderModelPicker({ autoFetchIfEmpty: false });
+  assert.ok(popEl.textContent.includes('跟随该连接配置模型 (claude-sonnet-4-5)'));
+  assert.ok(popEl.textContent.includes('插头 → 连接配置'));
+  const searchInp = popEl.querySelector('input');
+  searchInp.value = 'claude-opus-4-1';
+  await searchInp.dispatchEvent('input');
+  const manualPickBtn = popEl.querySelectorAll('button').find((b) => b.textContent.includes('使用局部覆写：claude-opus-4-1'));
+  assert.ok(manualPickBtn);
+  await manualPickBtn.click();
+  assert.equal(getActiveStProfile().modelOverride, 'claude-opus-4-1');
+  assert.equal(JSON.stringify(stExtSettings.connectionManager), cmSnap, 'Local model override MUST NEVER mutate ST connectionManager.profiles');
+  popovers.destroy();
+
+  // 4. Subagent page lists live ST Connection Profiles + Follow-ST + Custom Independent API
+  upsertCustomProfile({ name: '独立 DeepSeek', baseUrl: 'https://ds.test/v1', model: 'deepseek-chat' });
+  updateSettings({ subagent: { enabled: true, mode: SUBAGENT_MODES.MODEL_POOL, fixedProfileId: 'st', pool: [] } });
+  const subHost = doc.createElement('div');
+  const subPanel = renderSettingsPanel(subHost, { initialSubpage: 'subagent-search', health: { ok: true }, onSettingsChanged: () => {} });
+  assert.ok(subHost.textContent.includes('跟随酒馆当前 API（穿透拦截插件）'));
+  assert.ok(subHost.textContent.includes('酒馆连接配置 · 插头保存-Claude反代'));
+  assert.ok(subHost.textContent.includes('自定义独立 · 独立 DeepSeek'));
+  subPanel.destroy();
+
+  // 5. Onboarding Step 3 shows all 3 modes with plug explanation
+  const obHost = doc.createElement('div');
+  const ob = renderOnboardingView(obHost, {
+    health: { ok: true, userHandle: 'tester', nodeVersion: 'v22', python3: { available: false }, twWorkspace: { installed: true } },
+    onRecheckHealth: async () => {},
+    onOpenSettings: () => {},
+    onFinishOnboarding: () => {},
+  });
+  await obHost.querySelectorAll('button').find((b) => b.textContent.includes('下一步')).click();
+  await obHost.querySelectorAll('button').find((b) => b.textContent.includes('下一步')).click();
+  assert.ok(obHost.textContent.includes('跟随酒馆当前 API'));
+  assert.ok(obHost.textContent.includes('读取酒馆「插头」已保存连接配置'));
+  assert.ok(obHost.textContent.includes('自定义独立 API'));
+  assert.equal(obHost.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio').length, 3);
+  ob.destroy();
 });

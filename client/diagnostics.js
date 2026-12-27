@@ -6,6 +6,7 @@ import {
   getChatCompletionSettings,
   getMainApi,
   listPresetPromptEntries,
+  listStConnectionProfiles,
   probeStCapabilities,
 } from './st-bridge.js';
 import { getVisibleViewport } from './viewport.js';
@@ -328,12 +329,16 @@ export function createDiagnosticsCollector() {
         stProfileSummary: activeStProf
           ? {
               source: activeStProf.source || null,
-              model: activeStProf.model || null,
-              customUrlOrigin: activeStProf.customUrl ? sanitizeUrlToOrigin(activeStProf.customUrl) : null,
+              model: activeStProf.effectiveModel || activeStProf.model || null,
+              modelOverridden: Boolean(activeStProf.modelOverride),
+              apiUrlOrigin: activeStProf.apiUrl ? sanitizeUrlToOrigin(activeStProf.apiUrl) : null,
+              hasSecretRef: Boolean(activeStProf.hasSecretRef),
+              hasCustomConnection: Boolean(activeStProf.customConnection),
+              proxyName: activeStProf.proxyName || null,
               explicitParamKeys: Object.keys(pickExplicitLlmParams(activeStProf.params)),
             }
           : null,
-        stProfileCount: Array.isArray(settings.stProfiles) ? settings.stProfiles.length : 0,
+        stConnectionProfileCount: listStConnectionProfiles().profiles.length,
         customProfileSummary: activeCustom
           ? {
               model: activeCustom.model || null,

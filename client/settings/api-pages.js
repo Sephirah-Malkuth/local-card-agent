@@ -1,28 +1,28 @@
 import {
   CHANNEL_MODES,
   DEFAULT_LLM_PARAMS,
-  ST_COMPLETION_SOURCES,
   normalizeLlmParams,
   pickExplicitLlmParams,
 } from '../../shared/constants.js';
 import {
   duplicateCustomProfile,
-  duplicateStProfile,
   getActiveCustomProfile,
   getActiveStProfile,
   getProfileApiKey,
   getSettings,
+  getStProfileById,
   removeCustomProfile,
-  removeStProfile,
+  setStProfileModelOverride,
+  setStProfileParams,
   updateSettings,
   upsertCustomProfile,
-  upsertStProfile,
 } from '../storage.js';
 import {
-  fetchStChannelModels,
   getActivePresetName,
   getChatCompletionSettings,
   getMainApi,
+  hydrateStProxyPresets,
+  listStConnectionProfiles,
 } from '../st-bridge.js';
 import {
   buildParamsFoldSection,
@@ -31,28 +31,30 @@ import {
   maskOrigin,
 } from './dom-helpers.js';
 
-function getStSourceLabel(sourceVal) {
-  const found = ST_COMPLETION_SOURCES.find((s) => s.value === sourceVal);
-  return found ? found.label : (sourceVal || 'custom');
-}
-
 export function renderApiSubPage(scroll, settings, ctx) {
-  const { state, render, notifyChange, navigateTo, openStProfileEditor, openProfileEditor } = ctx;
+  const { state, render, notifyChange, navigateTo, openProfileEditor } = ctx;
   const mainApi = getMainApi();
   const oai = getChatCompletionSettings();
   const activePresetName = getActivePresetName();
-  const stProfiles = Array.isArray(settings.stProfiles) ? settings.stProfiles : [];
+  const cmInfo = listStConnectionProfiles();
+  const stProfiles = cmInfo.profiles;
   const isCustomActive = settings.channel === CHANNEL_MODES.CUSTOM;
   const isStProfileActive = settings.channel === CHANNEL_MODES.ST_PROFILE && stProfiles.length > 0;
   const isFollowStActive = !isCustomActive && !isStProfileActive;
-  const effectiveActiveStId = isStProfileActive ? (getActiveStProfile()?.id || '') : '';
+  const activeStProf = isStProfileActive ? getActiveStProfile() : null;
+  const effectiveActiveStId = activeStProf?.id || '';
   const effectiveActiveCustomId = isCustomActive ? (getActiveCustomProfile()?.id || '') : '';
+
+  if (activeStProf && state.stProfileParamsDraftId !== activeStProf.id) {
+    state.stProfileParamsDraftId = activeStProf.id;
+    state.stProfileParamsDraft = { ...normalizeLlmParams(activeStProf.params) };
+  }
 
   scroll.appendChild(makeSubHeader('API 与模型方案', {
     onBack: () => navigateTo('root'),
     rightBadge: el('span', {
       className: `lca-pill ${isCustomActive ? 'is-ok' : 'is-accent'}`,
-      textContent: isCustomActive ? '自定义独立' : (isStProfileActive ? '酒馆穿透' : '跟随酒馆'),
+      textContent: isCustomActive ? '自定义独立' : (isStProfileActive ? '酒馆连接配置' : '跟随酒馆'),
     }),
   }));
 
@@ -66,9 +68,9 @@ export function renderApiSubPage(scroll, settings, ctx) {
   // Brief 3-mode comparison callout so differences are unmistakable at a glance
   scroll.appendChild(el('div', { className: 'lca-callout is-info', style: { fontSize: '12px', lineHeight: '1.55' } }, [
     el('div', { style: { fontWeight: '600', marginBottom: '2px' }, textContent: '三种 API 模式的区别说明' }),
-    el('div', { textContent: '① 跟随酒馆当前 API（穿透双马尾等拦截插件 · 自动跟随酒馆当前来源与模型 · 免配置）' }),
-    el('div', { textContent: '② 酒馆穿透方案（穿透双马尾等拦截插件 · 独立保存多套酒馆来源/模型/反代 · 复用酒馆已存 Key · 不改酒馆全局设置）' }),
-    el('div', { textContent: '③ 自定义独立 API（不穿透双马尾等拦截插件 · 独立 Base URL + 浏览器本地 Key · 静态预设破限条目仍生效）' }),
+    el('div', { textContent: '① 跟随酒馆当前 API（自动跟随酒馆当前插头设置 · 穿透双马尾等拦截插件 · 免配置）' }),
+    el('div', { textContent: '② 酒馆穿透方案（直接拉取酒馆本体「插头 → 连接配置」已保存方案 · 穿透双马尾等拦截插件 · 复用该方案对应 Key 与地址 · 不改酒馆全局设置）' }),
+    el('div', { textContent: '③ 自定义独立 API（独立 Base URL + 浏览器本地 Key · 不穿透双马尾等拦截插件 · 静态预设破限条目仍生效）' }),
   ]));
 
   // ── Mode 1: Follow SillyTavern Current API ──
@@ -76,7 +78,7 @@ export function renderApiSubPage(scroll, settings, ctx) {
   const stOk = !mainApi || mainApi === 'openai';
   const stCard = el('div', { className: `lca-card lca-scheme-card ${isFollowStActive ? 'is-active' : ''}` });
   stCard.appendChild(el('div', { className: 'lca-card-title' }, [
-    el('span', { textContent: '跟随酒馆当前 API（自动跟随 · 穿透拦截插件）' }),
+    el('span', { textContent: '跟随酒馆当前 API（自动跟随当前插头 · 穿透拦截插件）' }),
     isFollowStActive
       ? el('span', { className: 'lca-pill is-accent', textContent: '当前启用' })
       : el('button', {
@@ -94,7 +96,7 @@ export function renderApiSubPage(scroll, settings, ctx) {
     className: `lca-callout ${stOk ? 'is-info' : 'is-warn'}`,
     textContent: stOk
       ? `当前酒馆来源：${stSource}｜预设：${activePresetName || '未命名'}。经浏览器直发酒馆接口，天然穿透双马尾等请求拦截插件与静态破限，100% 不碰主聊天。`
-      : `注意：当前酒馆主 API 为 "${mainApi}"（非 Chat Completion）。请切回 Chat Completion，或启用下方自定义独立 API 方案。`,
+      : `注意：当前酒馆主 API 为 "${mainApi}"（非 Chat Completion）。请切回 Chat Completion，或改选下方酒馆已存连接配置 / 自定义独立 API 方案。`,
   }));
 
   if (settings.stModelOverride) {
@@ -134,43 +136,48 @@ export function renderApiSubPage(scroll, settings, ctx) {
   }));
   scroll.appendChild(stCard);
 
-  // ── Mode 2: Saved ST Passthrough Profiles ──
+  // ── Mode 2: Native ST Connection Profiles (read directly from ST plug / Connection Manager) ──
   const stProfCard = el('div', { className: `lca-card lca-scheme-card ${isStProfileActive ? 'is-active' : ''}` });
   stProfCard.appendChild(el('div', { className: 'lca-card-title' }, [
-    el('span', { textContent: `酒馆穿透方案 (${stProfiles.length})` }),
+    el('span', { textContent: `酒馆穿透方案 · 读取酒馆已存连接配置 (${stProfiles.length})` }),
     el('button', {
       type: 'button',
-      className: 'lca-btn is-sm is-primary',
-      textContent: '+ 新建酒馆方案',
-      onClick: () => openStProfileEditor(null),
+      className: 'lca-btn is-sm',
+      textContent: '刷新酒馆配置',
+      onClick: async () => {
+        await hydrateStProxyPresets();
+        const latest = listStConnectionProfiles();
+        notifyChange(
+          latest.disabled
+            ? '酒馆已禁用「连接配置（Connection Manager）」扩展，请先在酒馆扩展管理启用。'
+            : `已从酒馆本体「插头 → 连接配置」刷新读取到 ${latest.profiles.length} 个可用 Chat Completion 方案。`,
+        );
+      },
     }),
   ]));
 
   stProfCard.appendChild(el('div', {
     className: 'lca-muted',
     style: { marginBottom: '10px' },
-    textContent: '（走酒馆接口 · 穿透双马尾等拦截插件 · 复用酒馆已存对应来源 API Key · 不改酒馆全局设置）可为写卡单独保存不同酒馆来源/模型/反代地址，无需来回切酒馆全局 API。',
+    textContent: '（直接读取酒馆本体「插头 → 连接配置」已保存方案 · 穿透双马尾等拦截插件 · 复用该方案在酒馆里存好的 Key 与地址 · 不改酒馆全局设置）如需新增或修改，请在酒馆顶栏「插头」里填写并保存方案后点击右上角「刷新酒馆配置」。',
   }));
 
-  if (!stOk) {
+  if (cmInfo.disabled) {
     stProfCard.appendChild(el('div', {
       className: 'lca-callout is-warn',
-      style: { marginBottom: '8px' },
-      textContent: `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），启用酒馆穿透方案前请先在酒馆切回 Chat Completion。`,
+      textContent: '酒馆当前已禁用内置「连接配置（Connection Manager）」扩展，无法读取已保存方案。请先在酒馆扩展管理中启用，再点右上角刷新。',
     }));
-  }
-
-  if (stProfiles.length === 0) {
+  } else if (stProfiles.length === 0) {
     stProfCard.appendChild(el('div', {
       className: 'lca-empty-inline',
-      textContent: '尚未保存酒馆穿透方案，点击右上角「+ 新建酒馆方案」即可指定独立来源/模型并继续穿透双马尾等拦截插件。',
+      textContent: '暂未检测到酒馆本体保存的 Chat Completion 连接配置。请先在酒馆顶栏「插头（API 连接）→ 连接配置」里填写并保存方案，保存后点击右上角「刷新酒馆配置」即可直接点选启用。',
     }));
   } else {
     const stListEl = el('div', { className: 'lca-session-list' });
-    for (const sp of stProfiles) {
+    for (const rawSp of stProfiles) {
+      const sp = getStProfileById(rawSp.id) || { ...rawSp, modelOverride: '', effectiveModel: rawSp.model || rawSp.source, params: DEFAULT_LLM_PARAMS };
       const isActive = isStProfileActive && sp.id === effectiveActiveStId;
       const paramCnt = Object.keys(pickExplicitLlmParams(sp.params)).length;
-      const isConfirmDel = state.confirmDeleteStProfileId === sp.id;
 
       stListEl.appendChild(el('div', { className: `lca-session-item ${isActive ? 'is-selected' : ''}` }, [
         el('div', { className: 'lca-session-title-row' }, [
@@ -183,10 +190,10 @@ export function renderApiSubPage(scroll, settings, ctx) {
         el('div', { className: 'lca-row', style: { margin: '4px 0 8px 0', gap: '6px' } }, [
           el('span', { className: 'lca-pill', textContent: `来源: ${sp.source}` }),
           el('span', { className: 'lca-pill', textContent: sp.model || '沿用酒馆模型' }),
+          sp.modelOverride ? el('span', { className: 'lca-pill is-ok', textContent: `本插件覆写: ${sp.modelOverride}` }) : null,
+          sp.proxyName ? el('span', { className: 'lca-pill', textContent: `代理: ${sp.proxyName}` }) : null,
           paramCnt > 0 ? el('span', { className: 'lca-pill is-accent', textContent: `参数 ${paramCnt} 项` }) : el('span', { className: 'lca-pill', textContent: '参数全默认' }),
-          sp.source === 'custom' && sp.customUrl
-            ? el('span', { className: 'lca-muted', textContent: maskOrigin(sp.customUrl) })
-            : null,
+          sp.apiUrl ? el('span', { className: 'lca-muted', textContent: maskOrigin(sp.apiUrl) }) : null,
         ]),
         el('div', { className: 'lca-row' }, [
           !isActive
@@ -199,48 +206,56 @@ export function renderApiSubPage(scroll, settings, ctx) {
                     channel: CHANNEL_MODES.ST_PROFILE,
                     activeStProfileId: sp.id,
                   });
-                  notifyChange(`已切换启用酒馆穿透方案「${sp.name}」（穿透双马尾等拦截插件，不改酒馆全局设置）。`);
+                  state.stProfileParamsDraftId = sp.id;
+                  state.stProfileParamsDraft = { ...normalizeLlmParams(sp.params) };
+                  notifyChange(`已切换启用酒馆连接配置「${sp.name}」（穿透双马尾等拦截插件，不改酒馆全局设置）。`);
                 },
               })
             : null,
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm',
-            textContent: '编辑',
-            onClick: () => openStProfileEditor(sp),
-          }),
-          el('button', {
-            type: 'button',
-            className: 'lca-btn is-sm',
-            textContent: '复制',
-            onClick: () => {
-              const copy = duplicateStProfile(sp.id);
-              if (copy) {
-                notifyChange(`已复制酒馆穿透方案为「${copy.name}」。`);
-              }
-            },
-          }),
-          el('button', {
-            type: 'button',
-            className: `lca-btn is-sm ${isConfirmDel ? 'is-danger' : ''}`,
-            textContent: isConfirmDel ? '确认删除' : '删除',
-            onClick: () => {
-              if (!isConfirmDel) {
-                state.confirmDeleteProfileId = '';
-                state.confirmDeleteStProfileId = sp.id;
-                render();
-                return;
-              }
-              removeStProfile(sp.id);
-              state.confirmDeleteStProfileId = '';
-              notifyChange(`已删除酒馆穿透方案「${sp.name}」。`);
-            },
-          }),
+          sp.modelOverride
+            ? el('button', {
+                type: 'button',
+                className: 'lca-btn is-sm',
+                textContent: '恢复方案模型',
+                onClick: () => {
+                  setStProfileModelOverride(sp.id, '');
+                  notifyChange(`已清除「${sp.name}」的局部模型覆写，恢复跟随酒馆连接配置模型。`);
+                },
+              })
+            : null,
         ]),
       ]));
     }
     stProfCard.appendChild(stListEl);
+
+    if (activeStProf) {
+      stProfCard.appendChild(buildParamsFoldSection({
+        foldId: 'st-profile-params',
+        openFolds: state.openFolds,
+        title: `当前方案「${activeStProf.name}」· 高级生成参数（仅作用于本插件，默认全留空）`,
+        draftParams: state.stProfileParamsDraft,
+        onSaveInline: (normalized) => {
+          state.stProfileParamsDraft = { ...normalized };
+          setStProfileParams(activeStProf.id, normalized);
+          notifyChange(`已保存酒馆连接配置「${activeStProf.name}」在本插件的可选生成参数（留空项绝不发送）。`);
+        },
+        onClearAll: () => {
+          state.stProfileParamsDraft = { ...DEFAULT_LLM_PARAMS };
+          setStProfileParams(activeStProf.id, { ...DEFAULT_LLM_PARAMS });
+          notifyChange(`已清空「${activeStProf.name}」的可选生成参数，恢复全默认不覆盖。`);
+        },
+      }));
+    }
   }
+
+  if (cmInfo.unsupportedCount > 0) {
+    stProfCard.appendChild(el('div', {
+      className: 'lca-muted',
+      style: { marginTop: '8px', fontSize: '12px' },
+      textContent: `注：已自动跳过酒馆中 ${cmInfo.unsupportedCount} 个非 Chat Completion（如 Text Completion 或已排除连接）的连接配置。`,
+    }));
+  }
+
   scroll.appendChild(stProfCard);
 
   // ── Mode 3: Custom Independent API Schemes Card ──
@@ -325,7 +340,6 @@ export function renderApiSubPage(scroll, settings, ctx) {
             textContent: isConfirmDel ? '确认删除' : '删除',
             onClick: () => {
               if (!isConfirmDel) {
-                state.confirmDeleteStProfileId = '';
                 state.confirmDeleteProfileId = prof.id;
                 render();
                 return;
@@ -346,312 +360,6 @@ export function renderApiSubPage(scroll, settings, ctx) {
   }
 
   scroll.appendChild(customCard);
-}
-
-export function renderStProfileEditorSubPage(scroll, ctx) {
-  const { state, render, notifyChange, navigateTo } = ctx;
-  const draft = state.stProfileEditorDraft;
-  if (!draft) {
-    navigateTo('api');
-    return;
-  }
-
-  const isEditing = Boolean(draft.id);
-  scroll.appendChild(makeSubHeader(isEditing ? `编辑酒馆穿透方案 · ${draft.name}` : '新建酒馆穿透方案', {
-    backLabel: '‹ 返回方案列表',
-    onBack: () => navigateTo('api'),
-    rightBadge: el('span', { className: 'lca-pill is-accent', textContent: '穿透拦截' }),
-  }));
-
-  if (state.statusBanner) {
-    scroll.appendChild(el('div', {
-      className: `lca-callout ${state.statusIsError ? 'is-danger' : 'is-info'}`,
-      textContent: state.statusBanner,
-    }));
-  }
-
-  scroll.appendChild(el('div', {
-    className: 'lca-callout is-info',
-    textContent: '说明：酒馆穿透方案经酒馆 Chat Completion 接口发送，天然穿透双马尾等请求拦截插件；会自动复用你在酒馆对应来源里已填好的 API Key，绝不修改酒馆全局设置。',
-  }));
-
-  const card = el('div', { className: 'lca-card' });
-
-  const nameInput = el('input', {
-    className: 'lca-input',
-    placeholder: '如：酒馆反代 Claude / 酒馆 DeepSeek / 酒馆 Gemini',
-    value: draft.name,
-    onInput: (e) => { draft.name = e.target.value; },
-  });
-
-  const sourceOptions = ST_COMPLETION_SOURCES.some((s) => s.value === draft.source)
-    ? ST_COMPLETION_SOURCES
-    : [{ value: draft.source, label: draft.source }, ...ST_COMPLETION_SOURCES];
-
-  const customUrlFieldWrap = el('div', {
-    className: 'lca-field',
-    style: { display: draft.source === 'custom' ? '' : 'none' },
-  });
-  const customUrlInput = el('input', {
-    className: 'lca-input',
-    placeholder: '留空 = 复用酒馆当前 Custom URL，或填 https://proxy.example.com/v1',
-    value: draft.customUrl,
-    onInput: (e) => { draft.customUrl = e.target.value; },
-  });
-  customUrlFieldWrap.append(
-    el('label', { textContent: '可选自定义反代地址（仅 Custom 来源生效，留空沿用酒馆 Custom URL）' }),
-    customUrlInput,
-  );
-
-  const sourceSelect = el('select', {
-    className: 'lca-select',
-    onChange: (e) => {
-      draft.source = e.target.value;
-      customUrlFieldWrap.style.display = draft.source === 'custom' ? '' : 'none';
-    },
-  }, sourceOptions.map((s) => el('option', { value: s.value, textContent: s.label })));
-  sourceSelect.value = draft.source || 'custom';
-
-  const modelInput = el('input', {
-    className: 'lca-input',
-    placeholder: '手填模型名，或点击下方「一键拉取酒馆该来源模型」点选',
-    value: draft.model,
-    onInput: (e) => { draft.model = e.target.value; },
-  });
-
-  card.appendChild(el('div', { className: 'lca-field' }, [
-    el('label', { textContent: '方案名称' }),
-    nameInput,
-  ]));
-
-  card.appendChild(el('div', { className: 'lca-field' }, [
-    el('label', { textContent: '酒馆 API 来源（自动复用酒馆已存该来源 Key）' }),
-    sourceSelect,
-  ]));
-
-  card.appendChild(customUrlFieldWrap);
-
-  const fetchStatusSlot = el('div');
-  const pickerSlot = el('div');
-
-  const renderFetchStatusAndPicker = () => {
-    fetchStatusSlot.innerHTML = '';
-    if (state.fetchModelsMsg) {
-      fetchStatusSlot.appendChild(el('div', {
-        className: `lca-callout ${state.fetchModelsErr ? 'is-warn' : 'is-info'}`,
-        textContent: state.fetchModelsMsg,
-      }));
-    }
-
-    pickerSlot.innerHTML = '';
-    if (state.fetchedModels.length === 0) return;
-
-    const pickerBox = el('div', { className: 'lca-model-picker' });
-    const modelListEl = el('div', { className: 'lca-model-list' });
-
-    const renderModelListOnly = (targetEl) => {
-      targetEl.innerHTML = '';
-      const q = state.modelSearch.trim().toLowerCase();
-      const matched = q
-        ? state.fetchedModels.filter((m) => m.id.toLowerCase().includes(q) || (m.label || '').toLowerCase().includes(q))
-        : state.fetchedModels;
-
-      if (matched.length === 0) {
-        targetEl.appendChild(el('div', { className: 'lca-muted', style: { padding: '8px' }, textContent: '无匹配模型，可直接在上框手动填写。' }));
-        return;
-      }
-
-      for (const m of matched.slice(0, 120)) {
-        const selected = draft.model.trim() === m.id;
-        targetEl.appendChild(el('button', {
-          type: 'button',
-          className: `lca-model-option ${selected ? 'is-selected' : ''}`,
-          onClick: () => {
-            draft.model = m.id;
-            modelInput.value = m.id;
-            if (!draft.name.trim()) {
-              draft.name = `${getStSourceLabel(draft.source).split(' ')[0]} · ${m.id}`.slice(0, 48);
-              nameInput.value = draft.name;
-            }
-            renderModelListOnly(targetEl);
-          },
-        }, [
-          el('span', { className: 'lca-model-id', textContent: m.label || m.id }),
-          selected ? el('span', { className: 'lca-pill is-ok', textContent: '已选' }) : null,
-        ]));
-      }
-    };
-
-    const searchInput = el('input', {
-      className: 'lca-input',
-      placeholder: `搜索筛选模型（共 ${state.fetchedModels.length} 个）...`,
-      value: state.modelSearch,
-      onInput: (e) => {
-        state.modelSearch = e.target.value;
-        renderModelListOnly(modelListEl);
-      },
-    });
-
-    renderModelListOnly(modelListEl);
-    pickerBox.append(searchInput, modelListEl);
-    pickerSlot.appendChild(pickerBox);
-  };
-
-  const fetchBtn = el('button', {
-    type: 'button',
-    className: 'lca-btn is-sm',
-    disabled: state.fetchingModels,
-    textContent: state.fetchingModels ? '拉取中...' : '一键拉取酒馆该来源模型',
-    onClick: async () => {
-      state.fetchingModels = true;
-      state.fetchModelsMsg = '';
-      state.fetchModelsErr = false;
-      state.activeFetchCtrl?.abort('REPLACED');
-      const ctrl = new AbortController();
-      state.activeFetchCtrl = ctrl;
-      fetchBtn.disabled = true;
-      fetchBtn.textContent = '拉取中...';
-      renderFetchStatusAndPicker();
-      try {
-        const resp = await fetchStChannelModels({
-          sourceOverride: draft.source,
-          customUrlOverride: draft.source === 'custom' ? draft.customUrl.trim() : '',
-          signal: ctrl.signal,
-        });
-        if (state.destroyed || state.activeFetchCtrl !== ctrl) return;
-        state.fetchedModels = Array.isArray(resp?.models) ? resp.models : [];
-        if (resp?.warning && state.fetchedModels.length === 0) {
-          state.fetchModelsMsg = resp.warning;
-          state.fetchModelsErr = true;
-        } else if (state.fetchedModels.length === 0) {
-          state.fetchModelsMsg = `酒馆来源「${draft.source}」未返回模型列表（请确认已在酒馆填入对应来源 Key），也可直接在上方手动输入模型名。`;
-          state.fetchModelsErr = true;
-        } else {
-          state.fetchModelsMsg = `已获取 ${state.fetchedModels.length} 个模型（来源：${draft.source}），可在下方点选或继续在上方手填。`;
-          state.fetchModelsErr = Boolean(resp?.warning);
-        }
-      } catch (err) {
-        if (state.destroyed || state.activeFetchCtrl !== ctrl || err?.name === 'AbortError') return;
-        state.fetchModelsMsg = `${err?.message || '拉取酒馆模型列表失败'}（可继续在上方手动输入模型名）`;
-        state.fetchModelsErr = true;
-      } finally {
-        if (state.activeFetchCtrl === ctrl) {
-          state.activeFetchCtrl = null;
-          state.fetchingModels = false;
-          if (!state.destroyed && state.subPage === 'st-profile-editor') {
-            fetchBtn.disabled = false;
-            fetchBtn.textContent = '一键拉取酒馆该来源模型';
-            renderFetchStatusAndPicker();
-          }
-        }
-      }
-    },
-  });
-
-  card.appendChild(el('div', { className: 'lca-field' }, [
-    el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '4px' } }, [
-      el('label', { style: { marginBottom: '0' }, textContent: '模型名 (model)' }),
-      fetchBtn,
-    ]),
-    modelInput,
-  ]));
-
-  renderFetchStatusAndPicker();
-  card.append(fetchStatusSlot, pickerSlot);
-
-  card.appendChild(buildParamsFoldSection({
-    foldId: 'st-editor-params',
-    openFolds: state.openFolds,
-    title: '高级生成参数（默认全留空，不覆盖酒馆/上游）',
-    draftParams: draft.params,
-    onClearAll: () => {
-      draft.params = { ...DEFAULT_LLM_PARAMS };
-      render();
-    },
-  }));
-
-  const saveStProfile = ({ activate }) => {
-    const source = String(draft.source || '').trim();
-    const model = String(draft.model || '').trim();
-    const customUrl = source === 'custom' ? String(draft.customUrl || '').trim() : '';
-
-    if (!source) {
-      state.statusBanner = '请选择酒馆 API 来源。';
-      state.statusIsError = true;
-      render();
-      return;
-    }
-    if (!model) {
-      state.statusBanner = '请填写模型名，或点击「一键拉取酒馆该来源模型」后点选。';
-      state.statusIsError = true;
-      render();
-      return;
-    }
-    if (customUrl) {
-      try {
-        const parsed = new URL(customUrl);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          throw new Error('bad protocol');
-        }
-      } catch {
-        state.statusBanner = '自定义反代地址格式无效，必须以 http:// 或 https:// 开头（或留空沿用酒馆当前 Custom URL）。';
-        state.statusIsError = true;
-        render();
-        return;
-      }
-    }
-
-    const saved = upsertStProfile({
-      id: draft.id || undefined,
-      name: draft.name.trim() || `${source} · ${model}`.slice(0, 48),
-      source,
-      model,
-      customUrl,
-      fetchedModelsCache: state.fetchedModels.map((m) => m.id),
-      params: normalizeLlmParams(draft.params),
-    });
-    if (activate) {
-      updateSettings({
-        channel: CHANNEL_MODES.ST_PROFILE,
-        activeStProfileId: saved.id,
-      });
-    }
-    state.stProfileEditorDraft = null;
-    state.subPage = 'api';
-    notifyChange(
-      activate
-        ? `已保存并启用酒馆穿透方案「${saved.name}」（穿透双马尾等拦截插件，复用酒馆已存 Key）。`
-        : `已保存酒馆穿透方案「${saved.name}」。`,
-      false,
-      { resetScroll: true },
-    );
-  };
-
-  card.appendChild(el('div', { className: 'lca-row', style: { marginTop: '12px' } }, [
-    el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm is-primary',
-      textContent: '保存并启用',
-      onClick: () => saveStProfile({ activate: true }),
-    }),
-    el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm',
-      textContent: '仅保存',
-      onClick: () => saveStProfile({ activate: false }),
-    }),
-    el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm',
-      textContent: '取消',
-      onClick: () => {
-        state.stProfileEditorDraft = null;
-        navigateTo('api');
-      },
-    }),
-  ]));
-
-  scroll.appendChild(card);
 }
 
 export function renderApiEditorSubPage(scroll, ctx) {
@@ -677,7 +385,7 @@ export function renderApiEditorSubPage(scroll, ctx) {
 
   scroll.appendChild(el('div', {
     className: 'lca-callout is-info',
-    textContent: '说明：自定义独立 API 直接转发至你填写的 Base URL（Key 仅存浏览器本地），不会穿透双马尾等请求拦截插件；如需穿透请返回使用「酒馆穿透方案」。已勾选的静态预设破限条目仍会正常生效。',
+    textContent: '说明：自定义独立 API 直接转发至你填写的 Base URL（Key 仅存浏览器本地），不会穿透双马尾等请求拦截插件；如需穿透请先在酒馆顶栏「插头 → 连接配置」保存方案，再返回使用「酒馆穿透方案」。已勾选的静态预设破限条目仍会正常生效。',
   }));
 
   const card = el('div', { className: 'lca-card' });

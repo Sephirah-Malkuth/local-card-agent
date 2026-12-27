@@ -20,7 +20,7 @@ import { createIdeView } from './ide-view.js';
 import { createLlmDispatcher } from './llm-dispatcher.js';
 import { renderOnboardingView } from './onboarding.js';
 import { renderSettingsPanel } from './settings-panel.js';
-import { getMainApi } from './st-bridge.js';
+import { getMainApi, hydrateStProxyPresets, listStConnectionProfiles } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
   getActiveCustomProfile,
@@ -70,6 +70,7 @@ export function createWorkbench() {
   const diagnostics = createDiagnosticsCollector();
   diagnostics.attachGlobalErrorListeners();
   apiClient.setApiDiagnosticsSink(diagnostics);
+  hydrateStProxyPresets().catch(() => {});
 
   // Zero-idle-cost on-demand frontend inspector (only 2 passive error listeners at idle; 0 DOM scan)
   const frontendInspector = createFrontendInspector();
@@ -285,21 +286,21 @@ export function createWorkbench() {
     head.append(statusLabel, statusDot);
     envPopover.appendChild(head);
 
-    if (stMainApiUnsupported && settings.channel !== CHANNEL_MODES.CUSTOM) {
-      const warn = document.createElement('div');
-      warn.className = 'lca-callout is-warn';
-      warn.style.margin = '4px 6px 6px';
-      warn.style.fontSize = '12px';
-      warn.textContent = `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），跟随酒馆与酒馆穿透方案均不可用，请选下方自定义独立方案或点管理去配置。`;
-      envPopover.appendChild(warn);
-    }
-
-    const stProfiles = Array.isArray(settings.stProfiles) ? settings.stProfiles : [];
+    const stProfiles = listStConnectionProfiles().profiles;
     const customProfiles = Array.isArray(settings.customProfiles) ? settings.customProfiles : [];
     const isStProfileMode = settings.channel === CHANNEL_MODES.ST_PROFILE && stProfiles.length > 0;
     const isFollowStMode = settings.channel !== CHANNEL_MODES.CUSTOM && !isStProfileMode;
     const activeStProfId = isStProfileMode ? (getActiveStProfile()?.id || '') : '';
     const activeCustomProfId = settings.channel === CHANNEL_MODES.CUSTOM ? (getActiveCustomProfile()?.id || '') : '';
+
+    if (stMainApiUnsupported && isFollowStMode) {
+      const warn = document.createElement('div');
+      warn.className = 'lca-callout is-warn';
+      warn.style.margin = '4px 6px 6px';
+      warn.style.fontSize = '12px';
+      warn.textContent = `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），跟随酒馆模式不可用，请选下方已保存的酒馆连接配置或自定义独立方案。`;
+      envPopover.appendChild(warn);
+    }
 
     const schemes = [
       {
@@ -307,7 +308,7 @@ export function createWorkbench() {
         name: stMainApiUnsupported ? `跟随酒馆当前 API（${mainApi} 不兼容）` : '跟随酒馆当前 API',
         sub: stMainApiUnsupported
           ? '需要酒馆主 API 为 Chat Completion (openai)'
-          : '复用酒馆当前设置 · 穿透双马尾等拦截插件',
+          : '复用酒馆当前插头 · 穿透双马尾等拦截插件',
         active: isFollowStMode,
         onSelect: () => {
           updateSettings({ channel: CHANNEL_MODES.ST });
@@ -318,8 +319,8 @@ export function createWorkbench() {
       },
       ...stProfiles.map((sp) => ({
         id: sp.id,
-        name: sp.name || '酒馆穿透方案',
-        sub: `酒馆穿透 (${sp.source} · ${sp.model || '默认'}) · 穿透拦截插件`,
+        name: sp.name || '酒馆连接配置',
+        sub: `酒馆插头配置 (${sp.source} · ${sp.model || '默认'}) · 穿透拦截插件`,
         active: isStProfileMode && activeStProfId === sp.id,
         onSelect: () => {
           updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: sp.id });
@@ -547,7 +548,7 @@ export function createWorkbench() {
     envPillBtn.title = scheme.isCustom
       ? `当前：自定义独立 API · ${scheme.name}（不穿透拦截插件 · 点击切换方案）`
       : (scheme.isStProfile
-        ? `当前：酒馆穿透方案 · ${scheme.name}（穿透双马尾等拦截插件 · 点击切换方案）`
+        ? `当前：酒馆连接配置 · ${scheme.name}（来自酒馆插头 · 穿透双马尾等拦截插件 · 点击切换方案）`
         : '当前：跟随酒馆当前 API（穿透双马尾等拦截插件 · 点击切换方案）');
     modeBtn.innerHTML = WINDOW_ICONS[winMode] || ICON_MARKUP.windowMode;
     modeBtn.title = `当前窗口形态：${winLabel}（点击切换全屏 / 抽屉 / 浮窗）`;

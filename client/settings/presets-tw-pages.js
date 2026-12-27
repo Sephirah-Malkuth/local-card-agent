@@ -33,7 +33,7 @@ export function renderPresetsSubPage(scroll, settings, ctx) {
   card.appendChild(el('div', {
     className: 'lca-muted',
     style: { marginBottom: '10px' },
-    textContent: '兼容说明：双马尾等请求拦截类破限 / 上下文接管插件在「跟随酒馆当前 API」或「酒馆穿透方案」下会自动穿透生效（无需在此勾选）；「自定义独立 API」不经过酒馆拦截链路，但此处勾选的静态预设破限条目仍会正常生效。',
+    textContent: '兼容说明：双马尾等请求拦截类破限 / 上下文接管插件在「跟随酒馆当前 API」或「酒馆穿透方案（读取酒馆连接配置）」下会自动穿透生效（无需在此勾选）；「自定义独立 API」不经过酒馆拦截链路，但此处勾选的静态预设破限条目仍会正常生效。',
   }));
 
   const listHost = el('div');

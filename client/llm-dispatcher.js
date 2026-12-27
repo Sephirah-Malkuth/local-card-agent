@@ -552,19 +552,19 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
           });
         } else if (channel === CHANNEL_MODES.ST_PROFILE) {
           if (!stProfile || !stProfile.source) {
-            throw new Error('请先在设置面板中配置并启用至少一个「酒馆穿透方案」，或切回「跟随酒馆当前 API」。');
+            throw new Error('未找到所选的酒馆连接配置（可能已在酒馆「插头」中被删除），请在设置中重新选择或切回「跟随酒馆当前 API」。');
           }
-          // ST passthrough profile: still dispatches through window.fetch('/api/backends/chat-completions/generate')
-          // so browser-level jailbreak/interception extensions naturally intercept it while reusing ST's stored keys.
+          // Native ST Connection Profile passthrough: dispatches through window.fetch('/api/backends/chat-completions/generate')
+          // with that profile's own secret_id / custom_auth / api-url / proxy preset, passing through 双马尾 interceptors
+          // while NEVER mutating SillyTavern's global connection settings.
           const stOverrides = {
             ...(stProfile.params && typeof stProfile.params === 'object' ? stProfile.params : {}),
-            stSourceOverride: stProfile.source,
-            ...(stProfile.model ? { stModelOverride: stProfile.model } : {}),
-            ...(stProfile.customUrl ? { stCustomUrlOverride: stProfile.customUrl } : {}),
+            ...(stProfile.modelOverride ? { stModelOverride: stProfile.modelOverride } : {}),
+            connectionProfile: stProfile,
           };
           requestedReasoningEffort = pickExplicitLlmParams(stOverrides).reasoningEffort || '';
           const payload = buildStGeneratePayload(messages, stOverrides);
-          requestedModel = String(payload.model || stProfile.model || stProfile.source || '');
+          requestedModel = String(payload.model || stProfile.effectiveModel || stProfile.model || stProfile.source || '');
           requestedIncludeReasoning = typeof payload.include_reasoning === 'boolean'
             ? payload.include_reasoning
             : undefined;
