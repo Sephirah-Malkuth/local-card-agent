@@ -11,7 +11,7 @@
 - **当前版本**：`0.4.0`（`manifest.json` 与 `shared/constants.js` 一致）
 - **作者**：`AnomTokyo`
 - **本地工作区根目录**：`/root/workspace/基于TW的酒馆内Agent写卡插件/`
-- **GitHub 公开仓库**：`https://github.com/Sephirah-Malkuth/local-card-agent`（`origin` 已绑定，`main` 分支；**推送前先由用户确认**）
+- **GitHub 公开仓库**：`https://github.com/Sephirah-Malkuth/local-card-agent`（`origin` 已绑定，`main` 分支，已同步 `5ebcf55`；**推送前先由用户确认**）
 - **本地推送说明（仅本地存在、已被 `.gitignore` 严格排除）**：`GIT_LOCAL.md`（**严禁取消忽略或提交进 Git 仓库**）
 - **开源协议**：**PolyForm Noncommercial License 1.0.0**（[LICENSE](./LICENSE) 已收录 SPDX 官方全文，与官方 `LiarMTTT/TavernWeave` 同款标准非商业开源许可）
 - **只读参考工作区**：`/root/workspace/TW写卡/`（全程严格只读，零改动）
@@ -118,7 +118,7 @@
 
 ### 逐模块验收状态（本地全链路模拟已闭环 vs 剩余极少数真机肉眼项）
 
-> 标注说明：**[本地模拟+源码对照已验]** 表示已对照 SillyTavern `v1.20.1` / 官方 TavernWeave `v3.3.2` 源码，并通过真实 Node HTTP 路由 + 屏蔽 `python3` 子进程 + 离线 102 项自动化测试闭环验证；未勾选 `[ ]` 为仍需在真实手机/桌面浏览器中肉眼确认视觉或第三方宿主交互的最小清单。
+> 标注说明：**[本地模拟+源码对照已验]** 表示已对照 SillyTavern `v1.20.1` / 官方 TavernWeave `v3.3.2` 源码，并通过真实 Node HTTP 路由 + 屏蔽 `python3` 子进程 + 离线 103 项自动化测试闭环验证；未勾选 `[ ]` 为仍需在真实手机/桌面浏览器中肉眼确认视觉或第三方宿主交互的最小清单。
 
 - [x] **A. 后端健康与纯 Node 兜底** *(本地模拟+源码对照已验：无 `python3` 隔离环境 `/health` 返回 `python3.available=false`、`nodePngFallbackAvailable=true`，`run_tw_card check` 自动降级 `engine: "node-fallback"` 零报错)*
 - [x] **B. 官方 TW 纯 JS 拉取与双轨更新（Phase 2 + 4）** *(本地模拟+源码对照已验：直连真实 GitHub `LiarMTTT/TavernWeave` `v3.3.2` 实测通过)*：
@@ -131,12 +131,12 @@
   - [x] **原地热回写零副本 + 409 冲突三选一 + 检查点时光机**：真实 HTTP 实测无 `角色A (1)` 副本、外部世界书 4 空格格式与 ST `src/endpoints/worldinfo.js` 字节对齐零 409 漂移、409 三选一（①/②/③）全部跑通、检查点还原与永久原卡还原通过；ST `v1.20.1` `refreshStCachesAfterApply` 已对齐 `worldInfoCache` 刷新与 `CHARACTER_EDITED`/`WORLDINFO_UPDATED` 签名；
   - [ ] **真机肉眼终验 C-UI**：在真实 SillyTavern `v1.20.1` 页面确认原地热回写后关闭插件抽屉、无需 F5 立即在聊天/世界书编辑器中看到最新修改，并确认「导出 PNG」拖入酒馆原生导入正常。
 - [x] **D. 按需前端体检 + `@` 菜单 + 多模型子代理池 + 可选搜索（Phase 3）** *(自动化单测与数字模拟已验)*：
-  - [x] 静态红线审计确认零 `MutationObserver`、零平时 DOM 扫描；`@` 5 项只读引用、子代理深度 1 / ST 串行防死锁 / `AbortController` 级联中止、`web_search` 默认关闭零暴露与 `authMode` 单通道脱敏代理均经 102 项自动化测试覆盖；
+  - [x] 静态红线审计确认零 `MutationObserver`、零平时 DOM 扫描；`@` 5 项只读引用、子代理深度 1 / ST 串行防死锁 / `AbortController` 级联中止、`web_search` 默认关闭零暴露与 `authMode` 单通道脱敏代理均经 103 项自动化测试覆盖；
   - [ ] **真机肉眼终验 D-LIVE**：在真实酒馆中验证 ST 通道下 Claude / Gemini / DeepSeek 开启底部思考档位后（`include_reasoning: true` 补齐修复）真实思考流返回正常，以及挂载双马尾等 `window.fetch` 拦截插件时的真实穿透效果。
 - [ ] **E. 纯对话 ↔ IDE 双视图 & 360px 移动端真机视觉终验（Phase 4 + P2-8）**：
   - [x] 已完成 `style.css` `z-index` 层级修复（`10010`/`10011` 压过 ST `9999`/`10000`）+ ST 宿主全局标签样式隔离 + 360px 窄屏静态布局体检与修复；
   - [ ] **真机肉眼终验 E-UI**：在真实手机（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏（≥860px）确认：① 工作台打开时不被 ST `.swipe_left`/悬浮按钮穿模遮挡且不遮挡 ST 29999 顶层模态；② 360px 浅色/深色双主题零横向滚动条、底栏 6 控件单行不裁切、软键盘抬升贴合输入盒；③ 手机端 IDE 4 标签切换与宽屏三栏 IDE 交互流畅。
-- [x] **F. 排错诊断与防误伤卸载** *(自动化单测与红线审计已验：永久脱敏零密钥/零正文泄漏，`scripts/uninstall.mjs --dry-run` 与全量卸载路径精确无误伤)*。
+- [x] **F. 排错诊断与防误伤卸载** *(自动化单测与红线审计已验：已补强 `api-client` 全路由故障入包 + LLM 思考/流长度/SSE 骨架/SSRF 策略元数据，永久脱敏零密钥/零正文泄漏，`scripts/uninstall.mjs --dry-run` 与全量卸载路径精确无误伤)*。
 
 ---
 
