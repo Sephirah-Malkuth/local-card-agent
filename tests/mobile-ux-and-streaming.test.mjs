@@ -1119,3 +1119,49 @@ test('Card Library and Home views provide confirmed project deletion with Escape
   assert.equal(getSettings().activeWorkspaceId, DEFAULT_WORKSPACE_ID);
   homeView.destroy();
 });
+
+test('User-facing client UI copy never leaks internal design-doc jargon (e.g. 方案1A / 轨道1 / 导出1 / 起点1 / AGY / Antigravity)', async () => {
+  const uiFiles = [
+    'client/workbench.js',
+    'client/home-view.js',
+    'client/chat-view.js',
+    'client/card-library-view.js',
+    'client/diff-view.js',
+    'client/ide-view.js',
+    'client/onboarding.js',
+    'client/entries.js',
+    'client/settings-panel.js',
+    'client/settings/dom-helpers.js',
+    'client/settings/api-pages.js',
+    'client/settings/presets-tw-pages.js',
+    'client/settings/subagent-search-page.js',
+    'client/settings/agent-ui-storage-pages.js',
+  ];
+  const forbiddenUiPatterns = [
+    /方案\s*1A/i,
+    /导出\s*[12]\s*·/,
+    /起点\s*[12]\s*·/,
+    /轨道\s*[12]/,
+    /双导出彻底分家/,
+    /层级收纳/,
+    /Antigravity/,
+    /AGY\s*左侧/,
+    /安全沙箱红线/,
+    /Mobile-First/,
+    /纯血/,
+  ];
+
+  for (const rel of uiFiles) {
+    const raw = await fs.readFile(path.join(REPO_ROOT, rel), 'utf8');
+    // Strip JS comments so code comments don't trigger false positives; only inspect live runtime strings
+    const noComments = raw
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^\s*\/\/.*$/gm, '');
+    for (const re of forbiddenUiPatterns) {
+      assert.ok(
+        !re.test(noComments),
+        `Internal design-doc jargon ${re} leaked into user-facing UI file ${rel}`,
+      );
+    }
+  }
+});

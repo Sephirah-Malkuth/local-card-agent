@@ -1209,7 +1209,7 @@ test('SIMULATION 3: UI state machine (onboarding async destroy guard & XSS, Home
   // Navigate back to root -> TW subpage: verify Track 2 `stagingAvailable` apply button renders inside Settings
   const backBtn = pane.querySelector('.lca-subpage-bar').querySelector('button');
   await backBtn.click();
-  const twMenuBtn = pane.querySelectorAll('button').find((b) => b.textContent.includes('TW 官方工作区'));
+  const twMenuBtn = pane.querySelectorAll('button').find((b) => b.textContent.includes('TavernWeave 写卡规则库'));
   assert.ok(twMenuBtn, 'TW official update entry must live in Settings');
   await twMenuBtn.click();
   assert.ok(

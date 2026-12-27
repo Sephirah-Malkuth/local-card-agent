@@ -169,7 +169,7 @@ export function renderTwSubPage(scroll, settings, ctx) {
   const pyOk = Boolean(h?.python3?.available);
   const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
 
-  scroll.appendChild(makeSubHeader('TW 官方工作区与双轨更新', {
+  scroll.appendChild(makeSubHeader('TavernWeave 写卡规则库', {
     onBack: () => navigateTo('root'),
     rightBadge: el('span', {
       className: `lca-pill ${twInstalled ? 'is-ok' : 'is-warn'}`,
@@ -205,7 +205,7 @@ export function renderTwSubPage(scroll, settings, ctx) {
         disabled: !connected || state.twBusy || !apiClient?.directUpdateTw,
         textContent: state.twBusy
           ? '正在直连官方拉取...'
-          : (twInstalled ? '轨道 1 · 直接拉取更新（0 Token）' : '一键拉取官方 TW（0 Token）'),
+          : (twInstalled ? '直接拉取更新（免费 · 0 Token）' : '一键拉取官方规则库（0 Token）'),
         onClick: async () => {
           state.twBusy = true;
           state.twActionMsg = '';
@@ -236,7 +236,7 @@ export function renderTwSubPage(scroll, settings, ctx) {
         type: 'button',
         className: 'lca-btn is-sm',
         disabled: !connected || state.twBusy || !apiClient?.stageSmartUpdateTw,
-        textContent: '轨道 2 · Agent 智能更新（耗 Token）',
+        textContent: 'Agent 智能迁移更新（耗 Token）',
         onClick: () => {
           state.showSmartConfirmModal = true;
           render();
@@ -325,7 +325,7 @@ export function renderTwSubPage(scroll, settings, ctx) {
     el('div', {
       className: 'lca-muted',
       textContent:
-        '直连官方 LiarMTTT/TavernWeave（PolyForm Noncommercial License 1.0.0），零内嵌原文件，绝不触碰 cards/ 与 .sessions/。轨道 1 默认 0 Token 含备份与自检自动回滚；Termux 如需完整 Python tw_card.py 可选运行 pkg install python。',
+        '直连官方 LiarMTTT/TavernWeave（PolyForm Noncommercial License 1.0.0），绝不触碰你的角色卡源码与对话记录。常规更新推荐使用免费的直接拉取（含自动备份与自检回滚）；Termux 如需运行 Python 版 tw_card.py 可选安装 python。',
     }),
   ]);
   scroll.appendChild(twCard);
@@ -334,13 +334,13 @@ export function renderTwSubPage(scroll, settings, ctx) {
     const overlay = el('div', { className: 'lca-confirm-modal' }, [
       el('div', { className: 'lca-confirm-dialog' }, [
         el('div', { className: 'lca-card-title' }, [
-          el('span', { textContent: '确认启动 · TW Agent 智能更新' }),
+          el('span', { textContent: '确认启动 · Agent 智能迁移更新' }),
           el('span', { className: 'lca-pill is-warn', textContent: '会消耗 Token' }),
         ]),
         el('div', {
           className: 'lca-callout is-warn',
           textContent:
-            '醒目提醒：轨道 2「Agent 智能更新」会将官方新版 TW 拉取到隔离暂存目录，并允许你发起独立一次性 Agent 迁移会话，该过程会消耗你当前已配置 API 的 Token。日常常规更新推荐使用免费的「轨道 1 · 0 Token 直接拉取」。',
+            '提醒：「Agent 智能迁移更新」会将官方新版规则库拉取到隔离暂存目录，并允许你发起独立一次性 Agent 迁移会话，该过程会消耗你当前已配置 API 的 Token。日常常规更新推荐使用免费的「直接拉取更新（0 Token）」。',
         }),
         el('div', { className: 'lca-row', style: { justifyContent: 'flex-end', marginTop: '12px' } }, [
           el('button', {

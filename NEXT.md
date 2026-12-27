@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收，以及手机真机首轮实测反馈（输入框深浅主题隔离、真正缩小浮窗、实时流式思考/工具流动/粘滞跟底、运行态流畅度优化与工作区切换 404 消除）专项修复均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **113 / 113（20 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收，以及手机真机首轮实测反馈（输入框深浅主题隔离、真正缩小浮窗、实时流式思考/工具流动/粘滞跟底、运行态流畅度优化与工作区切换 404 消除）专项修复均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **114 / 114（20 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
 
 ---
 
@@ -64,7 +64,8 @@
       - 根治“等待中看不到更新、关掉重开才看到完整对话”双根因：① 修复先改 DOM 撑高再测 `isNearBottom()` 导致假流式/大块输出永久丢跟底的缺陷，改为**DOM 变更前采样 `sampleShouldFollowBeforeMutation()` + `lastKnownScrollTop` 比对**，既保证内容暴涨丝滑跟底又严格尊重用户手动上滑；② 修复 `workbench.open()` 再次打开时把正在运行或已完成的 `chat`/`ide` 视图强行踢回 `home` 并销毁 `chatViewInstance` 的问题，改为保留已挂载视图并通知 `onWorkbenchReopened()`；
       - 完整接入 `onReasoningDelta`（原生 `reasoning_content`/`reasoning`/`thinking`/`thought`、数组型 `content[].thought` 与 Anthropic `thinking` 块）及工具块外层 `<think>`/`<thinking>`/`<thought>` 标签提取，实时渲染可折叠思考流卡片（流式纯 `textContent` 更新零 `morphdom`）并随 `meta.reasoning` 持久化到会话历史；
       - 新增每轮轻量脉动阶段状态条（`.lca-live-status`，含 `1s` 单文本节点耗时跳动，消除假流式长等待死寂感），流式解析 `<<<LCA_TOOL_CALL>>>` 实时显示目标工具名/路径与字数增长，每步工具调用流动记录实时渲染并保留；
-    - **移动端运行态流畅度优化、退出会话圆环归零 & 跨工作区 404 消除（`client/viewport.js` + `client/chat/message-renderer.js` + `client/context-meter.js` + `client/home-view.js` + `client/chat-view.js` + `client/storage.js` + `style.css`）**：`viewport.js` 缓存视口值并 `rAF` 合帧消除 `visualViewport.scroll` 高频回流；全屏模式移除 56px GPU 大阴影、滚动区启用 `contain: layout style`；`renderSafeMarkdownHtml` 新增 80 条 LRU 缓存与 `updateBubbleContentIncremental` 去重；`context-meter.js` 缓存 `buildBaseSystemPrompt` Token 估算，并新增 `hasActiveSession` 区分「已退出会话 / 首页」与「会话内」，退出会话回到首页时环形指示器与进度条严格归零（仅在首页输入草稿/加附件时按待发量递增，系统/预设基底仅作参考明细）；手机窄屏跳过重建不可见桌面侧栏；`storage.js` 切换 `activeWorkspaceId` 时自动清空过期 `activeSessionId` 消除 `SESSION_NOT_FOUND` 404 诊断噪音；新增 `tests/mobile-ux-and-streaming.test.mjs`（全仓 **113 / 113** 全绿）。
+    - **UI 文案去内部黑话净化（`client/settings-panel.js` + `client/settings/*.js` + `client/card-library-view.js` + `client/onboarding.js` + `client/entries.js`）**：全面清理用户界面中残留的内部设计文档术语（`方案 1A`、`导出 1`/`导出 2`、`起点 1`/`起点 2`、`轨道 1`/`轨道 2`、`层级收纳`、`双导出彻底分家`、`Antigravity`/`AGY`、`安全沙箱红线`、`纯血`、`Mobile-First` 等），统一改写为自然直观的产品文案，并补充自动化防泄漏单测门禁；
+    - **移动端运行态流畅度优化、退出会话圆环归零 & 跨工作区 404 消除（`client/viewport.js` + `client/chat/message-renderer.js` + `client/context-meter.js` + `client/home-view.js` + `client/chat-view.js` + `client/storage.js` + `style.css`）**：`viewport.js` 缓存视口值并 `rAF` 合帧消除 `visualViewport.scroll` 高频回流；全屏模式移除 56px GPU 大阴影、滚动区启用 `contain: layout style`；`renderSafeMarkdownHtml` 新增 80 条 LRU 缓存与 `updateBubbleContentIncremental` 去重；`context-meter.js` 缓存 `buildBaseSystemPrompt` Token 估算，并新增 `hasActiveSession` 区分「已退出会话 / 首页」与「会话内」，退出会话回到首页时环形指示器与进度条严格归零（仅在首页输入草稿/加附件时按待发量递增，系统/预设基底仅作参考明细）；手机窄屏跳过重建不可见桌面侧栏；`storage.js` 切换 `activeWorkspaceId` 时自动清空过期 `activeSessionId` 消除 `SESSION_NOT_FOUND` 404 诊断噪音；新增 `tests/mobile-ux-and-streaming.test.mjs`（全仓 **114 / 114** 全绿）。
 
 ---
 
@@ -113,7 +114,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（`bearer`/`x-api-key`/`body` 单通道鉴权、SSRF `safeFetch` 防护、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘与 `.sessions/*.archive.*.json` 归档压缩、SSRF 防护自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用（支持只读 `--check` 诊断与 `--disable`）与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` + `.github/workflows/test.yml` | **20 套 `node:test` 自动化测试（113 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、手机端输入框隔离/缩小浮窗/实时思考流/工具流动/粘滞跟底与重开保活、ST `v1.20.1` `include_reasoning`/跨源契约/`worldInfoCache` 刷新/4 空格对齐与 `z-index`/360px CSS 防护、排错诊断包全链路故障采集与永久脱敏、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
+| `tests/*.test.mjs` + `.github/workflows/test.yml` | **20 套 `node:test` 自动化测试（114 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、手机端输入框隔离/缩小浮窗/实时思考流/工具流动/粘滞跟底与重开保活、ST `v1.20.1` `include_reasoning`/跨源契约/`worldInfoCache` 刷新/4 空格对齐与 `z-index`/360px CSS 防护、排错诊断包全链路故障采集与永久脱敏、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
 
 ---
 

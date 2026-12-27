@@ -403,7 +403,7 @@ export function createCardLibraryView(container, {
     } else if (activePanel === 'import') {
       const importCard = el('div', { className: 'lca-card' });
       importCard.appendChild(el('div', { className: 'lca-card-title' }, [
-        el('span', { textContent: '起点 1 · 从酒馆已有角色卡入库' }),
+        el('span', { textContent: '从酒馆已有角色卡入库' }),
         el('span', { className: 'lca-pill is-ok', textContent: '纯 Node PNG 支持' }),
       ]));
       importCard.appendChild(el('div', {
@@ -488,7 +488,7 @@ export function createCardLibraryView(container, {
     } else if (activePanel === 'blank') {
       const blankCard = el('div', { className: 'lca-card' });
       blankCard.appendChild(el('div', { className: 'lca-card-title' }, [
-        el('span', { textContent: '起点 2 · 从零新建空白角色卡' }),
+        el('span', { textContent: '从零新建空白角色卡' }),
         el('span', { className: 'lca-pill is-accent', textContent: '标准 CCV3 骨架' }),
       ]));
       blankCard.appendChild(el('div', {
@@ -704,9 +704,9 @@ export function createCardLibraryView(container, {
       }
       frag.appendChild(listCard);
 
-      // Scheme 1A locked read-only path footer
+      // Per-user isolated read-only path footer
       frag.appendChild(el('div', { className: 'lca-card' }, [
-        el('div', { className: 'lca-muted', textContent: '方案 1A 隔离存储目录（只读锁定，多用户零越权）：' }),
+        el('div', { className: 'lca-muted', textContent: '工作区隔离存储目录（按当前酒馆账号隔离，只读展示）：' }),
         el('div', { className: 'lca-code-box', textContent: `${storagePath}/cards/` }),
       ]));
     }

@@ -1,6 +1,7 @@
 import {
   DEFAULT_LIMITS,
   PERMISSION_MODES,
+  PLUGIN_VERSION,
   SUBAGENT_MODES,
   THEME_MODES,
   WEB_SEARCH_AUTH_MODES,
@@ -172,7 +173,7 @@ export function renderSettingsPanel(container, {
     scroll.appendChild(makeSubHeader('插件设置', {
       backLabel: '返回首页',
       onBack: handleBackExit,
-      rightBadge: el('span', { className: 'lca-pill', textContent: '层级收纳' }),
+      rightBadge: el('span', { className: 'lca-pill', textContent: `v${PLUGIN_VERSION}` }),
     }));
 
     if (state.statusBanner) {
@@ -210,10 +211,10 @@ export function renderSettingsPanel(container, {
       {
         id: 'tw',
         icon: 'rocket',
-        title: 'TW 官方工作区与双轨更新',
+        title: 'TavernWeave 写卡规则库',
         desc: twInstalled
-          ? `已安装 ${tw.skillCount || 0} 项技能 · 轨道 1 (0 Token) / 轨道 2 (Agent 迁移)`
-          : '直连官方 LiarMTTT/TavernWeave 纯 JS 异步拉取（0 Token）',
+          ? `已安装 ${tw.skillCount || 0} 项技能 · 支持直接更新或 Agent 智能迁移`
+          : '直连官方 LiarMTTT/TavernWeave 在线拉取（免费 · 0 Token）',
         badge: twInstalled ? (tw.frontDoorVersion ? `v${tw.frontDoorVersion}` : '已就绪') : '待拉取',
         badgeCls: twInstalled ? 'is-ok' : 'is-warn',
       },
@@ -259,7 +260,7 @@ export function renderSettingsPanel(container, {
         id: 'storage',
         icon: 'hardDrive',
         title: '存储位置、备份与排错诊断',
-        desc: '方案 1A 固定只读路径 · 双导出彻底分家',
+        desc: '查看隔离存储路径 · 配置备份与排错报告',
         badge: `诊断 ${totalDiag} 条`,
         badgeCls: 'is-accent',
       },

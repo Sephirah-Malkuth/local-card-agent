@@ -49,13 +49,13 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
     el('span', { textContent: '辅助 / 子代理模型配置（spawn_subagent）' }),
     el('span', {
       className: `lca-pill ${subEnabled ? 'is-accent' : ''}`,
-      textContent: subEnabled ? '已开启 · 深度 1' : '已关闭',
+      textContent: subEnabled ? '已开启 · 单层协作' : '已关闭',
     }),
   ]));
   subCard.appendChild(el('div', {
     className: 'lca-muted',
     style: { marginBottom: '10px' },
-    textContent: '直接复用已保存的 API 方案。子代理硬限最大嵌套深度 1（禁止递归）、统一受并发限流保护，点击【停止】将通过 AbortController 同步熔断所有子代理。',
+    textContent: '直接复用已保存的 API 方案。子代理最多允许 1 层嵌套（禁止递归）并统一受并发限流保护，点击【停止】将同步中止所有运行中的子代理。',
   }));
 
   subCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
@@ -67,7 +67,7 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
         updateSettings({ subagent: { ...getSettings().subagent, enabled: nextEnabled } });
         notifyChange(
           nextEnabled
-            ? '已开启子代理协作功能：Agent 工具协议已开放 spawn_subagent（硬限深度 1）。'
+            ? '已开启子代理协作功能：主模型现可按策略派发单层子代理。'
             : '已关闭子代理协作功能：Agent 工具协议不再暴露 spawn_subagent，所有任务均由主模型直接完成。',
         );
       },

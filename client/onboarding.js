@@ -328,15 +328,15 @@ export function renderOnboardingView(container, {
       const desc = document.createElement('p');
       desc.className = 'lca-muted';
       desc.textContent =
-        '遵循纯血 TavernWeave（LiarMTTT/TavernWeave，PolyForm Noncommercial License 1.0.0）路线：仓库零内嵌原文件，点击下方按钮直连 GitHub 官方归档纯 JS 异步解包（零 git/tar 依赖，绝不覆盖你的卡源码）。';
+        '直连官方 TavernWeave（LiarMTTT/TavernWeave，PolyForm Noncommercial License 1.0.0）仓库在线拉取规则库与技能：无需安装 git 或 tar，绝不覆盖你的角色卡源码。';
       card.appendChild(desc);
 
       const updateNotice = document.createElement('div');
       updateNotice.className = 'lca-callout is-info';
       updateNotice.innerHTML = [
-        '<b>TW 直连双轨更新说明：</b>',
-        '<br>• <b>直接拉取更新（默认，0 Token）</b>：直连官方归档纯 JS 异步解包并跑自检（失败自动回滚）。',
-        '<br>• <b>Agent 智能更新（大版本迁移用，会消耗已配置 API 的 Token）</b>：隔离暂存后发起一次性独立迁移会话。',
+        '<b>规则库更新方式说明：</b>',
+        '<br>• <b>直接拉取更新（默认，免费 · 0 Token）</b>：直连官方归档解包并自动校验（失败自动回滚）。',
+        '<br>• <b>Agent 智能迁移更新（大版本改版用，会消耗已配置 API 的 Token）</b>：先隔离暂存，再发起独立迁移会话协助合并。',
       ].join('');
       card.appendChild(updateNotice);
 
@@ -374,7 +374,7 @@ export function renderOnboardingView(container, {
           await onRecheckHealth?.();
         } catch (err) {
           if (destroyed || err?.name === 'AbortError') return;
-          twPullMsg = `拉取失败：${err?.message || err}（也可先启用内置轻量 CCV3 写卡清单兜底，稍后在设置「TW 官方工作区与双轨更新」重试）`;
+          twPullMsg = `拉取失败：${err?.message || err}（也可先启用内置轻量 CCV3 写卡清单兜底，稍后在设置「TavernWeave 写卡规则库」重试）`;
           twPullErr = true;
         } finally {
           activePullCtrl = null;

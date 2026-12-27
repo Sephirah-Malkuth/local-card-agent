@@ -283,7 +283,7 @@ export function createEntryManager(commandRegistry, { getSettings }) {
     const content = document.createElement('div');
     content.className = 'inline-drawer-content';
     const desc = document.createElement('small');
-    desc.textContent = 'Mobile-First 酒馆内自研 Agent 写卡工作室。所有详细配置位于工作台「设置面板」内。';
+    desc.textContent = '酒馆内本地 Agent 写卡工作室。所有详细配置位于工作台「设置面板」内。';
 
     const actions = document.createElement('div');
     actions.className = 'lca-ext-drawer-actions';

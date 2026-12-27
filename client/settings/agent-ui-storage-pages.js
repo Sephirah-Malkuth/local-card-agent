@@ -32,7 +32,7 @@ export function renderUiSubPage(scroll, settings, ctx) {
       notifyChange(e.target.value === THEME_MODES.DARK ? '已切换至夜间深色模式。' : '已切换至日间极简浅色模式。');
     },
   }, [
-    el('option', { value: THEME_MODES.LIGHT, textContent: '日间极简浅色（Antigravity 默认）' }),
+    el('option', { value: THEME_MODES.LIGHT, textContent: '日间浅色模式（默认）' }),
     el('option', { value: THEME_MODES.DARK, textContent: '夜间深色模式' }),
   ]);
   themeSelect.value = settings.theme === THEME_MODES.DARK ? THEME_MODES.DARK : THEME_MODES.LIGHT;
@@ -104,7 +104,7 @@ export function renderUiSubPage(scroll, settings, ctx) {
         notifyChange('宽屏侧栏默认状态已更新。');
       },
     }),
-    el('span', { textContent: '宽屏模式（≥860px）默认折叠 AGY 左侧边栏' }),
+    el('span', { textContent: '宽屏模式（≥860px）默认折叠左侧导航栏' }),
   ]));
 
   card.appendChild(el('div', { className: 'lca-row' }, [
@@ -193,7 +193,7 @@ export function renderAgentSubPage(scroll, settings, ctx) {
     ]),
     el('div', {
       className: 'lca-muted',
-      textContent: '安全沙箱红线：严禁开放通用 Shell，仅允许白名单文件工具与 tw_card.py 在当前账号隔离工作区内运行。',
+      textContent: '安全说明：为保护酒馆环境，不开放通用命令行，仅允许受控文件工具与校验脚本在当前账号隔离工作区内运行。',
     }),
   );
 
@@ -338,22 +338,22 @@ export function renderStorageSubPage(scroll, ctx) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // Scheme 1A locked read-only path
+  // Isolated per-user read-only storage path
   const h = currentHealth();
   const storagePathText = h?.workspacePathDisplay || '<酒馆用户数据目录>/local-card-agent';
   scroll.appendChild(el('div', { className: 'lca-card' }, [
     el('div', { className: 'lca-card-title' }, [
-      el('span', { textContent: '工作区存储位置（方案 1A 锁定只读）' }),
+      el('span', { textContent: '工作区存储位置（隔离只读）' }),
       el('span', { className: 'lca-pill is-ok', textContent: '多用户隔离' }),
     ]),
     el('div', { className: 'lca-code-box', textContent: storagePathText }),
     el('div', {
       className: 'lca-muted',
-      textContent: '为守住云酒馆多用户防越权、Docker 卷持久化与手机 Termux 权限安全，存储目录固定不可改；外部编辑请通过导出卡/源码包获取。',
+      textContent: '为保障多用户防越权、容器卷持久化与移动端权限安全，工作区目录按当前酒馆账号自动隔离，无需手动修改；外部编辑可通过卡库导出获取。',
     }),
   ]));
 
-  // Export 2: Development Diagnostics Report
+  // Diagnostics Report (always redacted)
   const counts = diagnostics?.getCounts?.() || { requests: 0, tools: 0, errors: 0, hasParseSnippet: false };
   const snippetCb = el('input', {
     type: 'checkbox',
@@ -363,7 +363,7 @@ export function renderStorageSubPage(scroll, ctx) {
 
   scroll.appendChild(el('div', { className: 'lca-card' }, [
     el('div', { className: 'lca-card-title' }, [
-      el('span', { textContent: '导出 2 · 开发排错诊断报告' }),
+      el('span', { textContent: '排错诊断报告（反馈问题专用）' }),
       el('span', { className: 'lca-pill is-accent', textContent: '永久脱敏' }),
     ]),
     el('div', {
@@ -464,7 +464,7 @@ export function renderStorageSubPage(scroll, ctx) {
     },
   }, [
     el('summary', { className: 'lca-fold-summary' }, [
-      el('span', { textContent: '导出 1 · 本地配置备份 / 迁移（JSON）' }),
+      el('span', { textContent: '本地配置备份与导入（JSON）' }),
       el('span', { className: 'lca-pill', textContent: '零云同步' }),
     ]),
     el('div', { className: 'lca-fold-body' }, [

@@ -202,7 +202,7 @@ local-card-agent/
 ├── client/                   # 工作台 UI、对话/IDE/卡库/Diff/三合一导出/设置、Agent 引擎、上下文压缩与沙盒正则测试
 ├── server/                   # 异步多用户隔离 Server Plugin（路由、PNG/世界书编解码、静态预检、三合一导出、检查点、TW 拉取、SSRF 代理）
 ├── scripts/                  # Server Plugin 启用/自检脚本与防误伤卸载脚本
-└── tests/                    # Node 原生 node:test 自动化测试与架构红线审计套件（20 套 / 113 项用例）
+└── tests/                    # Node 原生 node:test 自动化测试与架构红线审计套件（20 套 / 114 项用例）
 ```
 
 运行全套自动化测试（需 Node.js 18+，无需安装任何依赖）：
