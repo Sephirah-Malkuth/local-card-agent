@@ -6,7 +6,9 @@ const deflateAsync = promisify(zlib.deflate);
 
 export const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const MAX_CARD_JSON_BYTES = 24 * 1024 * 1024;
+const MAX_CARD_ENCODED_TEXT_BYTES = Math.ceil((MAX_CARD_JSON_BYTES * 4) / 3) + 64 * 1024;
 const PAYLOAD_KEYWORDS = new Set(['chara', 'ccv3']);
+const CHUNK_PRIORITY = Object.freeze({ tEXt: 3, iTXt: 2, zTXt: 1 });
 
 // Standard IEEE 802.3 CRC32 lookup table (compatible with all Node 20+ versions)
 const CRC32_TABLE = (() => {
@@ -103,12 +105,80 @@ function getTextChunkKeyword(chunk) {
   return chunk.data.subarray(0, zeroIdx).toString('latin1').toLowerCase();
 }
 
-function extractTextChunkPayloadString(chunk, keyword) {
+/**
+ * Streaming asynchronous zlib inflate with hard output byte cap to defeat decompression bombs
+ * without blocking the single-threaded SillyTavern event loop (strictly zero `*Sync` APIs).
+ */
+export function inflateBufferBoundedAsync(compressedBuf, maxOutputBytes = MAX_CARD_ENCODED_TEXT_BYTES) {
+  return new Promise((resolve, reject) => {
+    const inflate = zlib.createInflate();
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      inflate.destroy();
+      reject(err);
+    };
+
+    inflate.on('data', (chunk) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxOutputBytes) {
+        fail(new WorkspaceError(
+          `PNG 压缩数据块解压后超过安全上限（${Math.round(maxOutputBytes / (1024 * 1024))}MB），已中止以防解压炸弹`,
+          413,
+          'CARD_TOO_LARGE',
+        ));
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    inflate.on('error', (err) => {
+      fail(new WorkspaceError(`PNG 压缩数据块解压失败：${err?.message || 'zlib error'}`, 400, 'INVALID_PNG'));
+    });
+
+    inflate.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, totalBytes));
+    });
+
+    inflate.end(compressedBuf);
+  });
+}
+
+async function extractTextChunkPayloadStringAsync(chunk, keyword) {
   const zeroIdx = chunk.data.indexOf(0);
   if (zeroIdx <= 0) return null;
 
   if (chunk.type === 'tEXt') {
-    return chunk.data.subarray(zeroIdx + 1).toString('ascii');
+    const rawBuf = chunk.data.subarray(zeroIdx + 1);
+    if (rawBuf.length > MAX_CARD_ENCODED_TEXT_BYTES) {
+      throw new WorkspaceError(`PNG tEXt "${keyword}" 载荷超过安全上限`, 413, 'CARD_TOO_LARGE');
+    }
+    return rawBuf.toString('utf8');
+  }
+
+  if (chunk.type === 'zTXt') {
+    // PNG zTXt layout: keyword \0 compressionMethod(1) compressedText
+    if (zeroIdx + 2 > chunk.data.length) {
+      throw new WorkspaceError(`PNG zTXt "${keyword}" 块格式不完整`, 400, 'INVALID_PNG');
+    }
+    const compressionMethod = chunk.data[zeroIdx + 1];
+    if (compressionMethod !== 0) {
+      throw new WorkspaceError(
+        `PNG zTXt "${keyword}" 使用了不支持的压缩方法（${compressionMethod}）`,
+        400,
+        'INVALID_PNG_COMPRESSION',
+      );
+    }
+    const compressed = chunk.data.subarray(zeroIdx + 2);
+    const inflated = await inflateBufferBoundedAsync(compressed, MAX_CARD_ENCODED_TEXT_BYTES);
+    return inflated.toString('utf8');
   }
 
   if (chunk.type === 'iTXt') {
@@ -117,8 +187,9 @@ function extractTextChunkPayloadString(chunk, keyword) {
       throw new WorkspaceError(`PNG iTXt "${keyword}" 块格式不完整`, 400, 'INVALID_PNG');
     }
     const compressionFlag = chunk.data[zeroIdx + 1];
-    if (compressionFlag !== 0) {
-      throw new WorkspaceError(`暂不支持压缩型 PNG iTXt "${keyword}" 载荷，请先在酒馆重新导出为标准 PNG`, 400, 'UNSUPPORTED_COMPRESSED_ITXT');
+    const compressionMethod = chunk.data[zeroIdx + 2];
+    if (compressionFlag !== 0 && compressionFlag !== 1) {
+      throw new WorkspaceError(`PNG iTXt "${keyword}" 压缩标志无效（${compressionFlag}）`, 400, 'INVALID_PNG');
     }
     const langEnd = chunk.data.indexOf(0, zeroIdx + 3);
     if (langEnd === -1) {
@@ -128,32 +199,55 @@ function extractTextChunkPayloadString(chunk, keyword) {
     if (transEnd === -1) {
       throw new WorkspaceError(`PNG iTXt "${keyword}" 块缺少关键字结束符`, 400, 'INVALID_PNG');
     }
-    return chunk.data.subarray(transEnd + 1).toString('utf8');
+    const textBytes = chunk.data.subarray(transEnd + 1);
+    if (compressionFlag === 1) {
+      if (compressionMethod !== 0) {
+        throw new WorkspaceError(
+          `PNG iTXt "${keyword}" 使用了不支持的压缩方法（${compressionMethod}）`,
+          400,
+          'INVALID_PNG_COMPRESSION',
+        );
+      }
+      const inflated = await inflateBufferBoundedAsync(textBytes, MAX_CARD_ENCODED_TEXT_BYTES);
+      return inflated.toString('utf8');
+    }
+    if (textBytes.length > MAX_CARD_ENCODED_TEXT_BYTES) {
+      throw new WorkspaceError(`PNG iTXt "${keyword}" 载荷超过安全上限`, 413, 'CARD_TOO_LARGE');
+    }
+    return textBytes.toString('utf8');
   }
 
   return null;
 }
 
 /**
- * Pure Node.js PNG character card reader (`ccv3` preferred, `chara` fallback).
- * Supports both standard `tEXt` and uncompressed `iTXt` chunks (case-insensitive keyword).
+ * Pure async Node.js PNG character card reader (`ccv3` preferred, `chara` fallback).
+ * Supports `tEXt`, uncompressed & zlib-compressed `iTXt`, and `zTXt` chunks (case-insensitive keyword),
+ * with streaming bounded inflation to guard against decompression bombs.
+ * Priority per keyword: `tEXt` > `iTXt` > `zTXt`.
  */
-export function readCardFromPngBuffer(buf) {
+export async function readCardFromPngBuffer(buf) {
   const chunks = parsePngChunks(buf);
   const payloads = {};
+  const payloadPriority = {};
 
   for (const chunk of chunks) {
     const keyword = getTextChunkKeyword(chunk);
     if (!keyword || !PAYLOAD_KEYWORDS.has(keyword)) continue;
-    if (chunk.type === 'zTXt') continue;
 
-    const rawText = extractTextChunkPayloadString(chunk, keyword);
+    const nextPrio = CHUNK_PRIORITY[chunk.type] || 0;
+    if (!nextPrio) continue;
+
+    const rawText = await extractTextChunkPayloadStringAsync(chunk, keyword);
     if (rawText === null) continue;
 
     const trimmed = rawText.trim();
     let jsonText = '';
     if (trimmed.startsWith('{')) {
       jsonText = trimmed.replace(/^\uFEFF/, '');
+      if (Buffer.byteLength(jsonText, 'utf8') > MAX_CARD_JSON_BYTES) {
+        throw new WorkspaceError(`PNG ${keyword} 载荷超过 24MB 限制`, 413, 'CARD_TOO_LARGE');
+      }
     } else {
       const b64Clean = trimmed.replace(/\s+/g, '');
       const decoded = Buffer.from(b64Clean, 'base64');
@@ -172,9 +266,10 @@ export function readCardFromPngBuffer(buf) {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new WorkspaceError(`PNG 内的 ${keyword} 块必须是 JSON 对象`, 400, 'INVALID_CARD_JSON');
     }
-    // Prefer tEXt over iTXt if both exist for the same keyword
-    if (!payloads[keyword] || chunk.type === 'tEXt') {
+    // Prefer tEXt > iTXt > zTXt when multiple chunks share the same keyword
+    if (!payloads[keyword] || nextPrio > (payloadPriority[keyword] || 0)) {
       payloads[keyword] = parsed;
+      payloadPriority[keyword] = nextPrio;
     }
   }
 

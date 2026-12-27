@@ -843,7 +843,7 @@ test('SIMULATION 1: End-to-end workflow (TW dual-layout pull -> iTXt + null-fiel
   assert.equal(apply2.boundWorldName, savedNew.boundWorldName);
 
   // Verify ST PNG output stripped stale iTXt and wrote dual tEXt chara+ccv3 cleanly, and external worldbook preserved ALL 3 entries + outletName
-  const writtenPng = readCardFromPngBuffer(await fs.readFile(path.join(charsDir, 'Linwu_Branch.png')));
+  const writtenPng = await readCardFromPngBuffer(await fs.readFile(path.join(charsDir, 'Linwu_Branch.png')));
   assert.equal(writtenPng.card.data.name, 'Linwu_Branch');
   assert.equal(writtenPng.card.data.description, 'Branch Edit Round 2');
   const writtenWb = JSON.parse(await fs.readFile(path.join(worldsDir, `${savedNew.boundWorldName}.json`), 'utf8'));

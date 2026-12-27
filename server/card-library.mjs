@@ -84,9 +84,94 @@ function preserveDelayUntilRecursion(raw) {
 }
 
 // ── External Worldbook ↔ CCV3 character_book Conversion & Merge ──
+// Authoritative SillyTavern world-info.js position enum:
+// 0=before_char, 1=after_char, 2=before_an (ANTop), 3=after_an (ANBottom),
+// 4=at_depth (@D), 5=before_em (EMTop), 6=after_em (EMBottom), 7=outlet.
+export const ST_WORLD_POSITION_NAMES = Object.freeze({
+  0: 'before_char',
+  1: 'after_char',
+  2: 'before_an',
+  3: 'after_an',
+  4: 'at_depth',
+  5: 'before_em',
+  6: 'after_em',
+  7: 'outlet',
+});
 
-const POSITION_NUM_TO_STR = (num) => (Number(num) === 0 ? 'before_char' : 'after_char');
-const POSITION_STR_TO_NUM = (str) => (str === 'before_char' ? 0 : 1);
+const WORLD_POSITION_ALIASES = Object.freeze({
+  '0': 0,
+  before_char: 0,
+  before_character_definition: 0,
+  beforechar: 0,
+  '1': 1,
+  after_char: 1,
+  after_character_definition: 1,
+  afterchar: 1,
+  '2': 2,
+  before_an: 2,
+  before_author_note: 2,
+  before_authors_note: 2,
+  antop: 2,
+  an_top: 2,
+  '3': 3,
+  after_an: 3,
+  after_author_note: 3,
+  after_authors_note: 3,
+  anbottom: 3,
+  an_bottom: 3,
+  '4': 4,
+  at_depth: 4,
+  atdepth: 4,
+  at_depth_as_system: 4,
+  at_depth_as_user: 4,
+  at_depth_as_assistant: 4,
+  '5': 5,
+  before_em: 5,
+  before_example_messages: 5,
+  before_examples: 5,
+  emtop: 5,
+  em_top: 5,
+  '6': 6,
+  after_em: 6,
+  after_example_messages: 6,
+  after_examples: 6,
+  embottom: 6,
+  em_bottom: 6,
+  '7': 7,
+  outlet: 7,
+});
+
+const AT_DEPTH_ROLE_ALIASES = Object.freeze({
+  at_depth_as_system: 0,
+  at_depth_as_user: 1,
+  at_depth_as_assistant: 2,
+});
+
+export function normalizeStWorldPosition(raw, fallback = 1) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const truncated = Math.trunc(raw);
+    return truncated >= 0 && truncated <= 7 ? truncated : fallback;
+  }
+  if (typeof raw === 'string') {
+    const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (key && Object.prototype.hasOwnProperty.call(WORLD_POSITION_ALIASES, key)) {
+      return WORLD_POSITION_ALIASES[key];
+    }
+  }
+  return fallback;
+}
+
+function inferAtDepthRoleFromPosition(raw) {
+  if (typeof raw !== 'string') return null;
+  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return Object.prototype.hasOwnProperty.call(AT_DEPTH_ROLE_ALIASES, key)
+    ? AT_DEPTH_ROLE_ALIASES[key]
+    : null;
+}
+
+// CCV2/CCV3 spec guarantees 'before_char' | 'after_char' on entry.position;
+// full 0..7 ST positions are always preserved losslessly in extensions.position.
+const POSITION_NUM_TO_CCV3_STR = (num) => (Number(num) === 0 ? 'before_char' : 'after_char');
 
 const KNOWN_ST_WORLD_KEYS = new Set([
   'uid', 'id', 'key', 'keys', 'keysecondary', 'secondary_keys', 'comment', 'content',
@@ -107,7 +192,7 @@ export function convertStWorldInfoToCharacterBook(stWorldObj, worldName = '') {
   const entries = rawList
     .filter((e) => e && typeof e === 'object')
     .map((e, idx) => {
-      const numericPos = parseFiniteNum(e.position, 1);
+      const numericPos = normalizeStWorldPosition(e.position, 1);
       let id = parseFiniteNum(e.uid, parseFiniteNum(e.id, idx));
       while (usedIds.has(id)) {
         id += 1;
@@ -162,7 +247,7 @@ export function convertStWorldInfoToCharacterBook(stWorldObj, worldName = '') {
         selective: e.selective !== undefined && e.selective !== null ? Boolean(e.selective) : true,
         insertion_order: parseFiniteNum(e.order, parseFiniteNum(e.insertion_order, 100)),
         enabled: e.disable !== undefined && e.disable !== null ? !e.disable : (e.enabled !== false),
-        position: POSITION_NUM_TO_STR(numericPos),
+        position: POSITION_NUM_TO_CCV3_STR(numericPos),
         use_regex: Boolean(e.use_regex),
         extensions,
       };
@@ -190,7 +275,9 @@ export function convertCharacterBookToStWorldInfo(characterBook) {
     }
     usedUids.add(uid);
 
-    const numericPos = parseFiniteNum(ext.position, POSITION_STR_TO_NUM(entry?.position));
+    const extPos = normalizeStWorldPosition(ext.position, null);
+    const numericPos = extPos !== null ? extPos : normalizeStWorldPosition(entry?.position, 1);
+    const inferredRole = inferAtDepthRoleFromPosition(entry?.position);
     const extraStFields = ext._st_extra && typeof ext._st_extra === 'object' && !Array.isArray(ext._st_extra)
       ? ext._st_extra
       : {};
@@ -224,7 +311,7 @@ export function convertCharacterBookToStWorldInfo(characterBook) {
       matchWholeWords: ext.match_whole_words ?? null,
       useGroupScoring: ext.use_group_scoring ?? null,
       automationId: String(ext.automation_id || ''),
-      role: parseFiniteNum(ext.role, 0),
+      role: parseFiniteNum(ext.role, inferredRole !== null ? inferredRole : 0),
       sticky: parseFiniteNum(ext.sticky, 0),
       cooldown: parseFiniteNum(ext.cooldown, 0),
       delay: parseFiniteNum(ext.delay, 0),
@@ -504,8 +591,27 @@ export async function compileSrcToCard(srcDir) {
           content = await readTextOptional(absPath, content);
         }
       }
+      const rawEntry = row.entry && typeof row.entry === 'object' ? { ...row.entry } : {};
+      const entryExt = rawEntry.extensions && typeof rawEntry.extensions === 'object' && !Array.isArray(rawEntry.extensions)
+        ? { ...rawEntry.extensions }
+        : {};
+      const extPos = normalizeStWorldPosition(entryExt.position, null);
+      const entryPos = normalizeStWorldPosition(rawEntry.position, null);
+      if (extPos !== null) {
+        entryExt.position = extPos;
+      } else if (entryPos !== null) {
+        entryExt.position = entryPos;
+        rawEntry.position = POSITION_NUM_TO_CCV3_STR(entryPos);
+      }
+      const inferredRole = inferAtDepthRoleFromPosition(row.entry?.position);
+      if (inferredRole !== null && (entryExt.role === undefined || entryExt.role === null || entryExt.role === '')) {
+        entryExt.role = inferredRole;
+      }
+      if (Object.keys(entryExt).length > 0 || rawEntry.extensions !== undefined) {
+        rawEntry.extensions = entryExt;
+      }
       entries.push({
-        ...(row.entry && typeof row.entry === 'object' ? row.entry : {}),
+        ...rawEntry,
         content,
       });
     }
@@ -1038,7 +1144,7 @@ export async function listStCharacters(userCtx) {
     const absPath = path.join(userCtx.charactersDir, entry.name);
     try {
       const [stat, buf] = await Promise.all([fs.stat(absPath), fs.readFile(absPath)]);
-      const { primarySpec, card } = readCardFromPngBuffer(buf);
+      const { primarySpec, card } = await readCardFromPngBuffer(buf);
       const boundWorld = String(card.data?.extensions?.world || card.worldbook || '').trim();
       let hasExternalWorld = false;
       if (boundWorld && userCtx.worldsDir && isSafeFlatWorldName(boundWorld)) {
@@ -1123,7 +1229,7 @@ export async function importCardFromSt(userCtx, { avatar, workspaceId = '' } = {
   const { absPath: stCardPath } = await assertSafePath(charactersDir, rawAvatar, { allowMissing: false });
   const pngBuffer = await fs.readFile(stCardPath);
   const stCardHash = sha256(pngBuffer);
-  const { primarySpec, card: rawCard } = readCardFromPngBuffer(pngBuffer);
+  const { primarySpec, card: rawCard } = await readCardFromPngBuffer(pngBuffer);
 
   const boundWorldName = String(rawCard.data?.extensions?.world || rawCard.worldbook || '').trim();
   let worldJsonText = null;
@@ -1421,7 +1527,7 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
           stCardBuffer: existingStPngBuf,
           stWorldText: existingStWorldText,
         });
-        const { card: latestCard } = readCardFromPngBuffer(existingStPngBuf);
+        const { card: latestCard } = await readCardFromPngBuffer(existingStPngBuf);
         let mergedLatest = latestCard;
         if (existingStWorldText && meta.boundWorldName) {
           let parsedWorld;
@@ -1638,7 +1744,7 @@ export async function restoreCardCheckpoint(userCtx, workspaceId = DEFAULT_WORKS
         const origWorldPath = path.join(cardDirs.cardDir, '.backups', 'original-world.json');
         const origMeta = await readJsonOptional(path.join(cardDirs.cardDir, '.backups', 'original-meta.json'), {});
         const pngBuf = await fs.readFile(origPngPath);
-        const { card } = readCardFromPngBuffer(pngBuf);
+        const { card } = await readCardFromPngBuffer(pngBuf);
         let restoredCard = card;
         if (await fileExists(origWorldPath)) {
           const worldRaw = await fs.readFile(origWorldPath, 'utf8');

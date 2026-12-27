@@ -7,7 +7,11 @@ import path from 'node:path';
 import { resolveUserContext } from '../server/user-workspace.mjs';
 import { createMinimalPngBuffer, readCardFromPngBuffer, writeCardToPngBuffer } from '../server/png-card.mjs';
 import {
+  ST_WORLD_POSITION_NAMES,
   applyCardToSt,
+  compileSrcToCard,
+  convertCharacterBookToStWorldInfo,
+  convertStWorldInfoToCharacterBook,
   createBlankCardWorkspace,
   getSingleFileDiff,
   getWorkspaceDiffSummary,
@@ -219,7 +223,7 @@ test('in-place hot apply produces zero duplicate cards, updates external worldbo
   const charFiles = await fs.readdir(charactersDir);
   assert.deepEqual(charFiles, ['Aila.png'], 'Must overwrite in-place with ZERO duplicate copies');
 
-  const updatedPng = readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png')));
+  const updatedPng = await readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png')));
   assert.equal(updatedPng.card.data.description, '更新后的全新设定');
   const updatedWorld = JSON.parse(await fs.readFile(path.join(worldsDir, 'Aila_World.json'), 'utf8'));
   assert.equal(updatedWorld.entries['0'].content, '热回写同步后的新背景');
@@ -257,14 +261,14 @@ test('in-place hot apply produces zero duplicate cards, updates external worldbo
   assert.equal(forceOver.ok, true);
   assert.equal(forceOver.action, 'conflict_overwrote_st');
   assert.equal(
-    readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png'))).card.data.description,
+    (await readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png')))).card.data.description,
     '源码强制覆盖版',
   );
   // Confirm ST snapshot was preserved inside the pre-overwrite checkpoint
   const stSnapPng = await fs.readFile(
     path.join(userCtx.cardsRoot, 'aila_ws', '.checkpoints', forceOver.checkpointId, 'st-snapshot', 'card.png'),
   );
-  assert.equal(readCardFromPngBuffer(stSnapPng).card.data.description, '外部手改第二版');
+  assert.equal((await readCardFromPngBuffer(stSnapPng)).card.data.description, '外部手改第二版');
 
   // Create another conflict to test Resolution 3: save_as_new creates a clean new card without overwriting Aila.png
   await fs.writeFile(
@@ -282,11 +286,112 @@ test('in-place hot apply produces zero duplicate cards, updates external worldbo
   assert.notEqual(saveNewRes.stAvatar, 'Aila.png');
 
   // Original Aila.png still holds user's hand-edited version
-  const stillHandEdited = readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png')));
+  const stillHandEdited = await readCardFromPngBuffer(await fs.readFile(path.join(charactersDir, 'Aila.png')));
   assert.equal(stillHandEdited.card.data.description, '用户在酒馆界面手改的新版本');
 
   // Restore permanent original backup -> src returns to exact original import!
   const restoreOrig = await restoreCardCheckpoint(userCtx, 'aila_ws', 'original');
   assert.equal(restoreOrig.ok, true);
   assert.equal(await fs.readFile(path.join(userCtx.cardsRoot, 'aila_ws', 'src', 'description.md'), 'utf8'), '初始设定');
+});
+
+test('worldbook position 0..7 authoritative ST enum round-trips losslessly and backfills missing extensions.position on compile', async (t) => {
+  // Authoritative SillyTavern world-info.js mapping check:
+  // 0=before_char, 1=after_char, 2=before_an, 3=after_an, 4=at_depth, 5=before_em, 6=after_em, 7=outlet
+  assert.deepEqual(ST_WORLD_POSITION_NAMES, {
+    0: 'before_char',
+    1: 'after_char',
+    2: 'before_an',
+    3: 'after_an',
+    4: 'at_depth',
+    5: 'before_em',
+    6: 'after_em',
+    7: 'outlet',
+  });
+
+  // 1. ST -> CCV3 -> ST lossless round-trip for ALL 0..7 positions
+  const stWorld = { entries: {} };
+  for (let pos = 0; pos <= 7; pos += 1) {
+    stWorld.entries[String(pos)] = {
+      uid: pos,
+      key: [`k${pos}`],
+      comment: `pos_${pos}_${ST_WORLD_POSITION_NAMES[pos]}`,
+      content: `content_${pos}`,
+      constant: true,
+      order: 100 + pos,
+      position: pos,
+      depth: pos === 4 ? 3 : 4,
+      disable: false,
+    };
+  }
+  const book = convertStWorldInfoToCharacterBook(stWorld, 'FullEnumWorld');
+  assert.equal(book.entries.length, 8);
+  for (let pos = 0; pos <= 7; pos += 1) {
+    const entry = book.entries[pos];
+    // CCV2/CCV3 compatibility: entry.position is 'before_char' for 0 and 'after_char' otherwise
+    assert.equal(entry.position, pos === 0 ? 'before_char' : 'after_char');
+    assert.equal(entry.extensions.position, pos);
+  }
+  const stRoundTripped = convertCharacterBookToStWorldInfo(book);
+  for (let pos = 0; pos <= 7; pos += 1) {
+    assert.equal(stRoundTripped.entries[String(pos)].position, pos);
+  }
+
+  // 2. CCV3 -> ST restores exact 0..7 numeric positions when extensions.position is MISSING!
+  const sparseBook = {
+    entries: [
+      { id: 0, comment: 'p0', position: 'before_char', content: 'a', extensions: {} },
+      { id: 1, comment: 'p1', position: 'after_character_definition', content: 'b', extensions: {} },
+      { id: 2, comment: 'p2', position: 'before_an', content: 'c', extensions: {} },
+      { id: 3, comment: 'p3', position: 'ANBottom', content: 'd', extensions: {} },
+      { id: 4, comment: 'p4', position: 'at_depth_as_assistant', content: 'e', extensions: {} },
+      { id: 5, comment: 'p5', position: 'before_em', content: 'f', extensions: {} },
+      { id: 6, comment: 'p6', position: 'EMBottom', content: 'g', extensions: {} },
+      { id: 7, comment: 'p7', position: 'outlet', content: 'h', extensions: {} },
+      { id: 8, comment: 'p2_alias', position: 'before_author_note', content: 'i', extensions: {} },
+      { id: 9, comment: 'p5_alias', position: 'before_example_messages', content: 'j', extensions: {} },
+    ],
+  };
+  const restoredSt = convertCharacterBookToStWorldInfo(sparseBook);
+  assert.equal(restoredSt.entries['0'].position, 0);
+  assert.equal(restoredSt.entries['1'].position, 1);
+  assert.equal(restoredSt.entries['2'].position, 2);
+  assert.equal(restoredSt.entries['3'].position, 3);
+  assert.equal(restoredSt.entries['4'].position, 4);
+  assert.equal(restoredSt.entries['4'].role, 2); // assistant
+  assert.equal(restoredSt.entries['5'].position, 5);
+  assert.equal(restoredSt.entries['6'].position, 6);
+  assert.equal(restoredSt.entries['7'].position, 7);
+  assert.equal(restoredSt.entries['8'].position, 2);
+  assert.equal(restoredSt.entries['9'].position, 5);
+
+  // 3. compileSrcToCard backfills extensions.position when meta.json omits it
+  const { tmpBase, userCtx } = await makeStUserEnv('poscompile');
+  t.after(() => fs.rm(tmpBase, { recursive: true, force: true }));
+  await createBlankCardWorkspace(userCtx, { workspaceId: 'pos_ws', name: 'PosCard' });
+  const srcDir = path.join(userCtx.cardsRoot, 'pos_ws', 'src');
+  await fs.mkdir(path.join(srcDir, 'worldbook', 'entries'), { recursive: true });
+  await fs.writeFile(path.join(srcDir, 'worldbook', 'entries', 'e0.md'), 'depth body', 'utf8');
+  await fs.writeFile(path.join(srcDir, 'worldbook', 'entries', 'e1.md'), 'before an body', 'utf8');
+  await fs.writeFile(path.join(srcDir, 'worldbook', 'entries', 'e2.md'), 'before em body', 'utf8');
+  await fs.writeFile(path.join(srcDir, 'worldbook', 'entries', 'e3.md'), 'outlet body', 'utf8');
+  await fs.writeFile(path.join(srcDir, 'worldbook', 'meta.json'), JSON.stringify({
+    name: 'PosWorld',
+    description: '',
+    extensions: {},
+    entries: [
+      { file: 'worldbook/entries/e0.md', entry: { id: 0, comment: 'atDepth', keys: ['d'], position: 'at_depth' } },
+      { file: 'worldbook/entries/e1.md', entry: { id: 1, comment: 'beforeAn', keys: ['a'], position: 'before_an' } },
+      { file: 'worldbook/entries/e2.md', entry: { id: 2, comment: 'beforeEm', keys: ['e'], position: 'before_em' } },
+      { file: 'worldbook/entries/e3.md', entry: { id: 3, comment: 'outlet', keys: ['o'], position: 'outlet' } },
+    ],
+  }, null, 2), 'utf8');
+
+  const compiled = await compileSrcToCard(srcDir);
+  const compiledEntries = compiled.data.character_book.entries;
+  assert.equal(compiledEntries[0].extensions.position, 4);
+  assert.equal(compiledEntries[0].position, 'after_char');
+  assert.equal(compiledEntries[1].extensions.position, 2);
+  assert.equal(compiledEntries[2].extensions.position, 5);
+  assert.equal(compiledEntries[3].extensions.position, 7);
 });

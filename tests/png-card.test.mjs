@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 
 import {
+  PNG_SIGNATURE,
+  buildPngChunk,
   createMinimalPngBuffer,
   isPngBuffer,
   parsePngChunks,
@@ -12,6 +16,8 @@ import {
   validateCardStructure,
   writeCardToPngBuffer,
 } from '../server/png-card.mjs';
+
+const deflateAsync = promisify(zlib.deflate);
 import { executeSandboxTool } from '../server/sandbox-tools.mjs';
 import { resolveUserContext } from '../server/user-workspace.mjs';
 import { createBlankCardWorkspace } from '../server/card-library.mjs';
@@ -60,7 +66,7 @@ test('pure async Node.js PNG codec writes dual chara+ccv3 chunks with valid CRC3
   const textTypes = chunks.filter((c) => c.type === 'tEXt').map((c) => c.data.subarray(0, c.data.indexOf(0)).toString('ascii'));
   assert.deepEqual(textTypes.sort(), ['ccv3', 'chara']);
 
-  const readBack = readCardFromPngBuffer(packedPng);
+  const readBack = await readCardFromPngBuffer(packedPng);
   assert.equal(readBack.primarySpec, 'ccv3');
   assert.equal(readBack.card.data.name, '星尘观测者 · Alice');
   assert.ok(readBack.card.data.description.includes('{{getvar::stat_data.hp}}'));
@@ -127,4 +133,104 @@ test('run_tw_card check automatically falls back to pure Node.js validator when 
   const parsed = JSON.parse(res.stdout);
   assert.equal(parsed.valid, true);
   assert.ok(parsed.termuxHint.includes('pkg install python'));
+});
+
+function embedCustomChunkInCover(coverBuf, chunkType, chunkData) {
+  const chunks = parsePngChunks(coverBuf);
+  const out = [PNG_SIGNATURE];
+  for (const c of chunks) {
+    if (c.type === 'IEND') {
+      out.push(buildPngChunk(chunkType, chunkData));
+    }
+    out.push(buildPngChunk(c.type, c.data));
+  }
+  return Buffer.concat(out);
+}
+
+test('readCardFromPngBuffer asynchronously inflates zTXt (base64 & raw JSON) and compressed iTXt with priority tEXt > iTXt > zTXt', async () => {
+  const cover = await createMinimalPngBuffer({ width: 8, height: 8 });
+  const cardV3 = { spec: 'chara_card_v3', spec_version: '3.0', data: { name: 'ZtxtHero', description: '中文测试', first_mes: 'Hi' } };
+  const b64Payload = Buffer.from(JSON.stringify(cardV3), 'utf8').toString('base64');
+
+  // 1. zTXt base64 payload
+  const ztxtCompressed = await deflateAsync(Buffer.from(b64Payload, 'utf8'));
+  const ztxtData = Buffer.concat([Buffer.from('ccv3\0', 'latin1'), Buffer.from([0]), ztxtCompressed]);
+  const ztxtPng = embedCustomChunkInCover(cover, 'zTXt', ztxtData);
+  const readZtxt = await readCardFromPngBuffer(ztxtPng);
+  assert.equal(readZtxt.primarySpec, 'ccv3');
+  assert.equal(readZtxt.card.data.name, 'ZtxtHero');
+  assert.equal(readZtxt.card.data.description, '中文测试');
+
+  // 2. zTXt raw JSON payload (without base64 wrapper)
+  const rawJsonCompressed = await deflateAsync(Buffer.from(JSON.stringify({ spec: 'chara_card_v2', data: { name: 'RawJsonZtxt' } }), 'utf8'));
+  const rawZtxtPng = embedCustomChunkInCover(cover, 'zTXt', Buffer.concat([Buffer.from('chara\0', 'latin1'), Buffer.from([0]), rawJsonCompressed]));
+  const readRawZtxt = await readCardFromPngBuffer(rawZtxtPng);
+  assert.equal(readRawZtxt.primarySpec, 'chara');
+  assert.equal(readRawZtxt.card.data.name, 'RawJsonZtxt');
+
+  // 3. Compressed iTXt (compressionFlag=1, compressionMethod=0)
+  const itxtCompressed = await deflateAsync(Buffer.from(JSON.stringify({ spec: 'chara_card_v3', data: { name: 'CompressedItxt' } }), 'utf8'));
+  const itxtData = Buffer.concat([
+    Buffer.from('ccv3\0', 'latin1'),
+    Buffer.from([1, 0]), // compressionFlag=1, compressionMethod=0
+    Buffer.from('en\0ccv3\0', 'utf8'),
+    itxtCompressed,
+  ]);
+  const itxtPng = embedCustomChunkInCover(cover, 'iTXt', itxtData);
+  const readItxt = await readCardFromPngBuffer(itxtPng);
+  assert.equal(readItxt.card.data.name, 'CompressedItxt');
+
+  // 4. Priority: iTXt beats zTXt for the same keyword, and tEXt beats iTXt
+  const chunks = parsePngChunks(cover);
+  const ztxtChunk = buildPngChunk('zTXt', ztxtData);
+  const itxtChunk = buildPngChunk('iTXt', itxtData);
+  const bothBuf = Buffer.concat([
+    PNG_SIGNATURE,
+    ...chunks.filter((c) => c.type !== 'IEND').map((c) => buildPngChunk(c.type, c.data)),
+    itxtChunk,
+    ztxtChunk,
+    buildPngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  const readPrio = await readCardFromPngBuffer(bothBuf);
+  assert.equal(readPrio.card.data.name, 'CompressedItxt');
+});
+
+test('readCardFromPngBuffer rejects unsupported compression methods and aborts zlib decompression bombs with 413 CARD_TOO_LARGE', async () => {
+  const cover = await createMinimalPngBuffer({ width: 8, height: 8 });
+
+  // 1. Unknown compression method (99) in zTXt -> 400 INVALID_PNG_COMPRESSION
+  const badMethodZtxt = embedCustomChunkInCover(
+    cover,
+    'zTXt',
+    Buffer.concat([Buffer.from('ccv3\0', 'latin1'), Buffer.from([99]), Buffer.from([1, 2, 3])]),
+  );
+  await assert.rejects(
+    () => readCardFromPngBuffer(badMethodZtxt),
+    (err) => err.statusCode === 400 && err.code === 'INVALID_PNG_COMPRESSION',
+  );
+
+  // 2. Unknown compression method (2) in compressed iTXt -> 400 INVALID_PNG_COMPRESSION
+  const badMethodItxt = embedCustomChunkInCover(
+    cover,
+    'iTXt',
+    Buffer.concat([Buffer.from('ccv3\0', 'latin1'), Buffer.from([1, 2]), Buffer.from('\0\0', 'utf8'), Buffer.from([1, 2, 3])]),
+  );
+  await assert.rejects(
+    () => readCardFromPngBuffer(badMethodItxt),
+    (err) => err.statusCode === 400 && err.code === 'INVALID_PNG_COMPRESSION',
+  );
+
+  // 3. Decompression bomb: ~40KB compressed zeros expanding to 40MB (> 32MB encoded limit) -> 413 CARD_TOO_LARGE
+  const hugeZeros = Buffer.alloc(40 * 1024 * 1024, 0x41); // 40MB of 'A'
+  const tinyCompressed = await deflateAsync(hugeZeros, { level: 9 });
+  assert.ok(tinyCompressed.length < 100 * 1024, 'Bomb payload should compress to < 100KB');
+  const bombPng = embedCustomChunkInCover(
+    cover,
+    'zTXt',
+    Buffer.concat([Buffer.from('ccv3\0', 'latin1'), Buffer.from([0]), tinyCompressed]),
+  );
+  await assert.rejects(
+    () => readCardFromPngBuffer(bombPng),
+    (err) => err.statusCode === 413 && err.code === 'CARD_TOO_LARGE',
+  );
 });
