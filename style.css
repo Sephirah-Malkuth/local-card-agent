@@ -72,11 +72,11 @@
   margin-top: 8px;
 }
 
-/* ── Workbench Backdrop (Zero blur) ── */
+/* ── Workbench Backdrop (Zero blur; above ST 9999/10000 chrome, safely below ST 29999 popper modals) ── */
 .lca-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 9994;
+  z-index: 10010;
   background: rgba(15, 23, 42, 0.36);
   display: none;
 }
@@ -144,7 +144,9 @@
 
   color-scheme: light;
   position: fixed;
-  z-index: 9995;
+  z-index: 10011;
+  max-width: 100vw;
+  max-width: 100dvw;
   display: none;
   flex-direction: column;
   background: var(--lca-bg);
@@ -229,6 +231,66 @@
   margin: 0;
   box-shadow: none;
   text-shadow: none;
+}
+
+/* Defend against SillyTavern global bare-element overrides inside .lca-shell */
+.lca-shell input[type="checkbox"],
+.lca-shell input[type="radio"] {
+  -webkit-appearance: auto;
+  -moz-appearance: auto;
+  appearance: auto;
+  outline: none;
+  border: none;
+  background: transparent;
+  width: 15px;
+  height: 15px;
+  position: static;
+}
+
+.lca-shell .lca-select {
+  -webkit-appearance: auto;
+  -moz-appearance: auto;
+  appearance: auto;
+}
+
+.lca-shell .lca-composer-input:focus-visible,
+.lca-shell .lca-code-editor:focus-visible {
+  outline: none;
+}
+
+.lca-shell code {
+  font-family: var(--lca-mono);
+  font-size: 0.88em;
+  background: var(--lca-surface-subtle);
+  color: var(--lca-text);
+  border: none;
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+
+.lca-shell pre code {
+  background: transparent;
+  padding: 0;
+  border: none;
+}
+
+.lca-shell a {
+  color: var(--lca-accent-text);
+  text-decoration: none;
+}
+
+.lca-shell a:hover {
+  text-decoration: underline;
+  filter: none;
+}
+
+.lca-shell hr {
+  background-image: none;
+  background: var(--lca-border);
+  height: 1px;
+  border: 0;
+  opacity: 1;
+  margin: 10px 0;
 }
 
 .lca-shell.is-open {
@@ -365,7 +427,9 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .lca-brand-btn {
@@ -378,6 +442,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
 }
 
 .lca-brand-btn:hover {
@@ -389,6 +454,8 @@
   align-items: center;
   gap: 6px;
   height: 34px;
+  min-width: 0;
+  flex: 0 1 auto;
   max-width: 152px;
   padding: 0 10px;
   border-radius: 10px;
@@ -502,6 +569,7 @@
 .lca-sidebar-scroll {
   flex: 1 1 auto;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   padding-bottom: 16px;
 }
@@ -509,6 +577,7 @@
 .lca-scroll {
   flex: 1 1 auto;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -673,6 +742,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .lca-callout {
@@ -711,6 +782,7 @@
   border: 1px solid var(--lca-border);
   border-radius: var(--lca-radius-sm);
   padding: 10px 12px;
+  max-width: 100%;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -819,6 +891,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1 1 auto;
   min-width: 0;
   border: none;
   background: transparent;
@@ -1001,7 +1074,7 @@
   flex: 0 0 auto;
 }
 
-/* Single-line non-wrapping compact triggers (prevents 360px 2-line wrap bug) */
+/* Single-line non-wrapping compact triggers (prevents 360px 2-line wrap & overflow clip bug) */
 .lca-compact-trigger {
   display: inline-flex;
   align-items: center;
@@ -1016,6 +1089,7 @@
   font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
@@ -1027,6 +1101,8 @@
 }
 
 .lca-compact-trigger-label {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1256,7 +1332,7 @@
   position: absolute;
   z-index: 60;
   min-width: 172px;
-  max-width: min(320px, calc(100vw - 24px));
+  max-width: min(320px, calc(var(--lca-vv-width, 100dvw) - 24px));
   max-height: min(360px, max(140px, calc(var(--lca-vv-height, 100dvh) - 72px)));
   overflow-y: auto;
   background: var(--lca-bg);
@@ -1370,6 +1446,19 @@
   gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.lca-chat-toolbar-left .lca-pill {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+
+.lca-chat-toolbar > .lca-row {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
 }
 
 .lca-chat-session-title {
@@ -1387,7 +1476,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   padding: 8px 14px;
   background: var(--lca-warn-soft);
   border-bottom: 1px solid var(--lca-warn-border);
@@ -1398,6 +1488,7 @@
 .lca-messages {
   flex: 1 1 auto;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
@@ -1460,6 +1551,7 @@
   line-height: 1.68;
 }
 
+.lca-bubble p { margin: 0 0 10px; }
 .lca-bubble p:first-child { margin-top: 0; }
 .lca-bubble p:last-child { margin-bottom: 0; }
 .lca-bubble pre {
@@ -1467,6 +1559,7 @@
   border: 1px solid var(--lca-border);
   border-radius: var(--lca-radius-sm);
   padding: 10px 12px;
+  max-width: 100%;
   overflow-x: auto;
   font-family: var(--lca-mono);
   font-size: 12px;
@@ -1680,6 +1773,10 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+}
+
+.lca-param-grid > * {
+  min-width: 0;
 }
 
 .lca-field {
@@ -2130,6 +2227,8 @@
 .lca-file-path {
   font-family: var(--lca-mono);
   font-size: 12px;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2156,7 +2255,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 7px 10px;
   background: var(--lca-surface);
   border-bottom: 1px solid var(--lca-border);
@@ -2224,8 +2324,8 @@
   top: calc(100% + 6px);
   left: 0;
   z-index: 65;
-  width: min(296px, calc(100vw - 36px));
-  max-width: min(312px, calc(100vw - 28px));
+  width: min(296px, calc(var(--lca-vv-width, 100dvw) - 36px));
+  max-width: min(312px, calc(var(--lca-vv-width, 100dvw) - 28px));
   max-height: min(320px, max(150px, calc(var(--lca-vv-height, 100dvh) - 96px)));
   overflow-y: auto;
   background: var(--lca-bg);
@@ -2296,4 +2396,68 @@
   line-height: 1.4;
   white-space: normal;
   word-break: break-word;
+}
+
+/* ── 360px Narrow Mobile Screen Compact Guard (Zero horizontal overflow, single-line composer bar) ── */
+@media (max-width: 420px) {
+  .lca-header {
+    padding: 0 6px 0 10px;
+    gap: 4px;
+  }
+
+  .lca-header-left {
+    gap: 6px;
+  }
+
+  .lca-env-pill {
+    padding: 0 8px;
+    font-size: 13px;
+    gap: 4px;
+  }
+
+  .lca-icon-btn {
+    width: 34px;
+    height: 34px;
+    min-width: 34px;
+    min-height: 34px;
+  }
+
+  .lca-chat-toolbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .lca-messages {
+    padding: 12px 12px 10px;
+  }
+
+  .lca-composer-wrap {
+    padding: 6px 8px 10px;
+  }
+
+  .lca-double-composer-inner {
+    padding: 9px 8px 7px 11px;
+  }
+
+  .lca-composer-right {
+    gap: 2px;
+  }
+
+  .lca-compact-trigger {
+    padding: 0 5px;
+    font-size: 12px;
+    gap: 3px;
+  }
+
+  .lca-thinking-trigger {
+    padding: 0 6px;
+    font-size: 11px;
+    height: 26px;
+  }
+}
+
+@media (max-width: 350px) {
+  .lca-param-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

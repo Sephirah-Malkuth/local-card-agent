@@ -417,14 +417,43 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     }
   }
 
+  if (source === 'vertexai') {
+    if (typeof oai.vertexai_auth_mode === 'string' && oai.vertexai_auth_mode) {
+      payload.vertexai_auth_mode = oai.vertexai_auth_mode;
+    }
+    if (typeof oai.vertexai_region === 'string' && oai.vertexai_region) {
+      payload.vertexai_region = oai.vertexai_region;
+    }
+    if (typeof oai.vertexai_express_project_id === 'string' && oai.vertexai_express_project_id) {
+      payload.vertexai_express_project_id = oai.vertexai_express_project_id;
+    }
+  }
+
   if (typeof oai.custom_prompt_post_processing === 'string' && oai.custom_prompt_post_processing) {
     payload.custom_prompt_post_processing = oai.custom_prompt_post_processing;
+  }
+  if (typeof oai.use_sysprompt === 'boolean') {
+    payload.use_sysprompt = oai.use_sysprompt;
+  } else if (source === 'claude' && typeof oai.claude_use_sysprompt === 'boolean') {
+    payload.use_sysprompt = oai.claude_use_sysprompt;
+  } else if ((source === 'makersuite' || source === 'vertexai') && typeof oai.use_makersuite_sysprompt === 'boolean') {
+    payload.use_sysprompt = oai.use_makersuite_sysprompt;
   }
   if (typeof oai.claude_use_sysprompt === 'boolean') {
     payload.claude_use_sysprompt = oai.claude_use_sysprompt;
   }
   if (typeof oai.use_makersuite_sysprompt === 'boolean') {
     payload.use_makersuite_sysprompt = oai.use_makersuite_sysprompt;
+  }
+
+  // ST v1.20.1 backend (src/endpoints/backends/chat-completions.js) reads `include_reasoning`
+  // (mapped from oai.show_thoughts in public/scripts/openai.js) rather than `show_thoughts`.
+  // Keep `show_thoughts` as well for legacy fetch-intercept extensions.
+  const hasExplicitReasoningEffort = Boolean(explicitParams.reasoning_effort);
+  if (hasExplicitReasoningEffort || oai.show_thoughts === true) {
+    payload.include_reasoning = true;
+  } else if (typeof oai.show_thoughts === 'boolean') {
+    payload.include_reasoning = oai.show_thoughts;
   }
   if (typeof oai.show_thoughts === 'boolean') {
     payload.show_thoughts = oai.show_thoughts;
@@ -544,12 +573,14 @@ export function readMvuVariablesSnapshot() {
  * so edits take effect immediately without a full browser F5 reload.
  * Redline: strictly NEVER calls Generate(), saveChat(), or substituteParams().
  */
-export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } = {}) {
+export async function refreshStCachesAfterApply({ avatar = '', worldName = '', fetchImpl = null } = {}) {
   const ctx = getContextSafe();
   const result = {
     refreshedCharacters: false,
     refreshedWorldInfo: false,
+    refreshedWorldInfoCache: false,
     emittedEvents: [],
+    stepErrors: [],
     needsManualReload: false,
   };
 
@@ -560,12 +591,18 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
       await getCharsFn();
       result.refreshedCharacters = true;
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    result.stepErrors.push(`getCharacters: ${err?.message || String(err)}`);
   }
 
-  // 2. Refresh ST worldbook list & cached world data
+  // 2. Refresh ST worldbook list & bust stale `worldInfoCache`
+  // In ST v1.20.1 (`public/scripts/world-info.js`), `loadWorldInfo(name)` returns stale cached
+  // data whenever `worldInfoCache.has(name)` is true, and `updateWorldInfoList()` does not clear
+  // the cache. Fetching fresh JSON from `/api/worldinfo/get` and passing it to ST's official
+  // `ctx.saveWorldInfo(name, freshData, true)` updates `worldInfoCache` immediately and emits
+  // `WORLDINFO_UPDATED(name, freshData)` with identical 4-space disk formatting (zero 409 drift).
   let loadedWorldData = null;
+  let worldInfoUpdatedBySave = false;
   if (worldName) {
     try {
       const updateWiList = ctx?.updateWorldInfoList || globalThis.updateWorldInfoList;
@@ -576,24 +613,66 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
     } catch {
       // ignore
     }
-    try {
-      const loadWi = ctx?.loadWorldInfo || globalThis.loadWorldInfo;
-      if (typeof loadWi === 'function') {
-        const loaded = await loadWi(worldName);
-        if (loaded && typeof loaded === 'object') {
-          loadedWorldData = loaded;
+
+    const saveWi = ctx?.saveWorldInfo || globalThis.saveWorldInfo;
+    if (typeof saveWi === 'function') {
+      try {
+        const doFetch = typeof fetchImpl === 'function'
+          ? fetchImpl
+          : (typeof globalThis.fetch === 'function' ? (...args) => globalThis.fetch(...args) : null);
+        if (doFetch) {
+          const resp = await doFetch('/api/worldinfo/get', {
+            method: 'POST',
+            headers: getRequestHeadersSafe(),
+            body: JSON.stringify({ name: worldName }),
+            cache: 'no-cache',
+          });
+          if (resp?.ok) {
+            const freshData = await resp.json().catch(() => null);
+            if (freshData && typeof freshData === 'object' && 'entries' in freshData) {
+              loadedWorldData = freshData;
+              await saveWi(worldName, freshData, true);
+              worldInfoUpdatedBySave = true;
+              result.refreshedWorldInfo = true;
+              result.refreshedWorldInfoCache = true;
+            }
+          }
         }
-        result.refreshedWorldInfo = true;
+      } catch {
+        // Fallback to loadWorldInfo below
+      }
+    }
+
+    if (!worldInfoUpdatedBySave) {
+      try {
+        const loadWi = ctx?.loadWorldInfo || globalThis.loadWorldInfo;
+        if (typeof loadWi === 'function') {
+          const loaded = await loadWi(worldName);
+          if (loaded && typeof loaded === 'object') {
+            loadedWorldData = loaded;
+          }
+          result.refreshedWorldInfo = true;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // Refresh ST's World Info editor UI in-place ONLY if this book is currently open there
+    try {
+      const reloadWiEditor = ctx?.reloadWorldInfoEditor;
+      if (typeof reloadWiEditor === 'function') {
+        reloadWiEditor(worldName, false);
       }
     } catch {
       // ignore
     }
   }
 
-  // 3. Emit ST UI update events defensively if available
+  // 3. Emit ST UI update events defensively (prefer ST v1.20.1 `eventTypes`, fallback `event_types`)
   try {
     const eventSource = ctx?.eventSource;
-    const eventTypes = ctx?.event_types || ctx?.eventTypes || {};
+    const eventTypes = ctx?.eventTypes || ctx?.event_types || {};
     if (eventSource?.emit) {
       if (eventTypes.CHARACTER_EDITED && avatar) {
         const chid = Array.isArray(ctx?.characters)
@@ -605,12 +684,16 @@ export async function refreshStCachesAfterApply({ avatar = '', worldName = '' } 
         }
       }
       if (worldName && eventTypes.WORLDINFO_UPDATED) {
-        if (loadedWorldData) {
+        if (worldInfoUpdatedBySave) {
+          // ST's saveWorldInfo(..., true) already emitted WORLDINFO_UPDATED(worldName, freshData)
+          result.emittedEvents.push('WORLDINFO_UPDATED');
+        } else if (loadedWorldData) {
           await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName, loadedWorldData);
+          result.emittedEvents.push('WORLDINFO_UPDATED');
         } else {
           await eventSource.emit(eventTypes.WORLDINFO_UPDATED, worldName);
+          result.emittedEvents.push('WORLDINFO_UPDATED');
         }
-        result.emittedEvents.push('WORLDINFO_UPDATED');
       }
     }
   } catch {

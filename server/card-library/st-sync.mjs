@@ -709,7 +709,7 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
       const stWorldJson = JSON.stringify(
         convertCharacterBookToStWorldInfo(compiledCard.data.character_book || { entries: [] }),
         null,
-        2,
+        4,
       );
       await atomicWriteFile(worldSafe.absPath, stWorldJson);
       newStWorldHash = sha256(stWorldJson);

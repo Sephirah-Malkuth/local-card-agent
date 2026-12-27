@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包，以及「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出定向功能优化均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **97 / 97（18 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化，以及 SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **103 / 103（19 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
 
 ---
 
@@ -50,6 +50,11 @@
       - `format=json`：同校验策略输出 V2/V3 双兼容标准 JSON（不含封面像素）；
       - `format=zip`：允许半成品（即使存在校验错误或缺少 `card.json`）随时导出纯 `src/` 目录树逃生交接至电脑端 IDE / Vibe Coding；
     - **前端 API 与「导出 ▾」收拢下拉菜单（`client/api-client.js` + `client/export-menu.js` + `card-library-view.js` + `diff-view.js` + `ide-view.js` + `workbench.js` + `style.css`）**：新增 `downloadCardExport(workspaceId, format)`（保留 `downloadCardSrcZip` 兼容封装），将卡库与 Diff 页独立的「导出源码 ZIP」收拢为紧凑的 **「导出 ▾」** 下拉浮层（固定 3 项清晰区分「PNG 成品卡 / JSON 成品卡 / 源码 ZIP 开发源码」），完整接入同屏及跨视图浮层互斥、点击外部与 `Escape` 关闭、下载期按钮防连点禁用、不重置 `.lca-scroll` 滚动位置、成品导出含 warning 温和提示与 360px 窄屏/深浅双主题 `.lca-shell` 样式隔离，并保留卡库「复制路径」按钮；新增 `tests/tri-format-card-export.test.mjs` 全链路验收测试。
+  - ✅ **定向兼容性修复、排错诊断包加固与本地全链路模拟验收（对照 SillyTavern `v1.20.1` + 官方 TavernWeave `v3.3.2`，2026-12-27，103 / 103 全绿）**：
+    - **ST 通道思考与系统提示词字段对齐（`client/st-bridge.js`）**：对照 ST `v1.20.1` `public/scripts/openai.js`（L2858）与 `src/endpoints/backends/chat-completions.js`（L253/359/499/579/1147/2356/2596/2619），在 `buildStGeneratePayload` 补齐 **`include_reasoning`**（显式非空 `reasoning_effort` 或 `oai.show_thoughts === true` 时传 `true`，`AUTO` 留空时忠实透传 `Boolean` 值 `oai.show_thoughts`，并保留 `show_thoughts` 兼容老拦截器），同时补齐 ST 1.19+/1.20.1 统一后的 `use_sysprompt`（兼容旧键 `claude_use_sysprompt`/`use_makersuite_sysprompt`）与 `vertexai_*` 鉴权字段透传；逐源核验 `claude` / `makersuite` / `vertexai` / `openai` / `custom` 均不误拒或冲突我们附带的 `reasoning_effort` / `thinking` / `thinkingConfig`；
+    - **工作台 `z-index` 层级冲突修复 + 360px 窄屏 & ST 宿主样式隔离体检（`style.css` + `client/workbench.js`）**：保持 `.lca-orb: 9990`（高于顶栏 `3005`/`4005`、低于弹窗 `9999`），将 `.lca-backdrop` 升至 `10010`、`.lca-shell` 升至 `10011`（安全压过 `.swipe_left`/`9999` 与 `.ui-front`/`10000`，低于 `.popup .popper-modal`/`29999`）；补齐对 ST 全局 `input[type="checkbox"]`/`select`/`code`/`a`/`hr`/`textarea:focus-visible` 的 `.lca-shell` 样式防御，修复 360px 窄屏顶栏方案胶囊与 `envPopover`（`left: 48px` → `12px`）、底栏长模型名挤压思考档位按钮裁切、聊天顶条长工作区徽标与 IDE 编辑头换行溢出，新增 `@media (max-width: 420px)` 紧凑适配；
+    - **ST `v1.20.1` 热回写事件与 `worldInfoCache` 缓存刷新闭环（`client/st-bridge.js` + `server/card-library/st-sync.mjs`）**：对照 ST `v1.20.1` `public/script.js`（L1332, L10353）、`public/scripts/world-info.js`（L1050, L2083, L2109, L4425, L4442）与 `src/endpoints/worldinfo.js`（L154），核实 `CHARACTER_EDITED`（`{ detail: { id, character } }`）与 `WORLDINFO_UPDATED`（`name, data`）签名完全一致，并修复 `loadWorldInfo` 命中陈旧 `worldInfoCache` 不重拉的实锤隐患——通过 `/api/worldinfo/get` 直读磁盘最新 JSON 并调用 ST 官方 `ctx.saveWorldInfo(worldName, freshData, true)` 立即刷新 `worldInfoCache`（同步配合 `ctx.reloadWorldInfoEditor(worldName, false)` 且避免重复 emit），同时将 `st-sync.mjs` 写盘世界书缩进由 2 空格对齐为 ST 原生 4 空格，彻底杜绝后续热回写哈希漂移误报 409；
+    - **离线单测、排错诊断包盲区补强与本地全链路模拟闭环**：为 `client/api-client.js` 接入统一 `setApiDiagnosticsSink(diagnostics)`（将 TW 拉取/更新、入库/热回写、三合一导出、`/llm/models` 等全部后端 API 非 2xx/网络异常纳入排错报告，不再被 UI toast 静默吞掉），并在 `diagnostics.js` + `llm-dispatcher.js` 补齐 `model`/`reasoningEffort`/`includeReasoning`/`streamChars`/`reasoningChars`/`chunkCount`/`code`/`status`/`ssrfPolicy`/`stShowThoughts` 排错元数据（严守永久脱敏零正文/零密钥）；新增离线测试套件 `tests/st-v120-compat.test.mjs` 与 `diagnostics.test.mjs` 真实故障用例（全仓 **103 / 103** 全绿）；在隔离 `/tmp` 完成**真实官方 `LiarMTTT/TavernWeave` `v3.3.2`（541 文件 / 24 技能）双轨更新 + `check-client.mjs` 自检 + 回滚模拟**，以及**屏蔽 `python3`（模拟 Termux 无 Python）真实 Node HTTP 路由全链路模拟**（入库 → 改源码 → `run_tw_card check` 纯 Node 兜底 + 静态预检 + 世界书模拟 → 单文件撤销 → 三合一导出 PNG/JSON/ZIP 读回 → 409 冲突三选一全覆盖 → 原地热回写零副本 → 检查点时光机与永久原卡还原）。
 
 ---
 
@@ -98,7 +103,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（`bearer`/`x-api-key`/`body` 单通道鉴权、SSRF `safeFetch` 防护、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘与 `.sessions/*.archive.*.json` 归档压缩、SSRF 防护自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用（支持只读 `--check` 诊断与 `--disable`）与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` + `.github/workflows/test.yml` | **18 套 `node:test` 自动化测试（97 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
+| `tests/*.test.mjs` + `.github/workflows/test.yml` | **19 套 `node:test` 自动化测试（103 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、ST `v1.20.1` `include_reasoning`/跨源契约/`worldInfoCache` 刷新/4 空格对齐与 `z-index`/360px CSS 防护、排错诊断包全链路故障采集与永久脱敏、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
 
 ---
 
@@ -111,33 +116,33 @@
    f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"
    ```
 
-### 逐模块真机验收项（手机 Termux + 桌面/云酒馆）
-- [ ] **A. 后端健康与纯 Node 兜底**：打开工作台首页 → 确认绿点连通、用户隔离路径只读展示；手机 Termux 无 `python3` 时确认显示「纯 Node PNG 兜底已就绪」。
-- [ ] **B. 官方 TW 纯 JS 拉取与双轨更新（Phase 2 + 4）**：
-  - [ ] 引导第 2 步或「设置 → 官方 TW 工作区与双轨更新」点击 **「轨道 1 · 直接拉取更新（0 Token）」** → 验证无需 `git`/`tar` 成功拉取 `.agents/skills/` 与 `AGENTS.md`，版本号与技能数正确更新，且已有 `cards/` 不受任何影响；
-  - [ ] 点击 **「从备份回滚」** 验证备份恢复正常；
-  - [ ] 点击 **「轨道 2 · Agent 智能更新」** → 验证先弹出**醒目消耗 Token 警告弹窗**，确认后拉取至隔离暂存目录并可一键发起迁移会话或 0 Token 直接应用。
-- [ ] **C. 卡库双起点 + 外部世界书合并 + 懒加载 Diff + 热回写免 F5（Phase 2）**：
-  - [ ] **起点 1（已有卡入库）**：进入「卡库 → 酒馆卡入库」，选一张带外部绑定世界书的角色卡点「入库改造」→ 确认生成隔离工作区、保留永久原卡备份并合并外部世界书条目；
-  - [ ] **起点 2（新建空卡）**：进入「卡库 → + 新建空卡」，输入角色名创建标准 CCV3 空白卡骨架；
-  - [ ] 在对话中让 Agent 修改 `src/description.md` 与世界书条目（观察 `<<<LCA_WAIT_TOOL>>>` 哨兵截停与工具步骤条）→ 完成后展开底部**折叠改动汇总卡片** → 点击单文件名懒加载红绿 Diff（测试大文件自动 ±5 行折叠）；
-  - [ ] 点击 **「确认应用回酒馆（热回写免 F5）」** → 验证酒馆角色卡与外部世界书已原地更新、**无 `角色A (1)` 副本**、关掉插件抽屉免 F5 即刻生效；
-  - [ ] **冲突三选一**：在酒馆原界面手动改一下角色描述后再次点击应用 → 验证弹出「酒馆端外部手改冲突三选一」弹窗，测试①/②/③及「检查点时光机」还原至任意检查点与「永久原卡备份」。
-  - [ ] **静态预检、单文件撤销与三合一「导出 ▾」**：在 Diff 页运行「0 Token 静态预检」与「0 Token 世界书触发词模拟」，测试单文件「撤销」；在卡库或 Diff 页点「导出 ▾」分别验证导出 **PNG（成品卡）**（拖入酒馆验证封面与世界书/正则完整且酒馆原卡未被静默修改）、**JSON（成品卡）** 与 **源码 ZIP（开发源码）**（解压核验仅含 `src/`、零 `.sessions`/密钥泄漏）。
-- [ ] **D. 按需前端体检 + 完整 `@` 菜单 + 多模型子代理池 + 可选搜索（Phase 3）**：
-  - [ ] 平时正常玩卡验证流畅零卡顿（零 DOM 扫描）；在对话输入栏点 `@` → 依次实测 `@选文件`、`@最近试玩`（1/3/5 楼）、`@前端报错`（按需单次视口快照）、`@当前世界书`、`@MVU状态`，均显示 Token 估算芯片且完全只读不污染聊天；
-  - [ ] 进入「设置 → 子代理模型池与联网搜索」：测试「跟随主模型 / 固定方案 / 多模型池（填特长备注）」，发指令让主模型调用 `spawn_subagent` 协作，测试中途点击【停止】能瞬间熔断子代理；
-  - [ ] 验证联网搜索**默认关闭**（Agent 不可见 `web_search`）；主动开启并填写自配搜索引擎 `URL + API Key` 后验证 `web_search` 可用，且导出的排错报告与 `settings.json` 中绝不出现该 Key。
-- [ ] **E. 纯对话 ↔ IDE 双视图（Phase 4）**：
-  - [ ] 手机窄屏（360px）点击对话顶条「IDE」→ 顶部出现 **`对话 | 文件 | Diff | 检查点`** 4 标签页，切去编辑文件/看 Diff/看检查点再切回「对话」不丢失状态；点「切回纯对话」记忆偏好；
-  - [ ] 宽屏（≥860px）展开三栏 IDE（左文件树含 `卡源码 / TW 只读`、中编辑器/Diff/检查点时光机、右实时对话），手动改源码保存并热回写验证通过。
-- [ ] **F. 排错诊断与防误伤卸载**：复制 Markdown 排错报告核验零密钥/零正文泄漏；用 `scripts/uninstall.mjs --dry-run` 核验所有清理路径精确无误伤。
+### 逐模块验收状态（本地全链路模拟已闭环 vs 剩余极少数真机肉眼项）
+
+> 标注说明：**[本地模拟+源码对照已验]** 表示已对照 SillyTavern `v1.20.1` / 官方 TavernWeave `v3.3.2` 源码，并通过真实 Node HTTP 路由 + 屏蔽 `python3` 子进程 + 离线 102 项自动化测试闭环验证；未勾选 `[ ]` 为仍需在真实手机/桌面浏览器中肉眼确认视觉或第三方宿主交互的最小清单。
+
+- [x] **A. 后端健康与纯 Node 兜底** *(本地模拟+源码对照已验：无 `python3` 隔离环境 `/health` 返回 `python3.available=false`、`nodePngFallbackAvailable=true`，`run_tw_card check` 自动降级 `engine: "node-fallback"` 零报错)*
+- [x] **B. 官方 TW 纯 JS 拉取与双轨更新（Phase 2 + 4）** *(本地模拟+源码对照已验：直连真实 GitHub `LiarMTTT/TavernWeave` `v3.3.2` 实测通过)*：
+  - [x] **轨道 1 · 直接拉取更新（0 Token）**：纯 Node 异步流式解包拉取 541 文件 / 24 技能、保留 `AGENTS.md` 用户区、生成 `.tw-backup`、通过官方 `check-client.mjs`（0 错误 0 警告）且零触碰 `cards/`；
+  - [x] **从备份回滚**：`rollbackTwFromBackup` 精确恢复 `.tw-backup` 且零触碰 `cards/`；
+  - [x] **轨道 2 · Agent 智能更新**：`stageTwSmartUpdate` 隔离暂存至 `tw-staging/` 并生成差异摘要，`applyStagedTwUpdate` 保留用户区并通过自检后自动清理暂存（前端 Token 警告弹窗经 DOM 单测覆盖）。
+- [x] **C. 卡库双起点 + 外部世界书合并 + 懒加载 Diff + 热回写契约 + 409 冲突 + 三合一导出（Phase 2）** *(后端全链路无 Python 真实 HTTP 模拟 + ST `v1.20.1` 源码对照已验)*：
+  - [x] **起点 1（已有卡入库） & 起点 2（新建空卡）**：带外部世界书+局部正则+16×16 封面 PNG 无损入库、保留永久只读原卡备份并合并外部世界书；新建 CCV3 空白卡全通；
+  - [x] **静态预检、世界书触发模拟、单文件撤销与三合一「导出 ▾」**：`check` 零 Token 预检、`simulate-worldbook` 触发模拟、`diff/revert-file` 单文件撤销、`export?format=png|json|zip` 读回校验（PNG 双写 `chara`+`ccv3` 与封面优先级、JSON V3 完整、ZIP 仅含 `src/` 零内部目录/密钥泄漏）全部通过；
+  - [x] **原地热回写零副本 + 409 冲突三选一 + 检查点时光机**：真实 HTTP 实测无 `角色A (1)` 副本、外部世界书 4 空格格式与 ST `src/endpoints/worldinfo.js` 字节对齐零 409 漂移、409 三选一（①/②/③）全部跑通、检查点还原与永久原卡还原通过；ST `v1.20.1` `refreshStCachesAfterApply` 已对齐 `worldInfoCache` 刷新与 `CHARACTER_EDITED`/`WORLDINFO_UPDATED` 签名；
+  - [ ] **真机肉眼终验 C-UI**：在真实 SillyTavern `v1.20.1` 页面确认原地热回写后关闭插件抽屉、无需 F5 立即在聊天/世界书编辑器中看到最新修改，并确认「导出 PNG」拖入酒馆原生导入正常。
+- [x] **D. 按需前端体检 + `@` 菜单 + 多模型子代理池 + 可选搜索（Phase 3）** *(自动化单测与数字模拟已验)*：
+  - [x] 静态红线审计确认零 `MutationObserver`、零平时 DOM 扫描；`@` 5 项只读引用、子代理深度 1 / ST 串行防死锁 / `AbortController` 级联中止、`web_search` 默认关闭零暴露与 `authMode` 单通道脱敏代理均经 102 项自动化测试覆盖；
+  - [ ] **真机肉眼终验 D-LIVE**：在真实酒馆中验证 ST 通道下 Claude / Gemini / DeepSeek 开启底部思考档位后（`include_reasoning: true` 补齐修复）真实思考流返回正常，以及挂载双马尾等 `window.fetch` 拦截插件时的真实穿透效果。
+- [ ] **E. 纯对话 ↔ IDE 双视图 & 360px 移动端真机视觉终验（Phase 4 + P2-8）**：
+  - [x] 已完成 `style.css` `z-index` 层级修复（`10010`/`10011` 压过 ST `9999`/`10000`）+ ST 宿主全局标签样式隔离 + 360px 窄屏静态布局体检与修复；
+  - [ ] **真机肉眼终验 E-UI**：在真实手机（Android Edge / Chrome / SillyDroid `360×650`）与桌面宽屏（≥860px）确认：① 工作台打开时不被 ST `.swipe_left`/悬浮按钮穿模遮挡且不遮挡 ST 29999 顶层模态；② 360px 浅色/深色双主题零横向滚动条、底栏 6 控件单行不裁切、软键盘抬升贴合输入盒；③ 手机端 IDE 4 标签切换与宽屏三栏 IDE 交互流畅。
+- [x] **F. 排错诊断与防误伤卸载** *(自动化单测与红线审计已验：永久脱敏零密钥/零正文泄漏，`scripts/uninstall.mjs --dry-run` 与全量卸载路径精确无误伤)*。
 
 ---
 
 ## 5. 待修正与后续增强清单（P0 & P1 已全部闭环）
 
-> P0 前端接线缺口与 P1 后端/协议增强已全部实现并补齐 `node:test` 自动化验证（当时 64/64，现全仓累计 97/97 全绿）；下方保留闭环记录与剩余 P2 可选/真机终验项：
+> P0 前端接线缺口与 P1 后端/协议增强已全部实现并补齐 `node:test` 自动化验证（当时 64/64，现全仓累计 103/103 全绿）；下方保留闭环记录与剩余 P2 可选/真机终验项：
 
 ### P0 · 前端联动与接口接线缺口（✅ 已全部闭环）
 1. **✅ 顶栏切 API 方案 ↔ Chat / IDE 底栏实时同步 & `onOpenSettings('api')` 直达**

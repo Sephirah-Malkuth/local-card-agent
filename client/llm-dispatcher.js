@@ -228,6 +228,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
   let abortedBySentinel = false;
   let capturedUsage = null;
   let sampledFrames = 0;
+  let chunkCount = 0;
 
   const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
 
@@ -265,6 +266,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
       reasoning: fullReasoning,
       abortedBySentinel: fin.hitSentinel,
       usage: capturedUsage,
+      chunkCount: 1,
     };
   }
 
@@ -302,6 +304,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
     } catch {
       return;
     }
+    chunkCount += 1;
 
     if (onSseFrameSample && sampledFrames < 2) {
       sampledFrames += 1;
@@ -436,6 +439,7 @@ async function consumeStreamResponse(response, internalController, { onDelta, on
     reasoning: fullReasoning,
     abortedBySentinel: abortedBySentinel || finished.hitSentinel,
     usage: capturedUsage,
+    chunkCount,
   };
 }
 
@@ -483,6 +487,8 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
       let respStatus = null;
       let respContentType = '';
       let requestedReasoningEffort = '';
+      let requestedModel = '';
+      let requestedIncludeReasoning = undefined;
 
       const internalController = new AbortController();
       const onExternalAbort = () => {
@@ -502,6 +508,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
             profile.params && typeof profile.params === 'object' ? profile.params : profile,
           );
           requestedReasoningEffort = explicitParams.reasoningEffort || '';
+          requestedModel = String(profile.model || '');
           const customBody = {
             baseUrl: profile.baseUrl,
             apiKey: profile.apiKey || '',
@@ -524,6 +531,10 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
           };
           requestedReasoningEffort = pickExplicitLlmParams(stOverrides).reasoningEffort || '';
           const payload = buildStGeneratePayload(messages, stOverrides);
+          requestedModel = String(payload.model || '');
+          requestedIncludeReasoning = typeof payload.include_reasoning === 'boolean'
+            ? payload.include_reasoning
+            : undefined;
           response = await doFetch(endpoint, {
             method: 'POST',
             headers: getRequestHeadersSafe(),
@@ -563,12 +574,19 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
 
         diagnostics?.recordRequest({
           channel,
+          method: 'POST',
           endpoint,
+          model: requestedModel,
+          reasoningEffort: requestedReasoningEffort || null,
+          includeReasoning: requestedIncludeReasoning,
           status: respStatus,
           contentType: respContentType,
           durationMs: Date.now() - startedAt,
           ok: true,
           abortedBySentinel: result.abortedBySentinel,
+          streamChars: result.text?.length || 0,
+          reasoningChars: result.reasoning?.length || 0,
+          chunkCount: result.chunkCount || 0,
           usage: result.usage || null,
           sseFrames,
         });
@@ -578,8 +596,13 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
         const abortedByUser = Boolean(externalSignal?.aborted);
         diagnostics?.recordRequest({
           channel,
+          method: 'POST',
           endpoint,
-          status: respStatus,
+          model: requestedModel,
+          reasoningEffort: requestedReasoningEffort || null,
+          includeReasoning: requestedIncludeReasoning,
+          status: respStatus ?? error?.status ?? null,
+          code: error?.code || null,
           contentType: respContentType,
           durationMs: Date.now() - startedAt,
           ok: false,

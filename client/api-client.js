@@ -1,7 +1,49 @@
 import { API_BASE, DEFAULT_WORKSPACE_ID } from '../shared/constants.js';
 import { getRequestHeadersSafe } from './st-bridge.js';
 
+let apiDiagnosticsSink = null;
+
+/**
+ * Registers the workbench diagnostics collector so ALL backend API failures
+ * (TW pull/update, card import/apply/export, /llm/models, session persistence, etc.)
+ * are captured into the redacted diagnostic report instead of disappearing into UI toasts.
+ */
+export function setApiDiagnosticsSink(sink) {
+  apiDiagnosticsSink = sink && typeof sink === 'object' ? sink : null;
+}
+
+function shouldRecordSuccessEndpoint(method, pathSuffix) {
+  const m = String(method || 'GET').toUpperCase();
+  const clean = String(pathSuffix || '').split('?')[0];
+  if (m === 'GET') {
+    return /\/export(?:-zip)?$/.test(clean);
+  }
+  return /\/(?:apply|import-from-st|create-blank|upload|restore|archive|models)$|^\/tw\/(?:pull|update|check|rollback)/.test(clean);
+}
+
+function recordPluginApiOutcome({ method, pathSuffix, status = null, contentType = '', durationMs = 0, ok = false, code = null, error = null }) {
+  if (!apiDiagnosticsSink) return;
+  const cleanPath = String(pathSuffix || '').split('?')[0];
+  if (!ok || shouldRecordSuccessEndpoint(method, pathSuffix)) {
+    apiDiagnosticsSink.recordRequest?.({
+      channel: 'plugin-api',
+      method,
+      endpoint: `${API_BASE}${pathSuffix}`,
+      status,
+      contentType,
+      durationMs,
+      ok,
+      code,
+      error: error ? (error.message || String(error)) : null,
+    });
+  }
+  if (!ok && error) {
+    apiDiagnosticsSink.recordError?.(`api:${method} ${cleanPath}`, error);
+  }
+}
+
 async function requestJson(method, pathSuffix, body = undefined, signal = undefined) {
+  const startedAt = Date.now();
   const opts = {
     method,
     headers: getRequestHeadersSafe(),
@@ -11,7 +53,25 @@ async function requestJson(method, pathSuffix, body = undefined, signal = undefi
     opts.body = JSON.stringify(body);
   }
 
-  const resp = await fetch(`${API_BASE}${pathSuffix}`, opts);
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}${pathSuffix}`, opts);
+  } catch (netErr) {
+    if (netErr?.name !== 'AbortError') {
+      recordPluginApiOutcome({
+        method,
+        pathSuffix,
+        status: null,
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        code: 'NETWORK_ERROR',
+        error: netErr,
+      });
+    }
+    throw netErr;
+  }
+
+  const contentType = String(resp.headers?.get?.('content-type') || '');
   const text = await resp.text();
   let data = null;
   let parseFailed = false;
@@ -28,14 +88,42 @@ async function requestJson(method, pathSuffix, body = undefined, signal = undefi
     err.status = resp.status;
     err.code = data?.code || 'API_ERROR';
     err.data = data;
+    recordPluginApiOutcome({
+      method,
+      pathSuffix,
+      status: resp.status,
+      contentType,
+      durationMs: Date.now() - startedAt,
+      ok: false,
+      code: err.code,
+      error: err,
+    });
     throw err;
   }
   if (parseFailed) {
     const err = new Error('服务端返回了非 JSON 响应（可能酒馆登录态已失效或 Server Plugin 路由异常）。');
     err.status = resp.status;
     err.code = 'INVALID_JSON_RESPONSE';
+    recordPluginApiOutcome({
+      method,
+      pathSuffix,
+      status: resp.status,
+      contentType,
+      durationMs: Date.now() - startedAt,
+      ok: false,
+      code: err.code,
+      error: err,
+    });
     throw err;
   }
+  recordPluginApiOutcome({
+    method,
+    pathSuffix,
+    status: resp.status,
+    contentType,
+    durationMs: Date.now() - startedAt,
+    ok: true,
+  });
   return data;
 }
 
@@ -225,16 +313,32 @@ function parseDownloadFilename(contentDisposition, fallbackName) {
 }
 
 export async function downloadCardExport(workspaceId = DEFAULT_WORKSPACE_ID, format = 'png') {
+  const startedAt = Date.now();
   const fmt = String(format || 'png').trim().toLowerCase();
+  const pathSuffix = `/cards/${encodeURIComponent(workspaceId)}/export?format=${encodeURIComponent(fmt)}`;
   const headers = getRequestHeadersSafe();
   delete headers['Content-Type'];
-  const resp = await fetch(
-    `${API_BASE}/cards/${encodeURIComponent(workspaceId)}/export?format=${encodeURIComponent(fmt)}`,
-    {
+  let resp;
+  try {
+    resp = await fetch(`${API_BASE}${pathSuffix}`, {
       method: 'GET',
       headers,
-    },
-  );
+    });
+  } catch (netErr) {
+    if (netErr?.name !== 'AbortError') {
+      recordPluginApiOutcome({
+        method: 'GET',
+        pathSuffix,
+        status: null,
+        durationMs: Date.now() - startedAt,
+        ok: false,
+        code: 'NETWORK_ERROR',
+        error: netErr,
+      });
+    }
+    throw netErr;
+  }
+  const contentType = String(resp.headers?.get?.('content-type') || '');
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
     let msg = `导出失败（HTTP ${resp.status}）`;
@@ -252,6 +356,16 @@ export async function downloadCardExport(workspaceId = DEFAULT_WORKSPACE_ID, for
     err.status = resp.status;
     err.code = code;
     err.data = data;
+    recordPluginApiOutcome({
+      method: 'GET',
+      pathSuffix,
+      status: resp.status,
+      contentType,
+      durationMs: Date.now() - startedAt,
+      ok: false,
+      code,
+      error: err,
+    });
     throw err;
   }
   const blob = await resp.blob();
@@ -262,6 +376,14 @@ export async function downloadCardExport(workspaceId = DEFAULT_WORKSPACE_ID, for
   );
   const rawWarnings = Number.parseInt(String(resp.headers?.get?.('x-lca-lint-warnings') || '0'), 10);
   const warningCount = Number.isFinite(rawWarnings) && rawWarnings > 0 ? rawWarnings : 0;
+  recordPluginApiOutcome({
+    method: 'GET',
+    pathSuffix,
+    status: resp.status,
+    contentType,
+    durationMs: Date.now() - startedAt,
+    ok: true,
+  });
   return { blob, filename, format: fmt, warningCount };
 }
 

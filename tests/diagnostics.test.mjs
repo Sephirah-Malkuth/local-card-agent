@@ -8,6 +8,7 @@ import {
   sanitizeUrlToOrigin,
 } from '../client/diagnostics.js';
 import { createLlmDispatcher } from '../client/llm-dispatcher.js';
+import * as apiClient from '../client/api-client.js';
 import { CHANNEL_MODES } from '../shared/constants.js';
 
 test('redactSensitiveText permanently strips API keys, Bearer tokens, CSRF tokens, and URL query strings', () => {
@@ -199,8 +200,89 @@ test('llm-dispatcher records content-free SSE frame skeletons into diagnostics',
   const report = diag.buildReport();
   assert.equal(report.recentRequests.length, 1);
   assert.equal(report.recentRequests[0].ok, true);
+  assert.equal(report.recentRequests[0].model, 'gpt-4o');
+  assert.equal(report.recentRequests[0].streamChars, 8);
+  assert.equal(report.recentRequests[0].chunkCount, 1);
   assert.equal(report.recentRequests[0].sseFrames.length, 1);
   const serialized = JSON.stringify(report.recentRequests[0]);
   assert.ok(!serialized.includes('绝密剧情回复内容'));
   assert.ok(serialized.includes('<str:len=8>'));
+});
+
+test('diagnostics captures real plugin-api failures (TW 502, apply 409, export 400) & pipeline metadata without leaking secrets', async (t) => {
+  const prevST = globalThis.SillyTavern;
+  const prevFetch = globalThis.fetch;
+  const diag = createDiagnosticsCollector();
+  apiClient.setApiDiagnosticsSink(diag);
+  t.after(() => {
+    apiClient.setApiDiagnosticsSink(null);
+    if (prevST === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = prevST;
+    globalThis.fetch = prevFetch;
+  });
+
+  globalThis.SillyTavern = {
+    getContext: () => ({
+      mainApi: 'openai',
+      getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-secret-999' }),
+      chatCompletionSettings: {
+        chat_completion_source: 'claude',
+        claude_model: 'claude-opus-4-7',
+        show_thoughts: true,
+      },
+    }),
+  };
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/tw/pull')) {
+      return new Response(
+        JSON.stringify({ ok: false, code: 'TW_FETCH_FAILED', error: '拉取官方 TW 失败 Bearer secret_leak_abc' }),
+        { status: 502, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    if (String(url).includes('/export?format=png')) {
+      return new Response(
+        JSON.stringify({ ok: false, code: 'CARD_VALIDATION_FAILED', error: '缺少必填字段 name' }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ ok: false, code: 'ST_CONFLICT', error: '检测到酒馆外部修改冲突' }),
+      { status: 409, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  await assert.rejects(() => apiClient.pullTw());
+  await assert.rejects(() => apiClient.applyCardToSt('ws1'));
+  await assert.rejects(() => apiClient.downloadCardExport('ws1', 'png'));
+
+  const report = diag.buildReport({
+    health: {
+      ok: true,
+      nodePngFallbackAvailable: true,
+      ssrfPolicy: { mode: 'allow_private', allowlistCount: 0 },
+    },
+    activeView: 'diff',
+  });
+  const md = diag.formatMarkdown(report);
+
+  assert.equal(report.recentRequests.length, 3);
+  assert.deepEqual(
+    report.recentRequests.map((r) => ({ status: r.status, code: r.code })),
+    [
+      { status: 502, code: 'TW_FETCH_FAILED' },
+      { status: 409, code: 'ST_CONFLICT' },
+      { status: 400, code: 'CARD_VALIDATION_FAILED' },
+    ],
+  );
+  assert.equal(report.recentErrors.length, 3);
+  assert.equal(report.recentErrors[0].code, 'TW_FETCH_FAILED');
+  assert.equal(report.recentErrors[0].status, 502);
+  assert.equal(report.backendHealth.nodePngFallbackAvailable, true);
+  assert.equal(report.backendHealth.ssrfPolicy.mode, 'allow_private');
+  assert.equal(report.pipeline.stActiveModel, 'claude-opus-4-7');
+  assert.equal(report.pipeline.stShowThoughts, true);
+  assert.ok(!md.includes('secret_leak_abc'), 'Must redact Bearer secret even inside backend error message');
+  assert.ok(!md.includes('csrf-secret-999'), 'Must never include CSRF token');
+  assert.ok(md.includes('TW_FETCH_FAILED') && md.includes('CARD_VALIDATION_FAILED') && md.includes('ST_CONFLICT'));
 });

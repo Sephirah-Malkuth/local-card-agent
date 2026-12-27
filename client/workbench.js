@@ -57,6 +57,7 @@ export function createWorkbench() {
 
   const diagnostics = createDiagnosticsCollector();
   diagnostics.attachGlobalErrorListeners();
+  apiClient.setApiDiagnosticsSink(diagnostics);
 
   // Zero-idle-cost on-demand frontend inspector (only 2 passive error listeners at idle; 0 DOM scan)
   const frontendInspector = createFrontendInspector();
@@ -180,8 +181,9 @@ export function createWorkbench() {
   const envPopover = document.createElement('div');
   envPopover.className = 'lca-popover';
   envPopover.style.top = '48px';
-  envPopover.style.left = '48px';
+  envPopover.style.left = '12px';
   envPopover.style.minWidth = '232px';
+  envPopover.style.maxWidth = 'calc(100% - 24px)';
   envPopover.style.display = 'none';
 
   header.append(headerLeft, headerActions, envPopover);
@@ -904,6 +906,7 @@ export function createWorkbench() {
       isOpen = false;
       agentRunner.stop();
       diagnostics.detachGlobalErrorListeners();
+      apiClient.setApiDiagnosticsSink(null);
       frontendInspector.detach();
       unmountActiveView();
       viewport.destroy();

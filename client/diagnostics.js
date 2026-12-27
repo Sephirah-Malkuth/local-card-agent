@@ -1,7 +1,8 @@
 import { PLUGIN_ID, PLUGIN_VERSION, pickExplicitLlmParams } from '../shared/constants.js';
-import { getSettings } from './storage.js';
+import { getActiveReasoningEffort, getSettings } from './storage.js';
 import {
   getActivePresetName,
+  getActiveStModelName,
   getChatCompletionSettings,
   getMainApi,
   listPresetPromptEntries,
@@ -35,7 +36,7 @@ export function redactSensitiveText(input) {
   text = text.replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, '[REDACTED_KEY]');
   text = text.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED_KEY]');
   text = text.replace(
-    /((?:api[_-]?key|authorization|proxy[_-]?password|x-csrf-token|access[_-]?token|secret)\s*[:=]\s*["']?)([^"'\s,;}\n]{4,})/gi,
+    /((?:api[_-]?key|x-api-key|anthropic-api-key|authorization|proxy[_-]?password|x-csrf-token|access[_-]?token|cookie|secret)\s*[:=]\s*["']?)([^"'\s,;}\n]{4,})/gi,
     '$1[REDACTED]',
   );
 
@@ -103,29 +104,35 @@ export function createDiagnosticsCollector() {
   let onUnhandledRejection = null;
 
   function recordRequest(entry) {
-    pushRing(
-      requests,
-      {
-        ts: new Date().toISOString(),
-        channel: String(entry?.channel || ''),
-        endpoint: redactSensitiveText(entry?.endpoint || ''),
-        status: entry?.status ?? null,
-        contentType: String(entry?.contentType || '').slice(0, 80),
-        durationMs: Number.isFinite(Number(entry?.durationMs)) ? Math.round(Number(entry.durationMs)) : null,
-        ok: Boolean(entry?.ok),
-        abortedBySentinel: Boolean(entry?.abortedBySentinel),
-        abortedByUser: Boolean(entry?.abortedByUser),
-        usage: entry?.usage && typeof entry.usage === 'object' ? {
-          promptTokens: Number(entry.usage.promptTokens) || 0,
-          completionTokens: Number(entry.usage.completionTokens) || 0,
-          totalTokens: Number(entry.usage.totalTokens) || 0,
-          source: String(entry.usage.source || ''),
-        } : null,
-        sseFrames: Array.isArray(entry?.sseFrames) ? entry.sseFrames.slice(0, 2) : [],
-        error: entry?.error ? redactSensitiveText(String(entry.error).slice(0, 300)) : null,
-      },
-      MAX_REQUEST_LOGS,
-    );
+    const item = {
+      ts: new Date().toISOString(),
+      channel: String(entry?.channel || ''),
+      endpoint: redactSensitiveText(entry?.endpoint || ''),
+      status: entry?.status ?? null,
+      contentType: String(entry?.contentType || '').slice(0, 80),
+      durationMs: Number.isFinite(Number(entry?.durationMs)) ? Math.round(Number(entry.durationMs)) : null,
+      ok: Boolean(entry?.ok),
+      abortedBySentinel: Boolean(entry?.abortedBySentinel),
+      abortedByUser: Boolean(entry?.abortedByUser),
+      usage: entry?.usage && typeof entry.usage === 'object' ? {
+        promptTokens: Number(entry.usage.promptTokens) || 0,
+        completionTokens: Number(entry.usage.completionTokens) || 0,
+        totalTokens: Number(entry.usage.totalTokens) || 0,
+        source: String(entry.usage.source || ''),
+      } : null,
+      sseFrames: Array.isArray(entry?.sseFrames) ? entry.sseFrames.slice(0, 2) : [],
+      error: entry?.error ? redactSensitiveText(String(entry.error).slice(0, 300)) : null,
+    };
+    if (entry?.method) item.method = String(entry.method).toUpperCase().slice(0, 12);
+    if (entry?.code) item.code = String(entry.code).slice(0, 64);
+    if (entry?.model) item.model = redactSensitiveText(String(entry.model)).slice(0, 120);
+    if (entry?.reasoningEffort) item.reasoningEffort = String(entry.reasoningEffort).slice(0, 24);
+    if (typeof entry?.includeReasoning === 'boolean') item.includeReasoning = entry.includeReasoning;
+    if (Number.isFinite(Number(entry?.streamChars))) item.streamChars = Math.max(0, Math.round(Number(entry.streamChars)));
+    if (Number.isFinite(Number(entry?.reasoningChars))) item.reasoningChars = Math.max(0, Math.round(Number(entry.reasoningChars)));
+    if (Number.isFinite(Number(entry?.chunkCount))) item.chunkCount = Math.max(0, Math.round(Number(entry.chunkCount)));
+
+    pushRing(requests, item, MAX_REQUEST_LOGS);
   }
 
   function recordTool(entry) {
@@ -168,17 +175,23 @@ export function createDiagnosticsCollector() {
     const stack = errorLike instanceof Error && errorLike.stack
       ? errorLike.stack.split('\n').slice(0, 6).join('\n')
       : null;
+    const code = errorLike && typeof errorLike === 'object' && errorLike.code
+      ? String(errorLike.code).slice(0, 64)
+      : null;
+    const status = errorLike && typeof errorLike === 'object' && Number.isFinite(Number(errorLike.status))
+      ? Number(errorLike.status)
+      : null;
 
-    pushRing(
-      errors,
-      {
-        ts: new Date().toISOString(),
-        source: String(source || 'plugin'),
-        message: redactSensitiveText(message).slice(0, 300),
-        stack: stack ? redactSensitiveText(stack).slice(0, 800) : null,
-      },
-      MAX_ERROR_LOGS,
-    );
+    const item = {
+      ts: new Date().toISOString(),
+      source: String(source || 'plugin'),
+      message: redactSensitiveText(message).slice(0, 300),
+      stack: stack ? redactSensitiveText(stack).slice(0, 800) : null,
+    };
+    if (code) item.code = code;
+    if (status !== null) item.status = status;
+
+    pushRing(errors, item, MAX_ERROR_LOGS);
   }
 
   function attachGlobalErrorListeners() {
@@ -294,6 +307,8 @@ export function createDiagnosticsCollector() {
             workspacePathDisplay: health.workspacePathDisplay || null,
             nodeVersion: health.nodeVersion || null,
             python3: health.python3 || null,
+            nodePngFallbackAvailable: health.nodePngFallbackAvailable ?? null,
+            ssrfPolicy: health.ssrfPolicy || null,
             twWorkspace: health.twWorkspace || null,
           }
         : {
@@ -304,7 +319,10 @@ export function createDiagnosticsCollector() {
         channel: settings.channel,
         stMainApi: getMainApi() || null,
         stChatCompletionSource: oai?.chat_completion_source || null,
+        stActiveModel: getActiveStModelName() || null,
         stModelOverride: settings.stModelOverride || null,
+        stShowThoughts: typeof oai?.show_thoughts === 'boolean' ? oai.show_thoughts : null,
+        activeReasoningEffort: getActiveReasoningEffort() || 'auto',
         stActivePresetName: getActivePresetName() || null,
         customProfileSummary: activeCustom
           ? {
@@ -317,6 +335,7 @@ export function createDiagnosticsCollector() {
         subagentMode: settings.subagent?.mode || 'follow_main',
         subagentPoolCount: Array.isArray(settings.subagent?.pool) ? settings.subagent.pool.length : 0,
         webSearchEnabled: Boolean(settings.webSearch?.enabled),
+        webSearchAuthMode: settings.webSearch?.enabled ? (settings.webSearch.authMode || 'bearer') : null,
         webSearchOrigin: settings.webSearch?.enabled ? sanitizeUrlToOrigin(settings.webSearch.endpointUrl) : null,
         selectedPresetPromptCount: checkedPresetEntries.length,
         selectedPresetEntriesMeta: checkedPresetEntries,
@@ -326,6 +345,7 @@ export function createDiagnosticsCollector() {
       },
       uiState: {
         activeView,
+        theme: settings.theme || 'light',
         workbenchViewMode: settings.workbenchViewMode || 'chat',
         windowMode: settings.windowMode,
         entries: settings.entries,
