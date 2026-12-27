@@ -8,6 +8,7 @@ import {
   STORAGE_KEYS,
   SUBAGENT_MODES,
   THEME_MODES,
+  WEB_SEARCH_AUTH_MODES,
   WINDOW_MODES,
   WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
@@ -53,6 +54,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
     enabled: false, // STRICTLY disabled by default; NEVER stores apiKey!
     endpointUrl: '',
     method: 'POST',
+    authMode: WEB_SEARCH_AUTH_MODES.BEARER,
     queryParam: 'q',
     maxResults: DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
   },
@@ -139,10 +141,15 @@ function normalizeSubagentConfig(raw) {
 
 function normalizeWebSearchConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const rawAuthMode = String(src.authMode || WEB_SEARCH_AUTH_MODES.BEARER).trim().toLowerCase();
+  const authMode = Object.values(WEB_SEARCH_AUTH_MODES).includes(rawAuthMode)
+    ? rawAuthMode
+    : WEB_SEARCH_AUTH_MODES.BEARER;
   return {
     enabled: Boolean(src.enabled),
     endpointUrl: String(src.endpointUrl || '').trim(),
     method: String(src.method || 'POST').toUpperCase() === 'GET' ? 'GET' : 'POST',
+    authMode,
     queryParam: String(src.queryParam || 'q').trim().slice(0, 40) || 'q',
     maxResults: Math.max(
       1,

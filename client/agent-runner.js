@@ -494,6 +494,7 @@ export function createAgentRunner({
           endpointUrl: wsCfg.endpointUrl,
           apiKey: getWebSearchApiKeyFn(),
           method: wsCfg.method,
+          authMode: wsCfg.authMode,
           queryParam: wsCfg.queryParam,
           query: call.args?.query,
           maxResults: call.args?.max_results || wsCfg.maxResults,

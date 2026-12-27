@@ -9,6 +9,7 @@ import {
   toUpstreamLlmParams,
 } from '../shared/constants.js';
 import { PROTOCOL_MARKERS, createSentinelScanner } from '../shared/tool-protocol.js';
+import { assertSafeOutboundUrl, safeFetch } from './net-guard.mjs';
 import { WorkspaceError } from './user-workspace.mjs';
 
 const MODELS_FETCH_TIMEOUT_MS = 15_000;
@@ -178,7 +179,7 @@ export async function fetchCustomModelsProxy(body, { req = null, res = null } = 
   try {
     for (let i = 0; i < candidates.length; i += 1) {
       const endpointUrl = candidates[i];
-      const resp = await fetch(endpointUrl, {
+      const resp = await safeFetch(endpointUrl, {
         method: 'GET',
         headers,
         signal: controller.signal,
@@ -359,8 +360,11 @@ export async function streamCustomLlmProxy(req, res, body) {
   let endpointUrl;
   try {
     endpointUrl = resolveChatCompletionsEndpoint(baseUrl);
+    await assertSafeOutboundUrl(endpointUrl);
   } catch (error) {
-    res.status(400).json({ ok: false, error: error.message });
+    const status = error instanceof WorkspaceError ? error.statusCode : 400;
+    const code = error instanceof WorkspaceError ? error.code : 'INVALID_BASE_URL';
+    res.status(status).json({ ok: false, code, error: error.message });
     return;
   }
 
@@ -434,7 +438,7 @@ export async function streamCustomLlmProxy(req, res, body) {
   let capturedUsage = null;
 
   try {
-    let upstreamResp = await fetch(endpointUrl, {
+    let upstreamResp = await safeFetch(endpointUrl, {
       method: 'POST',
       headers,
       body: JSON.stringify(upstreamPayload),
@@ -476,7 +480,7 @@ export async function streamCustomLlmProxy(req, res, body) {
         res.end();
         return;
       }
-      upstreamResp = await fetch(endpointUrl, {
+      upstreamResp = await safeFetch(endpointUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify(upstreamPayload),
@@ -681,6 +685,16 @@ export async function streamCustomLlmProxy(req, res, body) {
     }
     if (controller.signal.aborted) {
       if (!res.writableEnded) res.end();
+      return;
+    }
+    if (error instanceof WorkspaceError) {
+      writeSseEvent(res, {
+        type: 'error',
+        status: error.statusCode,
+        code: error.code,
+        error: redactSecret(error.message, apiKey),
+      });
+      res.end();
       return;
     }
     const safeMsg = redactSecret(error?.message || '自定义 API 请求失败', apiKey);

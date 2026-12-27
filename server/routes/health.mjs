@@ -8,6 +8,7 @@ import {
 } from '../../shared/constants.js';
 import { ensureWorkspaceDirs } from '../user-workspace.mjs';
 import { getTwStatus } from '../tw-updater.mjs';
+import { getSsrfPolicySummary } from '../net-guard.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -59,6 +60,7 @@ export function registerHealthRoutes(router) {
         nodeVersion: process.version,
         python3,
         nodePngFallbackAvailable: true,
+        ssrfPolicy: getSsrfPolicySummary(),
         twWorkspace: twStatus,
         defaultWorkspaceId: DEFAULT_WORKSPACE_ID,
       });

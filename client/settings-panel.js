@@ -7,6 +7,7 @@ import {
   REASONING_EFFORT_OPTIONS,
   SUBAGENT_MODES,
   THEME_MODES,
+  WEB_SEARCH_AUTH_MODES,
   WINDOW_MODES,
   WORKBENCH_VIEW_MODES,
   normalizeLlmParams,
@@ -283,6 +284,7 @@ export function renderSettingsPanel(container, {
         enabled: Boolean(ws.enabled),
         endpointUrl: ws.endpointUrl || '',
         method: ws.method || 'POST',
+        authMode: ws.authMode || WEB_SEARCH_AUTH_MODES.BEARER,
         queryParam: ws.queryParam || 'q',
         maxResults: ws.maxResults || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
         apiKey: getWebSearchApiKey(),
@@ -1517,6 +1519,7 @@ export function renderSettingsPanel(container, {
         enabled: Boolean(ws.enabled),
         endpointUrl: ws.endpointUrl || '',
         method: ws.method || 'POST',
+        authMode: ws.authMode || WEB_SEARCH_AUTH_MODES.BEARER,
         queryParam: ws.queryParam || 'q',
         maxResults: ws.maxResults || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
         apiKey: getWebSearchApiKey(),
@@ -1697,6 +1700,22 @@ export function renderSettingsPanel(container, {
       ]);
       methodSelect.value = webSearchDraft.method;
 
+      const authModeSelect = el('select', {
+        className: 'lca-select',
+        onChange: (e) => {
+          webSearchDraft.authMode = e.target.value;
+          render();
+        },
+      }, [
+        el('option', { value: WEB_SEARCH_AUTH_MODES.BEARER, textContent: 'Bearer Header（默认，Authorization: Bearer）' }),
+        el('option', { value: WEB_SEARCH_AUTH_MODES.X_API_KEY, textContent: 'X-API-Key Header（如 Serper / Brave）' }),
+        el('option', { value: WEB_SEARCH_AUTH_MODES.BODY, textContent: 'POST JSON Body（api_key 字段，如 Tavily）' }),
+      ]);
+      authModeSelect.value = webSearchDraft.authMode || WEB_SEARCH_AUTH_MODES.BEARER;
+
+      const isGetEffective = webSearchDraft.method === 'GET'
+        || /(?:\{query\}|%7bquery%7d)/i.test(webSearchDraft.endpointUrl || '');
+
       const searchKeyInput = el('input', {
         className: 'lca-input',
         type: showSearchKeyPlain ? 'text' : 'password',
@@ -1733,6 +1752,16 @@ export function renderSettingsPanel(container, {
             toggleSearchKeyBtn,
           ]),
         ]),
+        el('div', { className: 'lca-field' }, [
+          el('label', { textContent: '密钥传递方式（严格单通道发送，绝不重复外泄）' }),
+          authModeSelect,
+        ]),
+        isGetEffective && webSearchDraft.authMode === WEB_SEARCH_AUTH_MODES.BODY
+          ? el('div', {
+              className: 'lca-callout is-warn',
+              textContent: '提示：POST JSON Body（api_key）仅适用于 POST 请求。当前为 GET 模式或 URL 含 {query}，请改选 Bearer Header 或 X-API-Key Header。',
+            })
+          : null,
         el('div', { className: 'lca-param-grid' }, [
           el('div', { className: 'lca-field' }, [
             el('label', { textContent: '请求方式' }),
@@ -1781,11 +1810,18 @@ export function renderSettingsPanel(container, {
                 notifyChange('搜索 URL 格式无效，必须以 http:// 或 https:// 开头。', true);
                 return;
               }
+              const effGet = webSearchDraft.method === 'GET'
+                || /(?:\{query\}|%7bquery%7d)/i.test(url);
+              if (effGet && webSearchDraft.authMode === WEB_SEARCH_AUTH_MODES.BODY && webSearchDraft.apiKey.trim()) {
+                notifyChange('GET 请求不支持 body 传递 API Key，请改用 Bearer Header 或 X-API-Key Header。', true);
+                return;
+              }
               updateSettings({
                 webSearch: {
                   enabled: true,
                   endpointUrl: url,
                   method: webSearchDraft.method,
+                  authMode: webSearchDraft.authMode || WEB_SEARCH_AUTH_MODES.BEARER,
                   queryParam: webSearchDraft.queryParam,
                   maxResults: Number(webSearchDraft.maxResults) || DEFAULT_LIMITS.WEB_SEARCH_DEFAULT_RESULTS,
                 },

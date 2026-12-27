@@ -173,6 +173,12 @@ export const CHANNEL_MODES = Object.freeze({
   CUSTOM: 'custom',
 });
 
+export const WEB_SEARCH_AUTH_MODES = Object.freeze({
+  BEARER: 'bearer',
+  X_API_KEY: 'x-api-key',
+  BODY: 'body',
+});
+
 export const DEFAULT_LLM_PARAMS = Object.freeze({
   temperature: null,
   topP: null,

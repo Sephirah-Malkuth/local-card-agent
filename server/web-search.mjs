@@ -1,4 +1,5 @@
-import { DEFAULT_LIMITS } from '../shared/constants.js';
+import { DEFAULT_LIMITS, WEB_SEARCH_AUTH_MODES } from '../shared/constants.js';
+import { safeFetch } from './net-guard.mjs';
 import { WorkspaceError } from './user-workspace.mjs';
 
 const activeSearchControllers = new Set();
@@ -138,18 +139,41 @@ function formatTruncatedOutput({ query, answer, items, fallbackRawText }) {
   return { text: fullText, truncated: false };
 }
 
+const ALLOWED_AUTH_MODES = new Set(Object.values(WEB_SEARCH_AUTH_MODES));
+
+function resolveSearchAuthMode(rawMode) {
+  if (rawMode === undefined || rawMode === null || String(rawMode).trim() === '') {
+    return WEB_SEARCH_AUTH_MODES.BEARER;
+  }
+  const normalized = String(rawMode).trim().toLowerCase();
+  if (!ALLOWED_AUTH_MODES.has(normalized)) {
+    throw new WorkspaceError(
+      `不支持的搜索密钥传递方式："${rawMode}"（仅支持 bearer / x-api-key / body）。`,
+      400,
+      'INVALID_SEARCH_AUTH_MODE',
+    );
+  }
+  return normalized;
+}
+
 /**
  * Executes an opt-in user-configured web search request via transient in-memory apiKey.
  * Strict redlines:
  * - apiKey is NEVER written to disk and NEVER logged.
+ * - apiKey is sent via ONE explicit authMode channel (bearer / x-api-key / body) only.
+ * - All outbound targets & redirect hops pass `safeFetch` SSRF validation.
  * - All errors are redacted before returning to client.
  * - Response content is strictly truncated to WEB_SEARCH_MAX_CHARS (8000) to avoid context blowup.
  */
-export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.fetch } = {}) {
+export async function executeWebSearchProxy(
+  body = {},
+  { fetchImpl = globalThis.fetch, lookupImpl, policy, allowlist } = {},
+) {
   const endpointUrl = String(body.endpointUrl || '').trim();
   const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
   const query = String(body.query || '').trim();
   const method = String(body.method || 'POST').trim().toUpperCase() === 'GET' ? 'GET' : 'POST';
+  const authMode = resolveSearchAuthMode(body.authMode);
   const queryParam = String(body.queryParam || 'q').trim() || 'q';
   const maxResults = Math.max(
     1,
@@ -168,16 +192,29 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
   const headers = {
     Accept: 'application/json, text/plain;q=0.9',
   };
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-    headers['X-API-Key'] = apiKey;
-  }
 
   let targetUrl = parsedUrl.toString();
   const fetchOpts = { method, headers };
   const hasQueryPlaceholder = /(?:\{query\}|%7bquery%7d)/i.test(targetUrl);
+  const effectiveMethod = method === 'GET' || hasQueryPlaceholder ? 'GET' : 'POST';
 
-  if (method === 'GET' || hasQueryPlaceholder) {
+  if (effectiveMethod === 'GET' && authMode === WEB_SEARCH_AUTH_MODES.BODY && apiKey) {
+    throw new WorkspaceError(
+      '搜索密钥传递方式 "body" 仅适用于 POST JSON 请求；当前为 GET 请求（或包含 {query} 模板），请改选 Bearer Header 或 X-API-Key Header。',
+      400,
+      'INVALID_SEARCH_AUTH_MODE',
+    );
+  }
+
+  if (apiKey) {
+    if (authMode === WEB_SEARCH_AUTH_MODES.BEARER) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    } else if (authMode === WEB_SEARCH_AUTH_MODES.X_API_KEY) {
+      headers['X-API-Key'] = apiKey;
+    }
+  }
+
+  if (effectiveMethod === 'GET') {
     if (hasQueryPlaceholder) {
       targetUrl = targetUrl.replace(/(?:\{query\}|%7bquery%7d)/gi, encodeURIComponent(query));
     } else {
@@ -190,7 +227,7 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
     fetchOpts.body = JSON.stringify({
       query,
       max_results: maxResults,
-      ...(apiKey ? { api_key: apiKey } : {}),
+      ...(apiKey && authMode === WEB_SEARCH_AUTH_MODES.BODY ? { api_key: apiKey } : {}),
     });
   }
 
@@ -204,7 +241,12 @@ export async function executeWebSearchProxy(body = {}, { fetchImpl = globalThis.
   fetchOpts.signal = controller.signal;
 
   try {
-    const resp = await fetchImpl(targetUrl, fetchOpts);
+    const resp = await safeFetch(targetUrl, fetchOpts, {
+      fetchImpl,
+      lookupImpl,
+      policy,
+      allowlist,
+    });
     const rawText = await readResponseTextBounded(resp, MAX_SEARCH_RESPONSE_BYTES);
 
     if (!resp.ok) {
