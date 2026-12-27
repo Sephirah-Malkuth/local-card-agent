@@ -1,15 +1,18 @@
 import {
   CONTEXT_WINDOW_PRESETS,
   DEFAULT_CONTEXT_WINDOW_TOKENS,
+  DEFAULT_WORKSPACE_ID,
+  PERMISSION_MODES,
   extractPlainTextFromMessageContent,
   inferModelContextWindow,
   normalizeTokenUsage,
+  resolveEnabledTools,
 } from '../shared/constants.js';
 import { estimateImageTokens } from './attachment-upload.js';
+import { buildBaseSystemPrompt } from './prompt-assembler.js';
 import { listPresetPromptEntries } from './st-bridge.js';
-import { getActiveApiSchemeSummary, getSettings, updateSettings } from './storage.js';
+import { getActiveApiSchemeSummary, getSettings, getSubagentPoolDescriptors, updateSettings } from './storage.js';
 
-const BASE_SYSTEM_AND_PROTOCOL_TOKENS = 1250;
 const RING_RADIUS = 7.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
@@ -92,12 +95,32 @@ export function estimateContextUsage({
   attachments = [],
   settings = null,
   presetEntries = null,
+  workspaceId = '',
+  twInstalled = false,
 } = {}) {
   const s = settings || getSettings();
   const windowInfo = resolveContextWindowLimit(s, modelId);
   const limitTokens = windowInfo.limitTokens;
 
-  const systemTokens = BASE_SYSTEM_AND_PROTOCOL_TOKENS;
+  const permMode = s?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+  const enableWebSearch = Boolean(s?.webSearch?.enabled && String(s?.webSearch?.endpointUrl || '').trim());
+  const enabledTools = resolveEnabledTools({
+    allowSubagent: true,
+    enableWebSearch,
+    permissionMode: permMode,
+  });
+  const subagentPool = getSubagentPoolDescriptors(s);
+  const baseSystemPrompt = buildBaseSystemPrompt({
+    workspaceId: workspaceId || s?.activeWorkspaceId || DEFAULT_WORKSPACE_ID,
+    twInstalled: Boolean(twInstalled),
+    enabledTools,
+    subagentPool,
+    isSubagent: false,
+    permissionMode: permMode,
+    customSystemPrompt: s?.customSystemPrompt || '',
+    enableBuiltinChecklist: Boolean(s?.enableBuiltinChecklist),
+  });
+  const systemTokens = estimateTextTokens(baseSystemPrompt);
 
   const selectedIds = new Set(s?.selectedPresetPromptIds || []);
   let presetTokens = 0;

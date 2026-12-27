@@ -1,5 +1,6 @@
 import { DEFAULT_WORKSPACE_ID } from '../../shared/constants.js';
 import {
+  archiveSessionMessages,
   createSession,
   deleteSession,
   getSession,
@@ -86,6 +87,21 @@ export function registerSessionRoutes(router) {
         req.body || {},
       );
       res.json({ ok: true, session });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/sessions/:sessionId/archive', async (req, res, next) => {
+    try {
+      const workspaceId = req.body?.workspaceId || req.query?.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await archiveSessionMessages(
+        req.lcaUser,
+        workspaceId,
+        req.params.sessionId,
+        req.body || {},
+      );
+      res.json({ ok: true, ...result });
     } catch (error) {
       next(error);
     }

@@ -198,3 +198,29 @@ test('buildToolProtocolPrompt only exposes enabled tools and formatToolResultsMe
   assert.ok(resMsg.includes(PROTOCOL_MARKERS.TOOL_RESULT_BEGIN));
   assert.ok(resMsg.includes('src/a.md'));
 });
+
+test('parseAssistantTurn parses read-only test_regex multiline blocks cleanly', () => {
+  const raw = [
+    PROTOCOL_MARKERS.TOOL_CALL_BEGIN,
+    'name: test_regex',
+    'find_regex: /<hp>(\\d+)<\\/hp>/g',
+    '<<<LCA_ARG:replace_string>>>',
+    '<span class="hp">$1</span>',
+    '<<<LCA_END_ARG:replace_string>>>',
+    '<<<LCA_ARG:sample_text>>>',
+    '当前生命 <hp>95</hp> 点',
+    '<<<LCA_END_ARG:sample_text>>>',
+    'max_matches: 10',
+    PROTOCOL_MARKERS.TOOL_CALL_END,
+    PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL,
+  ].join('\n');
+
+  const parsed = parseAssistantTurn(raw);
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, TOOL_NAMES.TEST_REGEX);
+  assert.equal(parsed.toolCalls[0].args.find_regex, '/<hp>(\\d+)<\\/hp>/g');
+  assert.equal(parsed.toolCalls[0].args.replace_string, '<span class="hp">$1</span>');
+  assert.equal(parsed.toolCalls[0].args.sample_text, '当前生命 <hp>95</hp> 点');
+  assert.equal(parsed.toolCalls[0].args.max_matches, 10);
+});

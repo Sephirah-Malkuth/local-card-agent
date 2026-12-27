@@ -924,7 +924,9 @@ test('P1-6 real upstream usage extraction (OpenAI/Anthropic/Gemini), context-met
   assert.equal(fallbackMeter.isRealUsage, false);
   assert.equal(fallbackMeter.limitTokens, 1_000_000);
   assert.equal(fallbackMeter.limitSource, 'auto_model');
-  assert.ok(fallbackMeter.totalTokens > 1250);
+  // Dynamic base system prompt estimation (not hardcoded 1250) + 300-char user message (~100 tok)
+  assert.ok(fallbackMeter.systemTokens > 300);
+  assert.ok(fallbackMeter.totalTokens >= fallbackMeter.systemTokens + 100);
 });
 
 test('AgentRunner preserves live multimodal image across session media externalization and persists real usage', async () => {

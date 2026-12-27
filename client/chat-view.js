@@ -540,6 +540,7 @@ export function createChatView(container, {
 
   function syncContextRing() {
     const scheme = getActiveApiSchemeSummary();
+    const healthSnap = getHealth?.();
     const usage = estimateContextUsage({
       sessionMessages: activeSession?.messages || [],
       lastUsage: activeSession?.lastUsage || null,
@@ -547,6 +548,8 @@ export function createChatView(container, {
       draftText: textarea.value || '',
       attachments,
       settings: getSettings(),
+      workspaceId: activeSession?.workspaceId || getSettings().activeWorkspaceId,
+      twInstalled: Boolean(healthSnap?.twWorkspace?.installed),
     });
     updateContextRingButton(ctxBtn, usage.ratio, usage.level);
     const modeTag = usage.isRealUsage ? '真实 usage' : '约';
@@ -1517,6 +1520,30 @@ export function createChatView(container, {
         continue;
       }
 
+      if (kind === 'compaction_summary') {
+        const archivedCount = Number(msg?.meta?.archivedCount) || 0;
+        const modeLabel = msg?.meta?.compactionMode === 'llm' ? '智能摘要' : '本地摘要';
+        const pill = document.createElement('details');
+        pill.className = 'lca-step-pill';
+        pill.setAttribute('data-step-key', `compact:${i}`);
+        if (openPillKeys.has(`compact:${i}`)) pill.open = true;
+        const summary = document.createElement('summary');
+        const dot = document.createElement('span');
+        dot.className = 'lca-status-dot is-ok';
+        const titleEl = document.createElement('span');
+        titleEl.style.fontWeight = '500';
+        titleEl.textContent = `已归档 ${archivedCount} 条早期消息并压缩上下文（${modeLabel}）`;
+        summary.append(dot, titleEl);
+        const body = document.createElement('div');
+        body.className = 'lca-step-body';
+        const pre = document.createElement('pre');
+        pre.textContent = extractPlainTextFromMessageContent(msg.content);
+        body.appendChild(pre);
+        pill.append(summary, body);
+        frag.appendChild(pill);
+        continue;
+      }
+
       if (msg.role === 'user') {
         const wrap = document.createElement('div');
         wrap.className = 'lca-msg is-user';
@@ -1551,7 +1578,7 @@ export function createChatView(container, {
           group.className = 'lca-steps-group';
           for (const call of toolCalls) {
             const res = resultsById.get(call.id);
-            const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+            const target = call.args?.path || call.args?.find_regex || call.args?.query || call.args?.subcommand || call.args?.scope || '';
             const pill = makeStepPill({
               name: call.name,
               target,
@@ -1759,7 +1786,7 @@ export function createChatView(container, {
       },
       onToolStart: ({ call }) => {
         if (destroyed || !liveStepsContainer) return;
-        const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+        const target = call.args?.path || call.args?.find_regex || call.args?.query || call.args?.subcommand || call.args?.scope || '';
         const pill = makeStepPill({
           name: call.name,
           target,
@@ -1775,7 +1802,7 @@ export function createChatView(container, {
         if (destroyed) return;
         const oldPill = liveToolPills.get(call.id);
         const wasOpen = Boolean(oldPill?.open);
-        const target = call.args?.path || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+        const target = call.args?.path || call.args?.find_regex || call.args?.query || call.args?.subcommand || call.args?.scope || '';
         const outputText = result.ok
           ? (typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2))
           : (result.error || '执行失败');
@@ -1807,6 +1834,16 @@ export function createChatView(container, {
       onUsageUpdate: () => {
         if (destroyed) return;
         syncContextRing();
+      },
+      onContextCompacted: (info) => {
+        if (destroyed || !info) return;
+        if (info.layer === 1) {
+          appendSystemNotice(`已自动折叠 ${info.foldedCount} 个早期只读大输出（本轮省约 ${info.savedTokens} tok，原始会话记录完整保留）。`);
+        } else if (info.layer === 2) {
+          syncContextRing();
+          const modeTxt = info.mode === 'llm' ? '智能摘要' : '确定性本地摘要';
+          appendSystemNotice(`已归档 ${info.archivedCount} 条早期消息至 .sessions/${info.archiveFile || ''} 并压缩上下文（${modeTxt}，约省 ${info.savedTokens} tok）。`);
+        }
       },
       onComplete: () => {
         if (destroyed) return;

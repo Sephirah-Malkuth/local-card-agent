@@ -70,6 +70,16 @@ export const TOOL_SCHEMAS = Object.freeze({
       include_frontend_errors: { type: 'boolean', required: false, default: false, desc: '是否执行一次按需视口前端体检并附带报错摘要' },
     },
   },
+  [TOOL_NAMES.TEST_REGEX]: {
+    description: '在独立只读沙盒 Web Worker 中测试正则表达式对样本文本的匹配与替换效果（1000ms 硬超时防 ReDoS，零主线程阻塞，只读不改文件）。',
+    args: {
+      find_regex: { type: 'string', required: true, desc: '待测正则（支持 SillyTavern /pattern/flags 字面量或纯 pattern）' },
+      replace_string: { type: 'string', required: false, default: '', multiline: true, desc: '可选替换模板（支持 $1 / $& 等捕获组，默认空字符串）' },
+      sample_text: { type: 'string', required: true, multiline: true, desc: '用于实测匹配与替换的样本文本（≤100KB）' },
+      flags: { type: 'string', required: false, default: '', desc: '可选正则标志（如 gm / gis，仅限 dgimsuvy）' },
+      max_matches: { type: 'integer', required: false, default: DEFAULT_LIMITS.REGEX_TEST_DEFAULT_MAX_MATCHES, min: 1, max: DEFAULT_LIMITS.REGEX_TEST_MAX_MATCHES, desc: '最多返回匹配详情条数（默认 20，上限 50）' },
+    },
+  },
   [TOOL_NAMES.SPAWN_SUBAGENT]: {
     description: '派发一个受控单层子代理完成子任务（如专项检索、初稿撰写、规范核对；硬限嵌套深度 1，子代理不可再派发子代理）。',
     args: {

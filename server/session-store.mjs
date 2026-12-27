@@ -157,6 +157,9 @@ async function sanitizeMessages(dirs, messages) {
         toolCalls: Array.isArray(msg.meta.toolCalls) ? msg.meta.toolCalls : undefined,
         toolResults: Array.isArray(msg.meta.toolResults) ? msg.meta.toolResults : undefined,
         abortedBySentinel: Boolean(msg.meta.abortedBySentinel),
+        ...(msg.meta.archiveFile ? { archiveFile: String(msg.meta.archiveFile).slice(0, 120) } : {}),
+        ...(typeof msg.meta.archivedCount === 'number' ? { archivedCount: msg.meta.archivedCount } : {}),
+        ...(msg.meta.compactionMode ? { compactionMode: String(msg.meta.compactionMode).slice(0, 32) } : {}),
       } : undefined,
     });
   }
@@ -211,7 +214,7 @@ async function readSessionsFromDir(sessionsDir, workspaceId, { includeArchived =
   const summaries = [];
 
   for (const name of names) {
-    if (!name.endsWith('.json') || name.includes('.tmp.')) continue;
+    if (!name.endsWith('.json') || name.includes('.tmp.') || name.includes('.archive.')) continue;
     const fullPath = path.join(sessionsDir, name);
     try {
       const raw = await fs.readFile(fullPath, 'utf8');
@@ -422,13 +425,110 @@ export async function deleteSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
   return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
     try {
       await fs.unlink(filePath);
-      return { deleted: true, sessionId: safeId };
     } catch (error) {
       if (error?.code === 'ENOENT') {
         throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
       }
       throw error;
     }
+
+    // Clean up any associated `.sessions/<sessionId>.archive.<ts>.json` files
+    const names = await fs.readdir(dirs.sessionsDir).catch(() => []);
+    const archivePrefix = `${safeId}.archive.`;
+    for (const name of names) {
+      if (name.startsWith(archivePrefix) && name.endsWith('.json')) {
+        await fs.unlink(path.join(dirs.sessionsDir, name)).catch(() => {});
+      }
+    }
+
+    return { deleted: true, sessionId: safeId };
+  });
+}
+
+/**
+ * Archives an older slice of session messages into `.sessions/<sessionId>.archive.<ts>.json`
+ * (strictly isolated outside exported card files) and optionally updates the active session's
+ * compacted message list + `compactionHistory` under the same per-session async lock.
+ */
+export async function archiveSessionMessages(
+  userCtx,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+  sessionId,
+  { archivedMessages = [], keptMessages = null, reason = 'auto_compaction', savedTokens = 0 } = {},
+) {
+  if (!Array.isArray(archivedMessages) || archivedMessages.length === 0) {
+    throw new WorkspaceError('归档失败：archivedMessages 必须为非空数组。', 400, 'EMPTY_ARCHIVE_SLICE');
+  }
+  const { dirs, sessionId: safeId, filePath } = await sessionFilePath(userCtx, workspaceId, sessionId);
+  return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
+    let session;
+    try {
+      const raw = await fs.readFile(filePath, 'utf8');
+      session = parseSessionJsonSafe(raw, safeId);
+    } catch (error) {
+      if (error?.code === 'ENOENT') {
+        throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
+      }
+      throw error;
+    }
+
+    const ts = Date.now();
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const archiveFile = `${safeId}.archive.${ts}_${suffix}.json`;
+    const archivePath = path.join(dirs.sessionsDir, archiveFile);
+    const sanitizedArchived = await sanitizeMessages(dirs, archivedMessages);
+
+    const archivePayload = {
+      version: 1,
+      sessionId: safeId,
+      workspaceId: dirs.workspaceId,
+      archivedAt: ts,
+      reason: String(reason || 'auto_compaction').slice(0, 64),
+      count: sanitizedArchived.length,
+      messages: sanitizedArchived,
+    };
+    await atomicWriteFile(archivePath, JSON.stringify(archivePayload, null, 2));
+
+    if (!Array.isArray(session.compactionHistory)) {
+      session.compactionHistory = [];
+    }
+    session.compactionHistory.push({
+      archiveFile,
+      archivedAt: ts,
+      archivedCount: sanitizedArchived.length,
+      reason: archivePayload.reason,
+      savedTokens: Math.max(0, Math.round(Number(savedTokens) || 0)),
+    });
+    if (session.compactionHistory.length > 30) {
+      session.compactionHistory = session.compactionHistory.slice(-30);
+    }
+
+    if (Array.isArray(keptMessages)) {
+      const stampedKept = keptMessages.map((m, idx) => {
+        if (idx === 0 && m?.meta?.kind === 'compaction_summary') {
+          return {
+            ...m,
+            meta: {
+              ...m.meta,
+              archiveFile,
+              archivedCount: sanitizedArchived.length,
+            },
+          };
+        }
+        return m;
+      });
+      session.messages = await sanitizeMessages(dirs, stampedKept);
+      session.lastUsage = null;
+    }
+
+    session.updatedAt = Date.now();
+    await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+
+    return {
+      archiveFile,
+      archivedCount: sanitizedArchived.length,
+      session,
+    };
   });
 }
 

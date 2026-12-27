@@ -7,14 +7,16 @@ import {
 } from '../shared/constants.js';
 import { buildToolProtocolPrompt } from '../shared/tool-protocol.js';
 
-function buildBaseSystemPrompt({
-  workspaceId,
-  twInstalled,
-  enabledTools,
+export function buildBaseSystemPrompt({
+  workspaceId = '_sandbox',
+  twInstalled = false,
+  enabledTools = PHASE1_DEFAULT_TOOLS,
   subagentPool = [],
   isSubagent = false,
   permissionMode = PERMISSION_MODES.WORKSPACE_AUTO,
-}) {
+  customSystemPrompt = '',
+  enableBuiltinChecklist = false,
+} = {}) {
   const twNote = twInstalled
     ? '当前用户工作区已安装官方 TavernWeave（`scope: tw` 只读），编写正式角色卡时可查阅其中的 `.agents/skills/` 与 `AGENTS.md`。'
     : '当前用户尚未拉取官方 TavernWeave 规则库（可在设置「TW 官方工作区」一键 0 Token 拉取）；你现在可以在当前卡工作区（`scope: card`，默认 `src/` 子目录）自由进行文件读写与结构校验。';

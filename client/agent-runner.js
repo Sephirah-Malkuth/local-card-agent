@@ -21,6 +21,17 @@ import {
   formatUserMessageWithAttachments,
 } from './prompt-assembler.js';
 import {
+  buildCompactionSummaryMessage,
+  buildDeterministicCompactionSummary,
+  buildLlmCompactionMessages,
+  estimateMessagesArrayTokens,
+  foldToolResultsView,
+  isContextLengthExceededError,
+  selectCompactionSplit,
+} from './context-compactor.js';
+import { estimateContextUsage } from './context-meter.js';
+import { runRegexInSandboxWorker } from './regex-tester.js';
+import {
   getActiveStModelName,
   inspectStContextSnapshot,
   listPresetPromptEntries,
@@ -143,6 +154,7 @@ export function createAgentRunner({
   diagnostics = null,
   listPresetEntriesFn = listPresetPromptEntries,
   inspectStContextFn = inspectStContextSnapshot,
+  runRegexTestFn = runRegexInSandboxWorker,
 }) {
   let activeAbortController = null;
   let running = false;
@@ -413,6 +425,54 @@ export function createAgentRunner({
       };
     }
 
+    if (call.name === TOOL_NAMES.TEST_REGEX) {
+      try {
+        const regexRes = await runRegexTestFn(call.args || {}, { signal });
+        const durationMs = regexRes?.duration_ms ?? (Date.now() - startedAt);
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: Boolean(regexRes?.ok),
+          durationMs,
+          code: regexRes?.ok ? undefined : regexRes?.code,
+          error: regexRes?.ok ? null : regexRes?.error,
+        });
+        if (!regexRes?.ok) {
+          return {
+            id: call.id,
+            name: call.name,
+            ok: false,
+            error: regexRes?.error || '正则测试失败',
+            output: regexRes,
+            durationMs,
+          };
+        }
+        return {
+          id: call.id,
+          name: call.name,
+          ok: true,
+          output: regexRes,
+          durationMs,
+        };
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted) throw error;
+        const durationMs = Date.now() - startedAt;
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: false,
+          durationMs,
+          code: 'REGEX_TEST_ERROR',
+          error: error?.message || '正则测试异常',
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: error?.message || '正则测试异常',
+          durationMs,
+        };
+      }
+    }
+
     if (call.name === TOOL_NAMES.SPAWN_SUBAGENT) {
       if (depth >= DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH) {
         diagnostics?.recordTool({
@@ -582,6 +642,7 @@ export function createAgentRunner({
 
     let stepIndex = Number(session.stepCount) || 0;
     let formatRetries = 0;
+    let compactedThisRun = false;
     const touchedFiles = new Set(session.touchedFiles || []);
     // Ephemeral in-memory cache mapping persisted `lca-media://<id>` refs back to live dataUrls
     // during multi-step runs without ever storing raw base64 inside `.sessions/<sid>.json`
@@ -686,6 +747,110 @@ export function createAgentRunner({
       }
     };
 
+    const performLayer2Compaction = async ({ reason, liveSettings, forceDeterministic = false }) => {
+      if (compactedThisRun) return { compacted: false };
+      const split = selectCompactionSplit(session.messages, {
+        keepRecent: DEFAULT_LIMITS.CONTEXT_COMPACT_KEEP_RECENT,
+      });
+      if (!split.canCompact) return { compacted: false };
+
+      const beforeTokens = estimateMessagesArrayTokens(split.toArchive);
+      let summaryText = '';
+      let mode = 'deterministic';
+
+      if (!forceDeterministic) {
+        try {
+          const compactMsgs = buildLlmCompactionMessages({
+            archivedMessages: split.toArchive,
+            touchedFiles: [...touchedFiles],
+          });
+          const summaryResp = await llmDispatcher.runCompletion({
+            channel,
+            profile: customProfile,
+            stParams: liveSettings.stParams,
+            stModelOverride: liveSettings.stModelOverride || '',
+            messages: compactMsgs,
+            signal,
+          });
+          if (summaryResp?.text && summaryResp.text.trim().length > 20) {
+            summaryText = summaryResp.text.trim();
+            mode = 'llm';
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal.aborted) throw err;
+          // Seamlessly fall back to zero-token deterministic summary so long sessions NEVER deadlock
+          summaryText = '';
+        }
+      }
+
+      if (!summaryText) {
+        summaryText = buildDeterministicCompactionSummary({
+          archivedMessages: split.toArchive,
+          touchedFiles: [...touchedFiles],
+        });
+        mode = 'deterministic';
+      }
+
+      const afterTokens = estimateMessagesArrayTokens([{ role: 'user', content: summaryText }]);
+      const savedTokens = Math.max(0, beforeTokens - afterTokens);
+      const summaryMsg = buildCompactionSummaryMessage({
+        summaryText,
+        archivedCount: split.toArchive.length,
+        archiveFile: '',
+        mode,
+      });
+      const nextKept = [summaryMsg, ...split.toKeep];
+
+      let archiveFile = '';
+      if (typeof apiClient?.archiveSessionMessages === 'function') {
+        const inlineSnaps = captureInlineMediaBeforePersist(nextKept);
+        const archived = await apiClient.archiveSessionMessages(
+          workspaceId,
+          session.id,
+          {
+            archivedMessages: split.toArchive,
+            keptMessages: nextKept,
+            reason,
+            savedTokens,
+          },
+          signal,
+        );
+        archiveFile = archived?.archiveFile || '';
+        if (archived?.session) {
+          bindPersistedMediaRefs(inlineSnaps, archived.session.messages);
+          Object.assign(session, archived.session);
+        } else {
+          summaryMsg.meta.archiveFile = archiveFile;
+          session.messages = nextKept;
+          session.lastUsage = null;
+        }
+      } else {
+        session.messages = nextKept;
+        session.lastUsage = null;
+        await persistSafe({
+          status: 'running',
+          stepCount: stepIndex,
+          messages: session.messages,
+          lastUsage: null,
+          touchedFiles: [...touchedFiles],
+          resumeState: { canResume: true, reason: 'compacted', stepIndex },
+        });
+      }
+
+      compactedThisRun = true;
+      callbacks.onUsageUpdate?.(session.lastUsage || null, session);
+      callbacks.onContextCompacted?.({
+        layer: 2,
+        archivedCount: split.toArchive.length,
+        archiveFile,
+        mode,
+        savedTokens,
+        reason,
+        session,
+      });
+      return { compacted: true, archivedCount: split.toArchive.length, archiveFile, mode, savedTokens };
+    };
+
     try {
       callbacks.onStatusChange?.('running', session);
 
@@ -697,6 +862,7 @@ export function createAgentRunner({
         stepIndex += 1;
         const liveSettings = getSettings();
         const liveAllowedTools = computeAllowedTools(liveSettings, 0);
+        const livePresetEntries = listPresetEntriesFn();
         const stepPersistPatch = {
           status: 'running',
           stepCount: stepIndex,
@@ -711,36 +877,111 @@ export function createAgentRunner({
         await persistSafe(stepPersistPatch);
         await hydrateLatestUserMediaIfNeeded();
 
-        const messages = assembleAgentMessages({
+        const evalContextUsage = () => estimateContextUsage({
+          sessionMessages: session.messages,
+          lastUsage: session.lastUsage || null,
+          modelId: activeModelForUsage,
+          settings: liveSettings,
+          presetEntries: livePresetEntries,
           workspaceId,
           twInstalled,
-          enabledTools: liveAllowedTools,
-          subagentPool,
-          permissionMode: liveSettings.permissionMode,
-          presetEntries: listPresetEntriesFn(),
-          selectedPresetPromptIds: liveSettings.selectedPresetPromptIds || [],
-          extensionPrompts: [],
-          selectedExtensionPromptKeys: [],
-          sessionMessages: session.messages,
-          resolveMediaUrl: (mediaId) => mediaDataUrlCache.get(mediaId) || '',
         });
 
+        // Layer 2: Automatic history archival + summary compaction at >=85% context window
+        const preCtx = evalContextUsage();
+        if (!compactedThisRun && preCtx.ratio >= DEFAULT_LIMITS.CONTEXT_COMPACT_THRESHOLD) {
+          await performLayer2Compaction({ reason: 'threshold_85', liveSettings });
+          await hydrateLatestUserMediaIfNeeded();
+        }
+
+        // Layer 1: Zero-token non-destructive folding of older read-only tool outputs at >=72%
+        const buildMessagesForPrompt = () => {
+          const postCtx = evalContextUsage();
+          let promptSessionMsgs = session.messages;
+          if (postCtx.ratio >= DEFAULT_LIMITS.CONTEXT_FOLD_THRESHOLD) {
+            const folded = foldToolResultsView(session.messages);
+            if (folded.foldedCount > 0) {
+              promptSessionMsgs = folded.messages;
+              callbacks.onContextCompacted?.({
+                layer: 1,
+                foldedCount: folded.foldedCount,
+                savedChars: folded.savedChars,
+                savedTokens: folded.savedTokens,
+                reason: 'threshold_72',
+                session,
+              });
+            }
+          }
+          return assembleAgentMessages({
+            workspaceId,
+            twInstalled,
+            enabledTools: liveAllowedTools,
+            subagentPool,
+            permissionMode: liveSettings.permissionMode,
+            presetEntries: livePresetEntries,
+            selectedPresetPromptIds: liveSettings.selectedPresetPromptIds || [],
+            extensionPrompts: [],
+            selectedExtensionPromptKeys: [],
+            sessionMessages: promptSessionMsgs,
+            resolveMediaUrl: (mediaId) => mediaDataUrlCache.get(mediaId) || '',
+          });
+        };
+
+        let messages = buildMessagesForPrompt();
         callbacks.onTurnStart?.({ stepIndex, channel });
 
-        const completion = await llmDispatcher.runCompletion({
-          channel,
-          profile: customProfile,
-          stParams: liveSettings.stParams,
-          stModelOverride: liveSettings.stModelOverride || '',
-          messages,
-          signal,
-          onDelta: (delta, cleanSoFar) => {
-            callbacks.onStreamDelta?.({ delta, cleanSoFar, stepIndex });
-          },
-          onReasoning: (delta, fullReasoning) => {
-            callbacks.onReasoningDelta?.({ delta, fullReasoning, stepIndex });
-          },
-        });
+        let completion;
+        try {
+          completion = await llmDispatcher.runCompletion({
+            channel,
+            profile: customProfile,
+            stParams: liveSettings.stParams,
+            stModelOverride: liveSettings.stModelOverride || '',
+            messages,
+            signal,
+            onDelta: (delta, cleanSoFar) => {
+              callbacks.onStreamDelta?.({ delta, cleanSoFar, stepIndex });
+            },
+            onReasoning: (delta, fullReasoning) => {
+              callbacks.onReasoningDelta?.({ delta, fullReasoning, stepIndex });
+            },
+          });
+        } catch (llmErr) {
+          if (
+            !signal.aborted
+            && llmErr?.name !== 'AbortError'
+            && !compactedThisRun
+            && isContextLengthExceededError(llmErr)
+          ) {
+            const recovered = await performLayer2Compaction({
+              reason: 'upstream_context_overflow',
+              liveSettings,
+              forceDeterministic: true,
+            });
+            if (recovered.compacted) {
+              await hydrateLatestUserMediaIfNeeded();
+              messages = buildMessagesForPrompt();
+              completion = await llmDispatcher.runCompletion({
+                channel,
+                profile: customProfile,
+                stParams: liveSettings.stParams,
+                stModelOverride: liveSettings.stModelOverride || '',
+                messages,
+                signal,
+                onDelta: (delta, cleanSoFar) => {
+                  callbacks.onStreamDelta?.({ delta, cleanSoFar, stepIndex });
+                },
+                onReasoning: (delta, fullReasoning) => {
+                  callbacks.onReasoningDelta?.({ delta, fullReasoning, stepIndex });
+                },
+              });
+            } else {
+              throw llmErr;
+            }
+          } else {
+            throw llmErr;
+          }
+        }
 
         if (completion.usage) {
           recordCompletionUsage(completion.usage, session.messages.length + 1);

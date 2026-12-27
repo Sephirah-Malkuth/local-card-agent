@@ -719,12 +719,15 @@ export function createHomeView(container, {
     if (destroyed) return null;
     const settings = getSettings();
     const scheme = getActiveApiSchemeSummary();
+    const healthSnap = getHealth?.();
     const usage = estimateContextUsage({
       sessionMessages: [],
       modelId: scheme.model || '',
       draftText: homeDraft,
       attachments: draftAttachments,
       settings,
+      workspaceId: settings.activeWorkspaceId,
+      twInstalled: Boolean(healthSnap?.twWorkspace?.installed),
     });
     updateContextRingButton(ctxBtn, usage.ratio, usage.level);
     ctxBtn.title = `上下文与总 Token：约 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;

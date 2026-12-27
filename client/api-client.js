@@ -89,6 +89,13 @@ export function persistSessionStep(workspaceId = DEFAULT_WORKSPACE_ID, sessionId
   });
 }
 
+export function archiveSessionMessages(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, payload = {}, signal = undefined) {
+  return requestJson('POST', `/sessions/${encodeURIComponent(sessionId)}/archive`, {
+    workspaceId,
+    ...payload,
+  }, signal);
+}
+
 export function getSessionMedia(workspaceId = DEFAULT_WORKSPACE_ID, sessionId, mediaId, signal = undefined) {
   const qs = encodeURIComponent(workspaceId);
   return requestJson('GET', `/sessions/${encodeURIComponent(sessionId)}/media/${encodeURIComponent(mediaId)}?workspaceId=${qs}`, undefined, signal);
