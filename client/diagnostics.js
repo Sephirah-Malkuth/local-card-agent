@@ -4,7 +4,6 @@ import {
   getActivePresetName,
   getChatCompletionSettings,
   getMainApi,
-  listExtensionPrompts,
   listPresetPromptEntries,
   probeStCapabilities,
 } from './st-bridge.js';
@@ -240,7 +239,6 @@ export function createDiagnosticsCollector() {
     const settings = getSettings();
     const oai = getChatCompletionSettings();
     const selectedPresetIds = new Set(settings.selectedPresetPromptIds || []);
-    const selectedExtKeys = new Set(settings.selectedExtensionPromptKeys || []);
 
     // Export ONLY structural metadata of checked preset entries — NEVER prompt content!
     const checkedPresetEntries = listPresetPromptEntries()
@@ -255,15 +253,7 @@ export function createDiagnosticsCollector() {
         charLength: e.content.length,
       }));
 
-    const checkedExtPrompts = listExtensionPrompts()
-      .filter((e) => selectedExtKeys.has(e.key))
-      .map((e) => ({
-        key: e.key,
-        role: e.role,
-        position: e.position,
-        depth: e.depth,
-        charLength: e.length,
-      }));
+    const customPromptRaw = typeof settings.customSystemPrompt === 'string' ? settings.customSystemPrompt : '';
 
     const activeCustom = (settings.customProfiles || []).find(
       (p) => p.id === settings.activeCustomProfileId,
@@ -330,7 +320,9 @@ export function createDiagnosticsCollector() {
         webSearchOrigin: settings.webSearch?.enabled ? sanitizeUrlToOrigin(settings.webSearch.endpointUrl) : null,
         selectedPresetPromptCount: checkedPresetEntries.length,
         selectedPresetEntriesMeta: checkedPresetEntries,
-        selectedExtensionPromptMeta: checkedExtPrompts,
+        hasCustomSystemPrompt: Boolean(customPromptRaw.trim()),
+        customSystemPromptLength: customPromptRaw.length,
+        enableBuiltinChecklist: Boolean(settings.enableBuiltinChecklist),
       },
       uiState: {
         activeView,

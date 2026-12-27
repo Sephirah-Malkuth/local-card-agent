@@ -1,13 +1,98 @@
 import { CHANNEL_MODES } from '../shared/constants.js';
 import { getSettings, updateSettings } from './storage.js';
 
-const ENABLE_ONE_LINER =
-  `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`;
+export const ENABLE_ENV_COMMANDS = Object.freeze([
+  {
+    id: 'termux',
+    label: 'Termux (手机)',
+    command: `cd ~/SillyTavern && f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请确认 SillyTavern 目录路径"`,
+    checkCommand: `cd ~/SillyTavern && f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --check`,
+    tip: '手机 Termux 无需安装 python3，本插件已内置纯 Node.js PNG 拆包回写与结构校验兜底；执行后重启一次酒馆即可。',
+  },
+  {
+    id: 'windows',
+    label: 'Windows (PowerShell)',
+    command: `$f = Get-ChildItem -Path data, public\\scripts\\extensions -Recurse -Depth 6 -Filter enable-server-plugin.mjs -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($f) { node $f } else { Write-Host "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录" }`,
+    checkCommand: `$f = Get-ChildItem -Path data, public\\scripts\\extensions -Recurse -Depth 6 -Filter enable-server-plugin.mjs -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName; if ($f) { node $f --check }`,
+    tip: '在 SillyTavern 根目录右键「在终端中打开 (PowerShell)」直接粘贴执行，无需安装 Git Bash。',
+  },
+  {
+    id: 'unix',
+    label: 'Linux / macOS',
+    command: `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本：请先 cd 到 SillyTavern 根目录"`,
+    checkCommand: `f=$(find data public/scripts/extensions -maxdepth 6 -path '*/local-card-agent/scripts/enable-server-plugin.mjs' 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --check`,
+    tip: '请在 SillyTavern 根目录（含 config.yaml）执行，完成后重启 SillyTavern 进程生效。',
+  },
+  {
+    id: 'docker',
+    label: 'Docker',
+    command: `docker exec -it <容器名> sh -c 'f=$(find data public/scripts/extensions -maxdepth 6 -path "*/local-card-agent/scripts/enable-server-plugin.mjs" 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" || echo "[local-card-agent] 未找到脚本"'`,
+    checkCommand: `docker exec -it <容器名> sh -c 'f=$(find data public/scripts/extensions -maxdepth 6 -path "*/local-card-agent/scripts/enable-server-plugin.mjs" 2>/dev/null | head -n 1); [ -n "$f" ] && node "$f" --check'`,
+    tip: '请先将 <容器名> 替换为实际容器名，确保 config.yaml 与 plugins/ 目录已挂载持久化卷，执行后 docker restart <容器名>。',
+  },
+]);
+
+/**
+ * Classifies backend health probe failure into actionable step-by-step troubleshooting guidance.
+ */
+export function classifyHealthError(healthError = '') {
+  const msg = String(healthError || '').trim();
+  if (/\b404\b|not\s+found/i.test(msg)) {
+    return {
+      category: 'http_404',
+      title: 'HTTP 404 · Server Plugin 路由尚未挂载',
+      tone: 'is-warn',
+      steps: [
+        '① 路径未命中：尚未执行启用脚本，或执行时不在 SillyTavern 根目录（含 config.yaml）。',
+        '② 开关未打开：检查 config.yaml 中是否已设置 enableServerPlugins: true。',
+        '③ 尚未重启酒馆：执行脚本或改完 config.yaml 后，必须完整重启一次 SillyTavern 才会加载 plugins/local-card-agent。',
+      ],
+    };
+  }
+  if (/\b(401|403)\b|unauthorized|forbidden|csrf|用户目录/i.test(msg)) {
+    return {
+      category: 'http_auth',
+      title: 'HTTP 401/403 · 认证或酒馆登录态失效',
+      tone: 'is-danger',
+      steps: [
+        '① 请刷新当前酒馆页面并确认账号已登录（多用户模式下后端严格校验 req.user.directories）。',
+        '② 若使用反向代理（Nginx / Cloudflare Tunnel），请确认代理未剥离 Cookie 或 X-CSRF-Token 请求头。',
+      ],
+    };
+  }
+  if (/\b5\d\d\b|internal\s+server\s+error/i.test(msg)) {
+    return {
+      category: 'http_5xx',
+      title: 'HTTP 5xx · 后端插件启动或运行异常',
+      tone: 'is-danger',
+      steps: [
+        '① 查看 SillyTavern 终端启动日志中是否有 [local-card-agent] 或 ESM import 报错。',
+        '② 在酒馆根目录运行带 --check 参数的只读诊断命令检查垫片指向与权限状态。',
+      ],
+    };
+  }
+  return {
+    category: 'network',
+    title: '网络断连或酒馆进程正在重启中',
+    tone: 'is-warn',
+    steps: [
+      '① 确认 SillyTavern 进程正在运行且当前页面可正常访问酒馆其他功能。',
+      '② 若刚刚重启酒馆，等待几秒后点击下方「重新检测」。',
+    ],
+  };
+}
+
+function detectDefaultEnvId() {
+  const ua = typeof navigator !== 'undefined' ? String(navigator.userAgent || '') : '';
+  if (/android/i.test(ua)) return 'termux';
+  if (/windows/i.test(ua)) return 'windows';
+  return 'unix';
+}
 
 /**
  * 0-State 3-Step Onboarding Flow:
- * Step 1: Environment & Server Plugin check (with 1-line dual-path enable script)
- * Step 2: Official TW workspace pure-JS async .tar.gz pull + non-commercial attribution & dual-track notice
+ * Step 1: Environment & Server Plugin check (4-environment tabs + step-by-step diagnostics + --check hint)
+ * Step 2: Official TW workspace pure-JS async .tar.gz pull + non-commercial attribution & fallback checklist button on error
  * Step 3: API & Preset jailbreak checkbox guidance
  */
 export function renderOnboardingView(container, {
@@ -24,15 +109,16 @@ export function renderOnboardingView(container, {
   let pullingTw = false;
   let twPullMsg = '';
   let twPullErr = false;
+  let activeEnvId = detectDefaultEnvId();
   let destroyed = false;
   let activePullCtrl = null;
 
-  async function copyEnableCommand(btn) {
+  async function copyCommandText(text, btn, defaultLabel) {
     try {
-      await navigator.clipboard.writeText(ENABLE_ONE_LINER);
+      await navigator.clipboard.writeText(text);
       if (destroyed) return;
       btn.textContent = '已复制';
-      setTimeout(() => { if (!destroyed) btn.textContent = '复制一键命令'; }, 1500);
+      setTimeout(() => { if (!destroyed) btn.textContent = defaultLabel; }, 1500);
     } catch {
       if (!destroyed) btn.textContent = '请手动长按复制';
     }
@@ -62,7 +148,12 @@ export function renderOnboardingView(container, {
 
       const title = document.createElement('div');
       title.className = 'lca-card-title';
-      title.innerHTML = `<span>第 1 / 3 步 · 环境与后端连接自检</span><span class="lca-pill ${connected ? 'is-ok' : 'is-danger'}">${connected ? '后端已连通' : '待启用后端'}</span>`;
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = '第 1 / 3 步 · 环境与后端连接自检';
+      const badgeSpan = document.createElement('span');
+      badgeSpan.className = `lca-pill ${connected ? 'is-ok' : 'is-danger'}`;
+      badgeSpan.textContent = connected ? '后端已连通' : '待启用后端';
+      title.append(titleSpan, badgeSpan);
       card.appendChild(title);
 
       const statusList = document.createElement('div');
@@ -88,28 +179,85 @@ export function renderOnboardingView(container, {
         const callout = document.createElement('div');
         callout.className = 'lca-callout is-warn';
         callout.textContent =
-          '首次安装需启用一次内建 Server Plugin（在 SillyTavern 根目录执行下方一行命令并重启酒馆，之后只需正常启动酒馆，无需任何额外后台进程）：';
+          '首次安装需启用一次内建 Server Plugin（按下方选择你的运行环境，在 SillyTavern 根目录执行一行命令并重启酒馆，此后日常只需正常启动酒馆，零额外后台进程）：';
         card.appendChild(callout);
 
+        // Step-by-step error diagnosis card
+        const diag = classifyHealthError(healthError);
+        const diagBox = document.createElement('div');
+        diagBox.className = `lca-callout ${diag.tone}`;
+        diagBox.style.marginTop = '8px';
+        const diagHead = document.createElement('div');
+        diagHead.style.fontWeight = '600';
+        diagHead.style.marginBottom = '4px';
+        diagHead.textContent = `状态诊断：${diag.title}`;
+        diagBox.appendChild(diagHead);
+        for (const s of diag.steps) {
+          const line = document.createElement('div');
+          line.style.fontSize = '12px';
+          line.style.lineHeight = '1.5';
+          line.textContent = s;
+          diagBox.appendChild(line);
+        }
         if (healthError) {
           const errNote = document.createElement('div');
           errNote.className = 'lca-muted';
-          errNote.textContent = `当前探测信息：${healthError}`;
-          card.appendChild(errNote);
+          errNote.style.marginTop = '4px';
+          errNote.style.fontSize = '11.5px';
+          errNote.textContent = `原始探测信息：${healthError}`;
+          diagBox.appendChild(errNote);
         }
+        card.appendChild(diagBox);
 
+        // 4-environment switcher tabs (Termux / Windows PowerShell / Linux-macOS / Docker)
+        const envTabRow = document.createElement('div');
+        envTabRow.className = 'lca-row';
+        envTabRow.style.gap = '6px';
+        envTabRow.style.marginTop = '10px';
+        envTabRow.style.flexWrap = 'wrap';
+        for (const env of ENABLE_ENV_COMMANDS) {
+          const tabBtn = document.createElement('button');
+          tabBtn.type = 'button';
+          tabBtn.className = `lca-btn is-sm ${activeEnvId === env.id ? 'is-primary' : ''}`;
+          tabBtn.setAttribute('data-env-tab', env.id);
+          tabBtn.textContent = env.label;
+          tabBtn.addEventListener('click', () => {
+            activeEnvId = env.id;
+            render();
+          });
+          envTabRow.appendChild(tabBtn);
+        }
+        card.appendChild(envTabRow);
+
+        const activeEnv = ENABLE_ENV_COMMANDS.find((e) => e.id === activeEnvId) || ENABLE_ENV_COMMANDS[0];
         const codeBox = document.createElement('pre');
         codeBox.className = 'lca-code-box';
-        codeBox.textContent = ENABLE_ONE_LINER;
+        codeBox.style.marginTop = '8px';
+        codeBox.textContent = activeEnv.command;
         card.appendChild(codeBox);
+
+        const envTip = document.createElement('div');
+        envTip.className = 'lca-muted';
+        envTip.style.fontSize = '12px';
+        envTip.style.marginBottom = '8px';
+        envTip.textContent = activeEnv.tip;
+        card.appendChild(envTip);
 
         const copyRow = document.createElement('div');
         copyRow.className = 'lca-row';
+        copyRow.style.flexWrap = 'wrap';
+
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'lca-btn is-sm';
         copyBtn.textContent = '复制一键命令';
-        copyBtn.addEventListener('click', () => copyEnableCommand(copyBtn));
+        copyBtn.addEventListener('click', () => copyCommandText(activeEnv.command, copyBtn, '复制一键命令'));
+
+        const copyCheckBtn = document.createElement('button');
+        copyCheckBtn.type = 'button';
+        copyCheckBtn.className = 'lca-btn is-sm';
+        copyCheckBtn.textContent = '复制 --check 自检命令';
+        copyCheckBtn.addEventListener('click', () => copyCommandText(activeEnv.checkCommand, copyCheckBtn, '复制 --check 自检命令'));
 
         const recheckBtn = document.createElement('button');
         recheckBtn.type = 'button';
@@ -135,7 +283,7 @@ export function renderOnboardingView(container, {
           setTimeout(() => { if (!destroyed) diagBtn.textContent = '复制排错报告'; }, 1500);
         });
 
-        copyRow.append(copyBtn, recheckBtn, diagBtn);
+        copyRow.append(copyBtn, copyCheckBtn, recheckBtn, diagBtn);
         card.appendChild(copyRow);
       } else {
         const okBox = document.createElement('div');
@@ -162,6 +310,7 @@ export function renderOnboardingView(container, {
       const tw = health?.twWorkspace || {};
       const twInstalled = Boolean(tw.installed);
       const connected = Boolean(health?.ok);
+      const checklistEnabled = Boolean(getSettings().enableBuiltinChecklist);
 
       const title = document.createElement('div');
       title.className = 'lca-card-title';
@@ -200,6 +349,7 @@ export function renderOnboardingView(container, {
       const pullRow = document.createElement('div');
       pullRow.className = 'lca-row';
       pullRow.style.marginTop = '10px';
+      pullRow.style.flexWrap = 'wrap';
 
       const pullBtn = document.createElement('button');
       pullBtn.type = 'button';
@@ -223,7 +373,7 @@ export function renderOnboardingView(container, {
           await onRecheckHealth?.();
         } catch (err) {
           if (destroyed || err?.name === 'AbortError') return;
-          twPullMsg = `拉取失败：${err?.message || err}（也可先跳过，稍后在设置「TW 官方工作区与双轨更新」重试）`;
+          twPullMsg = `拉取失败：${err?.message || err}（也可先启用内置轻量 CCV3 写卡清单兜底，稍后在设置「TW 官方工作区与双轨更新」重试）`;
           twPullErr = true;
         } finally {
           activePullCtrl = null;
@@ -232,6 +382,22 @@ export function renderOnboardingView(container, {
         }
       });
       pullRow.appendChild(pullBtn);
+
+      if (twPullErr && !twInstalled) {
+        const fallbackBtn = document.createElement('button');
+        fallbackBtn.type = 'button';
+        fallbackBtn.className = 'lca-btn is-sm';
+        fallbackBtn.disabled = checklistEnabled;
+        fallbackBtn.textContent = checklistEnabled ? '已开启内置 CCV3 兜底清单' : '一键开启内置轻量 CCV3 兜底清单';
+        fallbackBtn.addEventListener('click', () => {
+          updateSettings({ enableBuiltinChecklist: true });
+          twPullMsg = '已开启 100% 原创内置轻量 CCV3 写卡兜底清单；日后拉取官方 TavernWeave 后会自动退让。';
+          twPullErr = false;
+          render();
+        });
+        pullRow.appendChild(fallbackBtn);
+      }
+
       card.appendChild(pullRow);
 
       const footer = document.createElement('div');

@@ -7,6 +7,20 @@ import {
 } from '../shared/constants.js';
 import { buildToolProtocolPrompt } from '../shared/tool-protocol.js';
 
+/**
+ * 100% original lightweight CCV3 card-writing fallback checklist.
+ * Activated ONLY when `!twInstalled && enableBuiltinChecklist === true`;
+ * automatically yields whenever official TavernWeave (`tw-workspace`) is installed.
+ */
+export const BUILTIN_CCV3_CHECKLIST_MARKDOWN = [
+  '## 内置轻量 CCV3 写卡速查清单（未安装官方 TW 时的兜底参考）',
+  '1. **工作区源码结构（`src/`）**：`card.json`（角色名/标签/版本/扩展元数据）、`description.md`、`personality.md`、`scenario.md`、`mes_example.md`、`greetings/manifest.json` + `greetings/*.md`、`worldbook/meta.json` + `worldbook/entries/*.md`、`regex/manifest.json` + `regex/*.json`、`assets/`。',
+  '2. **CCV3 结构必填项**：`data.name` 不可为空；建议补齐 `first_mes`；`extensions` 与 `character_book.extensions` 必须为 JSON 对象；世界书条目 `id` 不可重复，非常驻（`constant: false`）启用条目必须配置 `keys`。',
+  '3. **SillyTavern 世界书 `extensions.position` 权威枚举（0–7）**：`0=before_char`（角色定义前）、`1=after_char`（角色定义后）、`2=before_an`（作者注释前）、`3=after_an`（作者注释后）、`4=at_depth`（聊天深度 `@D`，配合 `depth`/`role`）、`5=before_em`（示例对话前）、`6=after_em`（示例对话后）、`7=outlet`（插槽）。',
+  '4. **宏与前端代码保护**：原样保留 `{{char}}`、`{{user}}`、`{{getvar::...}}`、`<%_ ... _%>` 等宏语法；写 HTML/CSS/JS 时直接用工具原始多行块，不要做 JSON 转义。',
+  '5. **改后必检闭环**：编写或修改酒馆局部正则后，先用 `test_regex` 沙盒工具用真实样例验证匹配与替换；准备回写酒馆前先运行 `run_tw_card`（`subcommand: check`）确认结构零报错。',
+].join('\n');
+
 export function buildBaseSystemPrompt({
   workspaceId = '_sandbox',
   twInstalled = false,
@@ -30,7 +44,7 @@ export function buildBaseSystemPrompt({
     ? `- 当前处于「纯只读问答（read_only）」权限模式：工作区 \`${workspaceId}\` 下完全禁写，已屏蔽 write_file / edit_file / run_tw_card，仅可只读检索源码、查看上下文并输出分析或代码片段建议。`
     : `- 当前活动工作区 ID：\`${workspaceId}\`（所有写入/编辑仅限当前卡工作区内，严禁触碰 .sessions / .backups / .checkpoints / .baseline / .meta.json 内部目录与元数据）。`;
 
-  return [
+  const sections = [
     roleHeader,
     '',
     '## 工作区与安全边界',
@@ -38,9 +52,23 @@ export function buildBaseSystemPrompt({
     `- ${twNote}`,
     '- 无通用 Shell（bash）权限；请只使用下方白名单工具完成文件检索、读写、编辑与上下文查看。',
     '- 回复简洁清晰，默认使用中文；修改文件前先读清楚相关上下文，完成后明确汇报改动路径与结果。',
-    '',
-    buildToolProtocolPrompt(enabledTools, { subagentPool }),
-  ].join('\n');
+  ];
+
+  // Built-in lightweight CCV3 checklist automatically yields whenever official TW is installed
+  if (!twInstalled && enableBuiltinChecklist) {
+    sections.push('', BUILTIN_CCV3_CHECKLIST_MARKDOWN);
+  }
+
+  const trimmedCustom = typeof customSystemPrompt === 'string'
+    ? customSystemPrompt.trim().slice(0, DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS)
+    : '';
+  if (trimmedCustom) {
+    sections.push('', '## 用户自定义写卡附加指令', trimmedCustom);
+  }
+
+  sections.push('', buildToolProtocolPrompt(enabledTools, { subagentPool }));
+
+  return sections.join('\n');
 }
 
 function normalizeRole(role) {
@@ -52,10 +80,10 @@ function normalizeRole(role) {
 /**
  * Pure message assembly function for the unified compatible pipeline.
  * Order:
- * 1. Selected preset relative prompts (before_history) + extensionPrompts (BEFORE_PROMPT=0)
- * 2. Base card-writing Agent system prompt + tool protocol
+ * 1. Selected preset relative prompts (before_history)
+ * 2. Base card-writing Agent system prompt + optional fallback checklist/custom instructions + tool protocol
  * 3. Session conversation history (with In-Chat depth injections spliced by depth & order)
- * 4. Selected preset relative prompts (after_history, e.g. jailbreak/PHI) + extensionPrompts (AFTER_PROMPT=2)
+ * 4. Selected preset relative prompts (after_history, e.g. jailbreak/PHI)
  */
 export function assembleAgentMessages({
   workspaceId = '_sandbox',
@@ -64,15 +92,14 @@ export function assembleAgentMessages({
   subagentPool = [],
   isSubagent = false,
   permissionMode = PERMISSION_MODES.WORKSPACE_AUTO,
+  customSystemPrompt = '',
+  enableBuiltinChecklist = false,
   presetEntries = [],
   selectedPresetPromptIds = [],
-  extensionPrompts = [],
-  selectedExtensionPromptKeys = [],
   sessionMessages = [],
   resolveMediaUrl = null,
 } = {}) {
   const selectedPresetSet = new Set(selectedPresetPromptIds || []);
-  const selectedExtSet = new Set(selectedExtensionPromptKeys || []);
 
   const beforeHistory = [];
   const afterHistory = [];
@@ -97,26 +124,6 @@ export function assembleAgentMessages({
     }
   }
 
-  for (const ext of extensionPrompts) {
-    if (!ext || !selectedExtSet.has(ext.key)) continue;
-    const content = String(ext.value || '').trim();
-    if (!content) continue;
-
-    const msg = { role: normalizeRole(ext.role), content };
-    const pos = Number(ext.position) || 0;
-    if (pos === 1) {
-      inChatInjections.push({
-        depth: Math.max(0, Number(ext.depth) || 0),
-        order: 100,
-        msg,
-      });
-    } else if (pos === 2) {
-      afterHistory.push(msg);
-    } else {
-      beforeHistory.push(msg);
-    }
-  }
-
   const baseSystem = {
     role: 'system',
     content: buildBaseSystemPrompt({
@@ -126,6 +133,8 @@ export function assembleAgentMessages({
       subagentPool,
       isSubagent,
       permissionMode,
+      customSystemPrompt,
+      enableBuiltinChecklist,
     }),
   };
 

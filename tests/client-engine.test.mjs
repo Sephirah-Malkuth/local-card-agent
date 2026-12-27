@@ -112,11 +112,6 @@ test('assembleAgentMessages honors selected preset jailbreaks, depth/order, and 
     workspaceId: '_sandbox',
     presetEntries,
     selectedPresetPromptIds: ['jb_top', 'jb_depth1_b', 'jb_depth1_a', 'jb_phi'],
-    extensionPrompts: [
-      { key: 'ext_jb', role: 'system', position: 2, depth: 0, value: 'EXT_TAIL' },
-      { key: 'ext_ignored', role: 'system', position: 0, depth: 0, value: 'EXT_IGNORED' },
-    ],
-    selectedExtensionPromptKeys: ['ext_jb'],
     sessionMessages: [
       { role: 'user', content: '第一轮问题' },
       { role: 'assistant', content: '第一轮回复' },
@@ -128,7 +123,6 @@ test('assembleAgentMessages honors selected preset jailbreaks, depth/order, and 
   assert.equal(texts[0], 'TOP_JB');
   assert.ok(texts[1].includes('本地Agent写卡器'));
   assert.ok(!texts.some((t) => t.includes('SHOULD_NOT_APPEAR')));
-  assert.ok(!texts.some((t) => t.includes('EXT_IGNORED')));
 
   // Depth 1 should appear right before the last message ('第二轮问题'), with order 50 before order 200
   const idx50 = texts.indexOf('DEPTH1_ORDER50');
@@ -136,8 +130,7 @@ test('assembleAgentMessages honors selected preset jailbreaks, depth/order, and 
   const idxLastUser = texts.indexOf('第二轮问题');
   assert.ok(idx50 > 0 && idx200 === idx50 + 1 && idxLastUser === idx200 + 1);
 
-  assert.equal(texts[texts.length - 2], 'TAIL_PHI');
-  assert.equal(texts[texts.length - 1], 'EXT_TAIL');
+  assert.equal(texts[texts.length - 1], 'TAIL_PHI');
 });
 
 test('createLlmDispatcher ST channel calls /api/backends/chat-completions/generate without dryRun/quiet/tools and aborts on sentinel', async (t) => {
@@ -265,13 +258,11 @@ test('createAgentRunner auto-heals malformed tool syntax then executes tool and 
       maxSteps: 10,
       permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
       selectedPresetPromptIds: [],
-      selectedExtensionPromptKeys: [],
       activeWorkspaceId: '_sandbox',
     }),
     getActiveCustomProfile: () => null,
     getHealthSnapshot: () => ({ twWorkspace: { installed: false } }),
     listPresetEntriesFn: () => [],
-    listExtPromptsFn: () => [],
     inspectStContextFn: () => ({ available: true }),
   });
 
@@ -977,7 +968,6 @@ test('AgentRunner preserves live multimodal image across session media externali
       maxSteps: 5,
       permissionMode: PERMISSION_MODES.WORKSPACE_AUTO,
       selectedPresetPromptIds: [],
-      selectedExtensionPromptKeys: [],
       activeWorkspaceId: '_sandbox',
     }),
     getActiveCustomProfile: () => null,
@@ -1145,7 +1135,6 @@ test('P2-7 read_only permission tier strips mutating tools from prompt/parser, b
       maxSteps: 10,
       permissionMode: PERMISSION_MODES.READ_ONLY,
       selectedPresetPromptIds: [],
-      selectedExtensionPromptKeys: [],
       activeWorkspaceId: '_sandbox',
     }),
     getActiveCustomProfile: () => null,

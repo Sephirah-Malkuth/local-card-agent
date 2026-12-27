@@ -31,7 +31,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   activeCustomProfileId: '',
   customProfiles: [], // [{ id, name, baseUrl, model, fetchedModelsCache, params }] — NEVER stores apiKey!
   selectedPresetPromptIds: [],
-  selectedExtensionPromptKeys: [],
+  customSystemPrompt: '',
+  enableBuiltinChecklist: false,
   entries: {
     orb: true,
     topbar: true,
@@ -227,8 +228,13 @@ export function getSettings() {
   if (!Array.isArray(target.selectedPresetPromptIds)) {
     target.selectedPresetPromptIds = [];
   }
-  if (!Array.isArray(target.selectedExtensionPromptKeys)) {
-    target.selectedExtensionPromptKeys = [];
+  target.customSystemPrompt = typeof target.customSystemPrompt === 'string'
+    ? target.customSystemPrompt.slice(0, DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS)
+    : '';
+  target.enableBuiltinChecklist = Boolean(target.enableBuiltinChecklist);
+  // Clean up deprecated legacy field if present in older settings.json
+  if (Object.prototype.hasOwnProperty.call(target, 'selectedExtensionPromptKeys')) {
+    delete target.selectedExtensionPromptKeys;
   }
 
   return target;
@@ -297,6 +303,15 @@ export function updateSettings(patch) {
       ? safePatch.permissionMode
       : PERMISSION_MODES.WORKSPACE_AUTO;
   }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'customSystemPrompt')) {
+    safePatch.customSystemPrompt = typeof safePatch.customSystemPrompt === 'string'
+      ? safePatch.customSystemPrompt.slice(0, DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS)
+      : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'enableBuiltinChecklist')) {
+    safePatch.enableBuiltinChecklist = Boolean(safePatch.enableBuiltinChecklist);
+  }
+  delete safePatch.selectedExtensionPromptKeys;
   Object.assign(settings, safePatch);
   saveSettings();
   return settings;
@@ -635,9 +650,11 @@ export function importLocalConfigBundle(jsonText) {
     selectedPresetPromptIds: Array.isArray(incoming.selectedPresetPromptIds)
       ? incoming.selectedPresetPromptIds.map(String)
       : [],
-    selectedExtensionPromptKeys: Array.isArray(incoming.selectedExtensionPromptKeys)
-      ? incoming.selectedExtensionPromptKeys.map(String)
-      : [],
+    // Legacy `selectedExtensionPromptKeys` in old backups is silently ignored for backward compatibility
+    customSystemPrompt: typeof incoming.customSystemPrompt === 'string'
+      ? incoming.customSystemPrompt.slice(0, DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS)
+      : '',
+    enableBuiltinChecklist: Boolean(incoming.enableBuiltinChecklist),
     entries: { ...DEFAULT_SETTINGS.entries, ...(incoming.entries || {}) },
     windowMode: Object.values(WINDOW_MODES).includes(incoming.windowMode)
       ? incoming.windowMode

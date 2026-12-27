@@ -247,12 +247,108 @@ export async function enableServerPlugin({ stRoot, extDir, disable = false } = {
   };
 }
 
+/**
+ * Strictly read-only diagnostic check (`--check`).
+ * Inspects config.yaml, detected extension directories, and plugins/local-card-agent/index.mjs
+ * without mutating any file on disk.
+ */
+export async function checkServerPlugin({ stRoot, extDir } = {}) {
+  const resolvedStRoot = path.resolve(stRoot || process.cwd());
+  const configPath = path.join(resolvedStRoot, 'config.yaml');
+  const pluginDir = path.join(resolvedStRoot, 'plugins', PLUGIN_ID);
+  const shimPath = path.join(pluginDir, 'index.mjs');
+  const legacyShimPath = path.join(pluginDir, 'index.js');
+
+  const issues = [];
+  const configExists = await exists(configPath);
+  let enableServerPluginsEnabled = false;
+  let configRaw = '';
+
+  if (!configExists) {
+    issues.push(`未在 ${resolvedStRoot} 找到 config.yaml（请确认当前目录是否为 SillyTavern 根目录）。`);
+  } else {
+    configRaw = await fs.readFile(configPath, 'utf8').catch(() => '');
+    const m = /^\s*enableServerPlugins\s*:\s*(true|false)\b/m.exec(configRaw);
+    enableServerPluginsEnabled = Boolean(m && m[1] === 'true');
+    if (!enableServerPluginsEnabled) {
+      issues.push('config.yaml 中尚未开启 enableServerPlugins: true（请运行不带 --check 的启用脚本）。');
+    }
+  }
+
+  const detectedExtensions = await detectExtensionDirs(resolvedStRoot);
+  if (extDir) {
+    const absExt = path.resolve(extDir);
+    if ((await isValidExtensionDir(absExt)) && !detectedExtensions.some((c) => c.dir === absExt)) {
+      detectedExtensions.unshift({ dir: absExt, source: 'explicit' });
+    }
+  }
+  if (detectedExtensions.length === 0) {
+    issues.push('未在 public/scripts/extensions/third-party/ 或 data/*/extensions/ 下发现 local-card-agent 扩展目录。');
+  }
+
+  const shimStat = await lstatSafe(shimPath);
+  const shimExists = Boolean(shimStat);
+  let shimGeneratedByScript = false;
+  let shimTargetPath = null;
+  let shimTargetExists = false;
+
+  if (!shimExists) {
+    issues.push(`未找到服务端插件垫片 ${shimPath}（请先运行启用脚本生成并重启酒馆）。`);
+  } else if (shimStat.isSymbolicLink()) {
+    issues.push(`检测到 ${shimPath} 为符号链接（非标准 ESM 垫片）。`);
+  } else {
+    const shimText = await fs.readFile(shimPath, 'utf8').catch(() => '');
+    shimGeneratedByScript = shimText.startsWith(SHIM_HEADER);
+    const relMatch = /path\.resolve\(__dirname,\s*("[^"]+")\)/.exec(shimText);
+    if (relMatch) {
+      try {
+        const relStr = JSON.parse(relMatch[1]);
+        shimTargetPath = path.resolve(pluginDir, relStr);
+        shimTargetExists = await exists(shimTargetPath);
+        if (!shimTargetExists) {
+          issues.push(`垫片指向的服务端入口不存在：${shimTargetPath}（请重新运行启用脚本刷新路径）。`);
+        }
+      } catch {
+        // ignore parse failure
+      }
+    }
+  }
+
+  const legacyShimExists = Boolean(await lstatSafe(legacyShimPath));
+  if (legacyShimExists) {
+    issues.push(`检测到遗留旧版垫片 ${legacyShimPath}，可能会抢先于 index.mjs 加载，请重新运行启用脚本自动清理。`);
+  }
+
+  return {
+    action: 'checked',
+    ok: issues.length === 0,
+    stRoot: resolvedStRoot,
+    configYaml: {
+      path: configPath,
+      exists: configExists,
+      enableServerPlugins: enableServerPluginsEnabled,
+    },
+    detectedExtensions,
+    shim: {
+      path: shimPath,
+      exists: shimExists,
+      generatedByScript: shimGeneratedByScript,
+      targetPath: shimTargetPath,
+      targetExists: shimTargetExists,
+      legacyShimExists,
+    },
+    issues,
+  };
+}
+
 function parseCliArgs(argv) {
-  const opts = { disable: false, stRoot: process.cwd(), extDir: null };
+  const opts = { disable: false, check: false, stRoot: process.cwd(), extDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--disable' || token === '--uninstall') {
       opts.disable = true;
+    } else if (token === '--check') {
+      opts.check = true;
     } else if (token === '--st-root' && argv[i + 1]) {
       opts.stRoot = argv[i + 1];
       i += 1;
@@ -267,27 +363,52 @@ function parseCliArgs(argv) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
-  enableServerPlugin(opts)
-    .then((result) => {
-      if (result.action === 'disabled') {
-        console.log(
-          result.removed
-            ? `[local-card-agent] 已移除服务端插件垫片：${result.shimPath}（重启酒馆生效）`
-            : `[local-card-agent] 未发现已挂载的垫片：${result.shimPath}`,
-        );
-      } else {
-        console.log('[local-card-agent] 服务端插件挂载成功！');
-        console.log(`  - 扩展目录: ${result.extDir}`);
-        console.log(`  - 挂载垫片: ${result.shimPath}`);
-        if (result.removedLegacyShim) {
-          console.log('  - 旧版垫片: 已自动清理旧版 CommonJS index.js 垫片');
+  if (opts.check) {
+    checkServerPlugin(opts)
+      .then((report) => {
+        console.log('[local-card-agent] Server Plugin 只读状态诊断（--check）：');
+        console.log(`  - ST 根目录: ${report.stRoot}`);
+        console.log(`  - config.yaml: ${report.configYaml.exists ? (report.configYaml.enableServerPlugins ? '✅ 已开启 enableServerPlugins: true' : '❌ 未开启 enableServerPlugins') : '❌ 不存在'}`);
+        console.log(`  - 探测到扩展目录: ${report.detectedExtensions.length > 0 ? report.detectedExtensions.map((c) => `${c.dir} (${c.source})`).join('; ') : '❌ 未发现'}`);
+        console.log(`  - ESM 垫片 (${report.shim.path}): ${report.shim.exists ? (report.shim.targetExists ? '✅ 存在且入口有效' : '⚠️ 存在但入口无效') : '❌ 尚未生成'}`);
+        if (report.shim.legacyShimExists) {
+          console.log('  - 遗留旧版 index.js: ⚠️ 存在，建议重新运行启用脚本清理');
         }
-        console.log(`  - config.yaml: ${result.configUpdated ? `已开启 enableServerPlugins: true（原备份：${result.backupPath}）` : '已是开启状态'}`);
-        console.log('请重启一次 SillyTavern 即可生效，此后日常仅需正常启动酒馆。');
-      }
-    })
-    .catch((err) => {
-      console.error(`[local-card-agent] 启用失败：${err.message}`);
-      process.exit(1);
-    });
+        if (report.ok) {
+          console.log('结论：✅ 配置全部就绪！若浏览器仍提示 404，请确认已重启 SillyTavern 进程。');
+        } else {
+          console.log('发现以下待处理项：');
+          report.issues.forEach((msg, idx) => console.log(`  ${idx + 1}. ${msg}`));
+          process.exit(1);
+        }
+      })
+      .catch((err) => {
+        console.error(`[local-card-agent] 检查失败：${err.message}`);
+        process.exit(1);
+      });
+  } else {
+    enableServerPlugin(opts)
+      .then((result) => {
+        if (result.action === 'disabled') {
+          console.log(
+            result.removed
+              ? `[local-card-agent] 已移除服务端插件垫片：${result.shimPath}（重启酒馆生效）`
+              : `[local-card-agent] 未发现已挂载的垫片：${result.shimPath}`,
+          );
+        } else {
+          console.log('[local-card-agent] 服务端插件挂载成功！');
+          console.log(`  - 扩展目录: ${result.extDir}`);
+          console.log(`  - 挂载垫片: ${result.shimPath}`);
+          if (result.removedLegacyShim) {
+            console.log('  - 旧版垫片: 已自动清理旧版 CommonJS index.js 垫片');
+          }
+          console.log(`  - config.yaml: ${result.configUpdated ? `已开启 enableServerPlugins: true（原备份：${result.backupPath}）` : '已是开启状态'}`);
+          console.log('请重启一次 SillyTavern 即可生效，此后日常仅需正常启动酒馆。');
+        }
+      })
+      .catch((err) => {
+        console.error(`[local-card-agent] 启用失败：${err.message}`);
+        process.exit(1);
+      });
+  }
 }

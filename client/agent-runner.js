@@ -237,10 +237,10 @@ export function createAgentRunner({
           enabledTools: childTools,
           isSubagent: true,
           permissionMode: settings.permissionMode,
+          customSystemPrompt: settings.customSystemPrompt || '',
+          enableBuiltinChecklist: Boolean(settings.enableBuiltinChecklist),
           presetEntries: listPresetEntriesFn(),
           selectedPresetPromptIds: settings.selectedPresetPromptIds || [],
-          extensionPrompts: [],
-          selectedExtensionPromptKeys: [],
           sessionMessages: childMessages,
         });
 
@@ -918,10 +918,10 @@ export function createAgentRunner({
             enabledTools: liveAllowedTools,
             subagentPool,
             permissionMode: liveSettings.permissionMode,
+            customSystemPrompt: liveSettings.customSystemPrompt || '',
+            enableBuiltinChecklist: Boolean(liveSettings.enableBuiltinChecklist),
             presetEntries: livePresetEntries,
             selectedPresetPromptIds: liveSettings.selectedPresetPromptIds || [],
-            extensionPrompts: [],
-            selectedExtensionPromptKeys: [],
             sessionMessages: promptSessionMsgs,
             resolveMediaUrl: (mediaId) => mediaDataUrlCache.get(mediaId) || '',
           });

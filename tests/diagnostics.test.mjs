@@ -74,7 +74,8 @@ test('diagnostics collector enforces ring buffer caps and excludes private prese
           activeCustomProfileId: 'p1',
           customProfiles: [{ id: 'p1', name: 'MyProxy', baseUrl: 'https://my.proxy.test/v1?secret=999', model: 'claude-sonnet' }],
           selectedPresetPromptIds: ['jb_1'],
-          selectedExtensionPromptKeys: ['ext_1'],
+          customSystemPrompt: 'PRIVATE_CUSTOM_SYSTEM_PROMPT_NEVER_EXPORT',
+          enableBuiltinChecklist: true,
           entries: { orb: true, topbar: true, extensionMenu: true },
           windowMode: 'fullscreen',
           permissionMode: 'workspace_auto',
@@ -141,8 +142,13 @@ test('diagnostics collector enforces ring buffer caps and excludes private prese
 
   assert.equal(defaultReport.optionalLastParseFailureSnippet, undefined);
   assert.equal(defaultReport.pipeline.selectedPresetEntriesMeta[0].charLength, 'PRIVATE_JAILBREAK_BODY_DO_NOT_LEAK'.length);
+  assert.equal(defaultReport.pipeline.hasCustomSystemPrompt, true);
+  assert.equal(defaultReport.pipeline.customSystemPromptLength, 'PRIVATE_CUSTOM_SYSTEM_PROMPT_NEVER_EXPORT'.length);
+  assert.equal(defaultReport.pipeline.enableBuiltinChecklist, true);
+  assert.equal(defaultReport.pipeline.selectedExtensionPromptMeta, undefined);
   assert.equal(defaultReport.pipeline.customProfileSummary.origin, 'https://my.proxy.test');
   assert.ok(!mdDefault.includes('PRIVATE_JAILBREAK_BODY_DO_NOT_LEAK'));
+  assert.ok(!mdDefault.includes('PRIVATE_CUSTOM_SYSTEM_PROMPT_NEVER_EXPORT'));
   assert.ok(!mdDefault.includes('PRIVATE_EXT_PROMPT_BODY'));
   assert.ok(!mdDefault.includes('sk-never-export-me-12345'));
   assert.ok(!mdDefault.includes('super_secret_token_999'));

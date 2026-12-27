@@ -14,6 +14,8 @@ import {
   pickExplicitLlmParams,
 } from '../shared/constants.js';
 import { createIcon } from './icons.js';
+import { estimateTextTokens } from './context-meter.js';
+import { BUILTIN_CCV3_CHECKLIST_MARKDOWN } from './prompt-assembler.js';
 import {
   cleanAllLocalExtensionData,
   duplicateCustomProfile,
@@ -244,6 +246,7 @@ export function renderSettingsPanel(container, {
   // Draft state for Phase 3 Web Search config (API Key stays ONLY in browser localStorage!)
   let webSearchDraft = null;
   let showSearchKeyPlain = false;
+  let customPromptDraft = null;
   const openFolds = new Set();
 
   // Persistent scroll container so same-page actions NEVER jump scroll back to top
@@ -277,6 +280,9 @@ export function renderSettingsPanel(container, {
     armedBrowserClean = false;
     if (nextPage === 'api') {
       stParamsDraft = { ...normalizeLlmParams(getSettings().stParams) };
+    }
+    if (nextPage === 'agent') {
+      customPromptDraft = getSettings().customSystemPrompt || '';
     }
     if (nextPage === 'subagent-search') {
       const ws = getSettings().webSearch || {};
@@ -1509,6 +1515,122 @@ export function renderSettingsPanel(container, {
     );
 
     scroll.appendChild(card);
+
+    // Level-3 collapsible fold for custom writing instructions & built-in lightweight CCV3 checklist
+    if (customPromptDraft === null) {
+      customPromptDraft = settings.customSystemPrompt || '';
+    }
+    const h = currentHealth();
+    const twInstalled = Boolean(h?.twWorkspace?.installed);
+    const hasCustom = Boolean(customPromptDraft.trim());
+    const checklistOn = Boolean(settings.enableBuiltinChecklist);
+
+    const promptDetails = el('details', {
+      className: 'lca-fold',
+      style: { marginTop: '10px' },
+      open: openFolds.has('agent-prompt'),
+      onToggle: (e) => {
+        if (e.target.open) openFolds.add('agent-prompt');
+        else openFolds.delete('agent-prompt');
+      },
+    });
+    const foldBadge = el('span', {
+      className: `lca-pill ${hasCustom || checklistOn ? 'is-accent' : ''}`,
+      textContent: hasCustom && checklistOn
+        ? '附加指令 + 兜底开'
+        : (hasCustom ? '已配附加指令' : (checklistOn ? '兜底清单开' : '默认')),
+    });
+    promptDetails.appendChild(el('summary', { className: 'lca-fold-summary' }, [
+      el('span', { textContent: '写卡附加指令与内置 CCV3 兜底清单' }),
+      foldBadge,
+    ]));
+
+    const foldBody = el('div', { className: 'lca-fold-body' });
+    const counterEl = el('div', {
+      className: 'lca-muted',
+      style: { fontSize: '12px', marginTop: '4px' },
+      textContent: `当前 ${customPromptDraft.length} / ${DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS} 字（约 ${estimateTextTokens(customPromptDraft)} tok）· 诊断报告永不导出正文`,
+    });
+
+    const promptTextarea = el('textarea', {
+      className: 'lca-textarea',
+      rows: '4',
+      maxlength: String(DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS),
+      placeholder: '例如：写角色描述时优先使用结构化分段，世界书条目统一使用第三人称，开场白保留互动悬念...（留空表示不追加）',
+      value: customPromptDraft,
+      onInput: (e) => {
+        customPromptDraft = e.target.value.slice(0, DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS);
+        counterEl.textContent = `当前 ${customPromptDraft.length} / ${DEFAULT_LIMITS.CUSTOM_SYSTEM_PROMPT_MAX_CHARS} 字（约 ${estimateTextTokens(customPromptDraft)} tok）· 诊断报告永不导出正文`;
+      },
+    });
+    promptTextarea.value = customPromptDraft;
+
+    foldBody.append(
+      el('div', { className: 'lca-field' }, [
+        el('label', { textContent: '自定义写卡附加指令（自动注入 Agent 系统提示词末尾）' }),
+        promptTextarea,
+        counterEl,
+      ]),
+      el('div', { className: 'lca-row', style: { marginBottom: '12px' } }, [
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm is-primary',
+          textContent: '保存附加指令',
+          onClick: () => {
+            updateSettings({ customSystemPrompt: customPromptDraft });
+            notifyChange(customPromptDraft.trim() ? '已保存自定义写卡附加指令。' : '已清空自定义写卡附加指令。');
+          },
+        }),
+        el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          textContent: '一键重置',
+          onClick: () => {
+            customPromptDraft = '';
+            updateSettings({ customSystemPrompt: '' });
+            notifyChange('已重置自定义写卡附加指令为空。');
+          },
+        }),
+      ]),
+      el('label', { className: 'lca-check-item', style: { marginBottom: '8px' } }, [
+        el('input', {
+          type: 'checkbox',
+          checked: checklistOn,
+          onChange: (e) => {
+            updateSettings({ enableBuiltinChecklist: e.target.checked });
+            notifyChange(
+              e.target.checked
+                ? (twInstalled
+                  ? '已开启内置兜底清单（检测到官方 TW 已安装，当前自动退让，仅在未装 TW 时生效）。'
+                  : '已开启未装 TW 时的内置轻量 CCV3 写卡清单。')
+                : '已关闭内置轻量 CCV3 写卡清单。',
+            );
+          },
+        }),
+        el('div', { className: 'lca-check-meta' }, [
+          el('div', { className: 'lca-check-title', textContent: '未安装官方 TW 时启用内置轻量 CCV3 写卡清单' }),
+          el('div', {
+            className: 'lca-check-preview',
+            textContent: twInstalled
+              ? '当前已安装官方 TavernWeave，内置兜底清单会自动退让以官方规范为准'
+              : '100% 原创速查清单（含 src/ 结构、0–7 世界书枚举与 test_regex/check 自检），拉取官方 TW 后自动退让',
+          }),
+        ]),
+      ]),
+    );
+
+    const previewFold = el('details', { className: 'lca-fold' });
+    previewFold.appendChild(el('summary', { className: 'lca-fold-summary' }, [
+      el('span', { textContent: '预览内置轻量 CCV3 写卡清单内容' }),
+      el('span', { className: 'lca-pill', textContent: `约 ${estimateTextTokens(BUILTIN_CCV3_CHECKLIST_MARKDOWN)} tok` }),
+    ]));
+    previewFold.appendChild(el('div', { className: 'lca-fold-body' }, [
+      el('pre', { className: 'lca-code-box', style: { whiteSpace: 'pre-wrap' }, textContent: BUILTIN_CCV3_CHECKLIST_MARKDOWN }),
+    ]));
+    foldBody.appendChild(previewFold);
+
+    promptDetails.appendChild(foldBody);
+    scroll.appendChild(promptDetails);
   }
 
   function renderSubagentAndSearchSubPage(scroll, settings) {

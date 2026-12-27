@@ -345,34 +345,6 @@ export function listPresetPromptEntries() {
   return orderedEntries;
 }
 
-export function listExtensionPrompts() {
-  const ctx = getContextSafe();
-  const extPrompts = ctx?.extensionPrompts;
-  if (!extPrompts || typeof extPrompts !== 'object') return [];
-
-  const ROLE_MAP = { 0: 'system', 1: 'user', 2: 'assistant' };
-  const result = [];
-
-  for (const [key, item] of Object.entries(extPrompts)) {
-    const value = typeof item?.value === 'string' ? item.value.trim() : '';
-    if (!value) continue;
-    const roleNum = Number(item?.role);
-    const role = ROLE_MAP[roleNum] || (typeof item?.role === 'string' ? item.role : 'system');
-    result.push({
-      key,
-      role,
-      position: Number(item?.position) || 0,
-      depth: Number.isFinite(Number(item?.depth)) ? Number(item.depth) : 4,
-      value,
-      length: value.length,
-      preview: value.replace(/\s+/g, ' ').slice(0, 90),
-    });
-  }
-
-  result.sort((a, b) => a.key.localeCompare(b.key));
-  return result;
-}
-
 /**
  * Builds an ST-compatible `/api/backends/chat-completions/generate` payload
  * from the active ST Chat Completion settings.

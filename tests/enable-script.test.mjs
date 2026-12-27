@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  checkServerPlugin,
   detectExtensionDirs,
   enableServerPlugin,
   patchConfigYamlText,
@@ -122,4 +123,35 @@ test('enableServerPlugin also probes public/scripts/extensions/third-party/ and 
   const enabled = await enableServerPlugin({ stRoot });
   assert.equal(enabled.extDir, globalExtDir);
   assert.equal(enabled.configUpdated, false);
+});
+
+test('checkServerPlugin (--check) runs strictly read-only diagnostics before and after enableServerPlugin', async (t) => {
+  const stRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'lca-st-check-'));
+  t.after(() => fs.rm(stRoot, { recursive: true, force: true }));
+
+  const origConfig = 'port: 8000\nenableServerPlugins: false\n';
+  await fs.writeFile(path.join(stRoot, 'config.yaml'), origConfig, 'utf8');
+  const userExtDir = path.join(stRoot, 'data', 'alice', 'extensions', 'local-card-agent');
+  await setupFakeExt(userExtDir);
+
+  // Before enabling: check reports issues AND MUST NOT create plugins/ or modify config.yaml!
+  const before = await checkServerPlugin({ stRoot });
+  assert.equal(before.ok, false);
+  assert.equal(before.configYaml.exists, true);
+  assert.equal(before.configYaml.enableServerPlugins, false);
+  assert.equal(before.detectedExtensions.length, 1);
+  assert.equal(before.shim.exists, false);
+  assert.ok(before.issues.length >= 2);
+  assert.equal(await fs.readFile(path.join(stRoot, 'config.yaml'), 'utf8'), origConfig);
+  await assert.rejects(() => fs.access(path.join(stRoot, 'plugins')));
+
+  // After enabling: check reports ok === true with valid target
+  await enableServerPlugin({ stRoot });
+  const after = await checkServerPlugin({ stRoot });
+  assert.equal(after.ok, true);
+  assert.equal(after.configYaml.enableServerPlugins, true);
+  assert.equal(after.shim.exists, true);
+  assert.equal(after.shim.generatedByScript, true);
+  assert.equal(after.shim.targetExists, true);
+  assert.equal(after.issues.length, 0);
 });
