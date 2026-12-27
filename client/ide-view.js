@@ -680,6 +680,9 @@ export function createIdeView(container, {
     onKeyboardStateChange(info) {
       chatViewInstance?.onKeyboardStateChange?.(info);
     },
+    onWorkbenchReopened() {
+      chatViewInstance?.onWorkbenchReopened?.();
+    },
     destroy() {
       destroyed = true;
       chatViewInstance?.destroy?.();

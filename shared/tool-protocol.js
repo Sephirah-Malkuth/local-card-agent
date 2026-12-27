@@ -387,22 +387,93 @@ export function parseAssistantTurn(rawText, options = {}) {
   };
 }
 
+const THINK_OPEN_RE = /<(think|thinking|thought)>/i;
+
 /**
- * Strip raw tool protocol markup from streaming text for clean user-facing display.
+ * Extracts `<think>...</think>`, `<thinking>...</thinking>`, or `<thought>...</thought>`
+ * segments from assistant natural-language prose (safe for partial streaming text).
+ * Only run on prose outside tool argument blocks so card HTML/EJS markup is never touched.
+ */
+export function extractThinkingTags(rawText) {
+  const src = normalizeNewlines(rawText);
+  if (!THINK_OPEN_RE.test(src)) {
+    return { thinkingText: '', visibleText: src, isThinkingOpen: false };
+  }
+
+  let cursor = 0;
+  let isThinkingOpen = false;
+  const thinkingParts = [];
+  const visibleParts = [];
+
+  while (cursor < src.length) {
+    const rest = src.slice(cursor);
+    const openMatch = THINK_OPEN_RE.exec(rest);
+    if (!openMatch) {
+      visibleParts.push(rest);
+      break;
+    }
+    const openIdx = cursor + openMatch.index;
+    const tagName = openMatch[1];
+    if (openIdx > cursor) {
+      visibleParts.push(src.slice(cursor, openIdx));
+    }
+    const contentStart = openIdx + openMatch[0].length;
+    const closeRe = new RegExp(`</${tagName}>`, 'i');
+    const closeMatch = closeRe.exec(src.slice(contentStart));
+    if (!closeMatch) {
+      thinkingParts.push(src.slice(contentStart));
+      isThinkingOpen = true;
+      break;
+    }
+    thinkingParts.push(src.slice(contentStart, contentStart + closeMatch.index));
+    cursor = contentStart + closeMatch.index + closeMatch[0].length;
+  }
+
+  return {
+    thinkingText: thinkingParts.join('\n\n').trim(),
+    visibleText: visibleParts.join('').trim(),
+    isThinkingOpen,
+  };
+}
+
+/**
+ * Strip raw tool protocol markup from streaming text for clean user-facing display,
+ * while surfacing live inline `<think>` blocks and in-progress tool metadata.
  */
 export function extractStreamingPreview(rawSoFar) {
   const normalized = normalizeNewlines(rawSoFar);
   const firstToolIdx = normalized.indexOf(PROTOCOL_MARKERS.TOOL_CALL_BEGIN);
   if (firstToolIdx === -1) {
     const sentinelIdx = normalized.indexOf(PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL);
+    const clean = (sentinelIdx === -1 ? normalized : normalized.slice(0, sentinelIdx)).trim();
+    const thought = extractThinkingTags(clean);
     return {
-      visibleProse: (sentinelIdx === -1 ? normalized : normalized.slice(0, sentinelIdx)).trim(),
+      visibleProse: thought.visibleText,
+      inlineThinking: thought.thinkingText,
+      isInlineThinkingOpen: thought.isThinkingOpen,
       inToolBlock: false,
+      pendingToolName: '',
+      pendingToolTarget: '',
+      toolBlockChars: 0,
     };
   }
+
+  const prosePart = normalized.slice(0, firstToolIdx).trim();
+  const thought = extractThinkingTags(prosePart);
+  const toolSegment = normalized.slice(firstToolIdx);
+  const lastBeginIdx = toolSegment.lastIndexOf(PROTOCOL_MARKERS.TOOL_CALL_BEGIN);
+  const activeBlock = lastBeginIdx >= 0 ? toolSegment.slice(lastBeginIdx) : toolSegment;
+  const nameMatch = /^\s*name\s*[:：]\s*([a-zA-Z0-9_]+)/m.exec(activeBlock);
+  const targetMatch = /^\s*(?:path|query|subcommand|find_regex|scope)\s*[:：]\s*([^\n]+)/m.exec(activeBlock);
+
   return {
-    visibleProse: normalized.slice(0, firstToolIdx).trim(),
+    visibleProse: thought.visibleText,
+    inlineThinking: thought.thinkingText,
+    isInlineThinkingOpen: thought.isThinkingOpen,
     inToolBlock: true,
+    pendingToolName: nameMatch ? nameMatch[1].trim() : '',
+    pendingToolTarget: targetMatch ? targetMatch[1].trim().slice(0, 80) : '',
+    toolBlockChars: toolSegment.length,
   };
 }
 

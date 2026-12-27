@@ -42,17 +42,53 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
     }));
   }
 
-  // ── Section 1: Sub-agent 3-Mode Multi-Model Pool ──
+  // ── Section 1: Sub-agent Master Toggle + 3-Mode Multi-Model Pool ──
+  const subEnabled = sub.enabled !== false;
   const subCard = el('div', { className: 'lca-card' });
   subCard.appendChild(el('div', { className: 'lca-card-title' }, [
     el('span', { textContent: '辅助 / 子代理模型配置（spawn_subagent）' }),
-    el('span', { className: 'lca-pill is-accent', textContent: '硬限深度 1' }),
+    el('span', {
+      className: `lca-pill ${subEnabled ? 'is-accent' : ''}`,
+      textContent: subEnabled ? '已开启 · 深度 1' : '已关闭',
+    }),
   ]));
   subCard.appendChild(el('div', {
     className: 'lca-muted',
     style: { marginBottom: '10px' },
     textContent: '直接复用已保存的 API 方案。子代理硬限最大嵌套深度 1（禁止递归）、统一受并发限流保护，点击【停止】将通过 AbortController 同步熔断所有子代理。',
   }));
+
+  subCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '10px' } }, [
+    el('input', {
+      type: 'checkbox',
+      checked: subEnabled,
+      onChange: (e) => {
+        const nextEnabled = Boolean(e.target.checked);
+        updateSettings({ subagent: { ...getSettings().subagent, enabled: nextEnabled } });
+        notifyChange(
+          nextEnabled
+            ? '已开启子代理协作功能：Agent 工具协议已开放 spawn_subagent（硬限深度 1）。'
+            : '已关闭子代理协作功能：Agent 工具协议不再暴露 spawn_subagent，所有任务均由主模型直接完成。',
+        );
+      },
+    }),
+    el('div', { className: 'lca-check-meta' }, [
+      el('div', { className: 'lca-check-title', textContent: '启用子代理协作功能（spawn_subagent）' }),
+      el('div', {
+        className: 'lca-check-preview',
+        textContent: subEnabled
+          ? '已启用：主模型可按下方策略派发受控单层子代理协助检索或写稿'
+          : '已关闭：不向模型暴露子代理工具，省 Token 且避免额外请求并发',
+      }),
+    ]),
+  ]));
+
+  if (!subEnabled) {
+    subCard.appendChild(el('div', {
+      className: 'lca-callout is-info',
+      textContent: '当前已关闭子代理功能：Agent 不会看到 spawn_subagent 工具，也不会派发额外子代理请求；随时可勾回上方开关恢复原有方案配置。',
+    }));
+  }
 
   const allSchemes = [
     { id: 'st', label: '内置 · 复用酒馆同款 API' },
@@ -68,84 +104,86 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
     { value: SUBAGENT_MODES.MODEL_POOL, title: '③ 多模型池（主模型按特长自主择优）', desc: '勾选多个可用方案并填写特长备注，主模型调 spawn_subagent 时按任务特征自选' },
   ];
 
-  for (const opt of modeOptions) {
-    subCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '6px' } }, [
-      el('input', {
-        type: 'radio',
-        name: 'lca_subagent_mode',
-        checked: sub.mode === opt.value,
-        onChange: () => {
-          updateSettings({ subagent: { ...sub, mode: opt.value } });
-          notifyChange(`子代理调度策略已切换为「${opt.title}」。`);
-        },
-      }),
-      el('div', { className: 'lca-check-meta' }, [
-        el('div', { className: 'lca-check-title', textContent: opt.title }),
-        el('div', { className: 'lca-check-preview', textContent: opt.desc }),
-      ]),
-    ]));
-  }
-
-  if (sub.mode === SUBAGENT_MODES.FIXED_PROFILE) {
-    const fixedSelect = el('select', {
-      className: 'lca-select',
-      onChange: (e) => {
-        updateSettings({ subagent: { ...sub, fixedProfileId: e.target.value } });
-        notifyChange('固定子代理方案已更新。');
-      },
-    }, allSchemes.map((s) => el('option', { value: s.id, textContent: s.label })));
-    fixedSelect.value = allSchemes.some((s) => s.id === sub.fixedProfileId) ? sub.fixedProfileId : 'st';
-
-    subCard.appendChild(el('div', { className: 'lca-field', style: { marginTop: '10px' } }, [
-      el('label', { textContent: '固定子代理使用方案' }),
-      fixedSelect,
-    ]));
-  }
-
-  if (sub.mode === SUBAGENT_MODES.MODEL_POOL) {
-    const poolMap = new Map((sub.pool || []).map((item) => [item.profileId, item.specialty || '']));
-    const poolWrap = el('div', { style: { marginTop: '10px' } });
-    poolWrap.appendChild(el('div', {
-      className: 'lca-muted',
-      style: { marginBottom: '6px' },
-      textContent: '勾选加入模型池的方案，并可备注各自特长（如“便宜高速-适合检索校验”或“强文笔-适合开场白”）：',
-    }));
-
-    for (const scheme of allSchemes) {
-      const isInPool = poolMap.has(scheme.id);
-      const row = el('div', { className: 'lca-session-item', style: { marginBottom: '6px' } });
-      row.appendChild(el('label', { className: 'lca-row', style: { cursor: 'pointer', marginBottom: isInPool ? '6px' : '0' } }, [
+  if (subEnabled) {
+    for (const opt of modeOptions) {
+      subCard.appendChild(el('label', { className: 'lca-check-item', style: { marginBottom: '6px' } }, [
         el('input', {
-          type: 'checkbox',
-          checked: isInPool,
-          onChange: (e) => {
-            const nextPool = (getSettings().subagent?.pool || []).filter((x) => x.profileId !== scheme.id);
-            if (e.target.checked) {
-              nextPool.push({ profileId: scheme.id, specialty: '' });
-            }
-            updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
-            notifyChange(`已更新子代理模型池（当前 ${nextPool.length} 个方案）。`);
+          type: 'radio',
+          name: 'lca_subagent_mode',
+          checked: sub.mode === opt.value,
+          onChange: () => {
+            updateSettings({ subagent: { ...getSettings().subagent, mode: opt.value } });
+            notifyChange(`子代理调度策略已切换为「${opt.title}」。`);
           },
         }),
-        el('span', { style: { fontSize: '13px', fontWeight: '500' }, textContent: scheme.label }),
+        el('div', { className: 'lca-check-meta' }, [
+          el('div', { className: 'lca-check-title', textContent: opt.title }),
+          el('div', { className: 'lca-check-preview', textContent: opt.desc }),
+        ]),
       ]));
-
-      if (isInPool) {
-        row.appendChild(el('input', {
-          className: 'lca-input',
-          placeholder: '填写特长备注（供主模型择优参考）...',
-          value: poolMap.get(scheme.id) || '',
-          onChange: (e) => {
-            const nextPool = (getSettings().subagent?.pool || []).map((x) =>
-              x.profileId === scheme.id ? { ...x, specialty: e.target.value } : x);
-            updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
-            onSettingsChanged?.();
-          },
-        }));
-      }
-      poolWrap.appendChild(row);
     }
-    subCard.appendChild(poolWrap);
+
+    if (sub.mode === SUBAGENT_MODES.FIXED_PROFILE) {
+      const fixedSelect = el('select', {
+        className: 'lca-select',
+        onChange: (e) => {
+          updateSettings({ subagent: { ...getSettings().subagent, fixedProfileId: e.target.value } });
+          notifyChange('固定子代理方案已更新。');
+        },
+      }, allSchemes.map((s) => el('option', { value: s.id, textContent: s.label })));
+      fixedSelect.value = allSchemes.some((s) => s.id === sub.fixedProfileId) ? sub.fixedProfileId : 'st';
+
+      subCard.appendChild(el('div', { className: 'lca-field', style: { marginTop: '10px' } }, [
+        el('label', { textContent: '固定子代理使用方案' }),
+        fixedSelect,
+      ]));
+    }
+
+    if (sub.mode === SUBAGENT_MODES.MODEL_POOL) {
+      const poolMap = new Map((sub.pool || []).map((item) => [item.profileId, item.specialty || '']));
+      const poolWrap = el('div', { style: { marginTop: '10px' } });
+      poolWrap.appendChild(el('div', {
+        className: 'lca-muted',
+        style: { marginBottom: '6px' },
+        textContent: '勾选加入模型池的方案，并可备注各自特长（如“便宜高速-适合检索校验”或“强文笔-适合开场白”）：',
+      }));
+
+      for (const scheme of allSchemes) {
+        const isInPool = poolMap.has(scheme.id);
+        const row = el('div', { className: 'lca-session-item', style: { marginBottom: '6px' } });
+        row.appendChild(el('label', { className: 'lca-row', style: { cursor: 'pointer', marginBottom: isInPool ? '6px' : '0' } }, [
+          el('input', {
+            type: 'checkbox',
+            checked: isInPool,
+            onChange: (e) => {
+              const nextPool = (getSettings().subagent?.pool || []).filter((x) => x.profileId !== scheme.id);
+              if (e.target.checked) {
+                nextPool.push({ profileId: scheme.id, specialty: '' });
+              }
+              updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
+              notifyChange(`已更新子代理模型池（当前 ${nextPool.length} 个方案）。`);
+            },
+          }),
+          el('span', { style: { fontSize: '13px', fontWeight: '500' }, textContent: scheme.label }),
+        ]));
+
+        if (isInPool) {
+          row.appendChild(el('input', {
+            className: 'lca-input',
+            placeholder: '填写特长备注（供主模型择优参考）...',
+            value: poolMap.get(scheme.id) || '',
+            onChange: (e) => {
+              const nextPool = (getSettings().subagent?.pool || []).map((x) =>
+                x.profileId === scheme.id ? { ...x, specialty: e.target.value } : x);
+              updateSettings({ subagent: { ...getSettings().subagent, pool: nextPool } });
+              onSettingsChanged?.();
+            },
+          }));
+        }
+        poolWrap.appendChild(row);
+      }
+      subCard.appendChild(poolWrap);
+    }
   }
   scroll.appendChild(subCard);
 

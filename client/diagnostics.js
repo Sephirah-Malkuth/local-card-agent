@@ -332,6 +332,7 @@ export function createDiagnosticsCollector() {
             }
           : null,
         stExplicitParamKeys: Object.keys(pickExplicitLlmParams(settings.stParams)),
+        subagentEnabled: settings.subagent?.enabled !== false,
         subagentMode: settings.subagent?.mode || 'follow_main',
         subagentPoolCount: Array.isArray(settings.subagent?.pool) ? settings.subagent.pool.length : 0,
         webSearchEnabled: Boolean(settings.webSearch?.enabled),

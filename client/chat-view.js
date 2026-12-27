@@ -4,7 +4,7 @@ import {
   PERMISSION_MODES,
   REASONING_EFFORT_OPTIONS,
 } from '../shared/constants.js';
-import { extractStreamingPreview } from '../shared/tool-protocol.js';
+import { extractStreamingPreview, extractThinkingTags } from '../shared/tool-protocol.js';
 import {
   ASSET_UPLOAD_ACCEPT_ATTR,
   UPLOAD_ACCEPT_ATTR,
@@ -26,9 +26,11 @@ import {
 } from './storage.js';
 import {
   makeStepPill,
+  makeThinkingPill,
   openStrictConfirmModal,
   renderSessionMessageList,
   updateBubbleContentIncremental,
+  updateThinkingPill,
 } from './chat/message-renderer.js';
 import { createChatPopoverController } from './chat/at-popovers.js';
 
@@ -60,15 +62,30 @@ export function createChatView(container, {
   let activeWorkspaceId = getSettings()?.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
   let attachments = [];
   let liveStreamMsgEl = null;
+  let liveStatusEl = null;
+  let liveStatusTextEl = null;
+  let liveStatusTimerEl = null;
+  let liveThinkingSlotEl = null;
+  let liveThinkingPillEl = null;
+  let liveBubbleSlotEl = null;
   let liveStreamBubbleEl = null;
   let liveStepsContainer = null;
   let liveToolPills = new Map();
+  let liveTurnStepIndex = 0;
+  let liveTurnStartedAt = 0;
+  let liveNativeReasoning = '';
+  let liveInlineReasoning = '';
   let pendingStreamText = null;
+  let pendingReasoningDirty = false;
   let throttleTimer = null;
+  let reasoningThrottleTimer = null;
+  let statusClockTimer = null;
   let rafId = null;
   let ringScheduleTimer = null;
   let sendingLock = false;
   let lastKeyboardOpen = false;
+  let stickyBottom = true;
+  let lastKnownScrollTop = 0;
   let destroyed = false;
   let diffCardSeq = 0;
   let cancelPendingConfirmModal = null;
@@ -141,6 +158,16 @@ export function createChatView(container, {
 
   const messagesEl = document.createElement('div');
   messagesEl.className = 'lca-messages';
+  messagesEl.addEventListener('scroll', () => {
+    const curTop = messagesEl.scrollTop;
+    const gap = messagesEl.scrollHeight - curTop - messagesEl.clientHeight;
+    if (curTop < lastKnownScrollTop - 2 && gap > 56) {
+      stickyBottom = false;
+    } else if (gap <= 32) {
+      stickyBottom = true;
+    }
+    lastKnownScrollTop = curTop;
+  }, { passive: true });
 
   // Antigravity double-layer composer (persistent DOM — never torn down during input/popover updates)
   const composerWrap = document.createElement('div');
@@ -298,9 +325,30 @@ export function createChatView(container, {
     return gap < 80;
   }
 
+  /**
+   * Samples scroll intent BEFORE a DOM mutation grows `scrollHeight`:
+   * - If `scrollHeight` grew on its own while `scrollTop` stayed at `lastKnownScrollTop`,
+   *   keep `stickyBottom` intact so bursts / non-streaming replies / image loads NEVER lose auto-follow.
+   * - If `scrollTop` moved away from `lastKnownScrollTop` and is far from bottom (>80px),
+   *   respect the up-scrolled user immediately (even without a synthetic `scroll` event).
+   */
+  function sampleShouldFollowBeforeMutation() {
+    const curTop = messagesEl.scrollTop;
+    const gap = messagesEl.scrollHeight - curTop - messagesEl.clientHeight;
+    if (gap <= 32) {
+      stickyBottom = true;
+    } else if (gap > 80 && curTop !== lastKnownScrollTop) {
+      stickyBottom = false;
+    }
+    lastKnownScrollTop = curTop;
+    return stickyBottom;
+  }
+
   function scrollToBottom(force = false) {
-    if (force || isNearBottom()) {
+    if (force) stickyBottom = true;
+    if (force || stickyBottom) {
       messagesEl.scrollTop = messagesEl.scrollHeight;
+      lastKnownScrollTop = messagesEl.scrollTop;
     }
   }
 
@@ -332,6 +380,7 @@ export function createChatView(container, {
   function syncContextRing() {
     const scheme = getActiveApiSchemeSummary();
     const healthSnap = getHealth?.();
+    const hasSession = Boolean(activeSession);
     const usage = estimateContextUsage({
       sessionMessages: activeSession?.messages || [],
       lastUsage: activeSession?.lastUsage || null,
@@ -341,10 +390,15 @@ export function createChatView(container, {
       settings: getSettings(),
       workspaceId: activeSession?.workspaceId || getSettings().activeWorkspaceId,
       twInstalled: Boolean(healthSnap?.twWorkspace?.installed),
+      hasActiveSession: hasSession,
     });
     updateContextRingButton(ctxBtn, usage.ratio, usage.level);
-    const modeTag = usage.isRealUsage ? '真实 usage' : '约';
-    ctxBtn.title = `上下文与总 Token（${modeTag}）：${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
+    if (!hasSession) {
+      ctxBtn.title = `未在会话中 · 当前上下文 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok`;
+    } else {
+      const modeTag = usage.isRealUsage ? '真实 usage' : '约';
+      ctxBtn.title = `上下文与总 Token（${modeTag}）：${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
+    }
     ctxBtn.classList.toggle('is-active', popovers.isOpen() && popovers.getMode() === 'context');
     return usage;
   }
@@ -353,8 +407,8 @@ export function createChatView(container, {
     if (ringScheduleTimer !== null) return;
     ringScheduleTimer = setTimeout(() => {
       ringScheduleTimer = null;
-      if (!destroyed) syncContextRing();
-    }, 60);
+      if (!destroyed && !agentRunner.isRunning()) syncContextRing();
+    }, 220);
   }
 
   function syncComposerControls() {
@@ -467,35 +521,113 @@ export function createChatView(container, {
     onCloseGlobalPopovers,
   });
 
+  function stopLiveStatusClock() {
+    if (statusClockTimer !== null) {
+      clearInterval(statusClockTimer);
+      statusClockTimer = null;
+    }
+  }
+
+  function removeLiveStatusBar() {
+    stopLiveStatusClock();
+    if (liveStatusEl) {
+      liveStatusEl.remove();
+      liveStatusEl = null;
+      liveStatusTextEl = null;
+      liveStatusTimerEl = null;
+    }
+  }
+
+  function setLiveStatusText(text) {
+    if (liveStatusTextEl && liveStatusTextEl.textContent !== text) {
+      liveStatusTextEl.textContent = text;
+    }
+  }
+
   function clearStreamRenderState({ resetLiveNodes = true } = {}) {
     if (throttleTimer !== null) {
       clearTimeout(throttleTimer);
       throttleTimer = null;
+    }
+    if (reasoningThrottleTimer !== null) {
+      clearTimeout(reasoningThrottleTimer);
+      reasoningThrottleTimer = null;
     }
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
     pendingStreamText = null;
+    pendingReasoningDirty = false;
     if (resetLiveNodes) {
+      removeLiveStatusBar();
       liveStreamMsgEl = null;
+      liveThinkingSlotEl = null;
+      liveThinkingPillEl = null;
+      liveBubbleSlotEl = null;
       liveStreamBubbleEl = null;
       liveStepsContainer = null;
       liveToolPills.clear();
+      liveNativeReasoning = '';
+      liveInlineReasoning = '';
     }
   }
 
   function renderSessionMessages({ preserveScroll = false } = {}) {
+    const stick = preserveScroll ? sampleShouldFollowBeforeMutation() : true;
     renderSessionMessageList(messagesEl, activeSession?.messages || [], {
       preserveScroll,
+      shouldStickToBottom: stick,
       isNearBottom,
       scrollToBottom,
     });
   }
 
+  function ensureLiveThinkingPill() {
+    if (liveThinkingPillEl || !liveThinkingSlotEl) return liveThinkingPillEl;
+    liveThinkingPillEl = makeThinkingPill({ text: '', streaming: true, open: true });
+    liveThinkingPillEl.setAttribute('data-step-key', `live:think:${liveTurnStepIndex}`);
+    liveThinkingSlotEl.style.display = 'block';
+    liveThinkingSlotEl.appendChild(liveThinkingPillEl);
+    return liveThinkingPillEl;
+  }
+
+  function ensureLiveBubble() {
+    if (liveStreamBubbleEl || !liveBubbleSlotEl) return liveStreamBubbleEl;
+    liveStreamBubbleEl = document.createElement('div');
+    liveStreamBubbleEl.className = 'lca-bubble';
+    liveBubbleSlotEl.style.display = 'block';
+    liveBubbleSlotEl.appendChild(liveStreamBubbleEl);
+    return liveStreamBubbleEl;
+  }
+
+  function renderCombinedLiveReasoning({ streaming = true } = {}) {
+    const combined = [liveNativeReasoning.trim(), liveInlineReasoning.trim()].filter(Boolean).join('\n\n');
+    if (!combined) return;
+    const shouldFollow = sampleShouldFollowBeforeMutation();
+    const pill = ensureLiveThinkingPill();
+    if (!pill) return;
+    updateThinkingPill(pill, { text: combined, streaming });
+    if (streaming) {
+      setLiveStatusText(`第 ${liveTurnStepIndex} 步 · 思考中（${combined.length} 字）`);
+    }
+    if (shouldFollow) scrollToBottom(true);
+  }
+
+  function scheduleReasoningRender() {
+    pendingReasoningDirty = true;
+    if (reasoningThrottleTimer !== null) return;
+    reasoningThrottleTimer = setTimeout(() => {
+      reasoningThrottleTimer = null;
+      if (destroyed || !pendingReasoningDirty) return;
+      pendingReasoningDirty = false;
+      renderCombinedLiveReasoning({ streaming: true });
+    }, DEFAULT_LIMITS.STREAM_RENDER_THROTTLE_MS);
+  }
+
   function flushStreamRender() {
     throttleTimer = null;
-    if (destroyed || pendingStreamText === null || !liveStreamBubbleEl) return;
+    if (destroyed || pendingStreamText === null || !liveStreamMsgEl) return;
     const textToRender = pendingStreamText;
     pendingStreamText = null;
 
@@ -504,39 +636,115 @@ export function createChatView(container, {
     }
     rafId = requestAnimationFrame(() => {
       rafId = null;
-      if (destroyed || !liveStreamBubbleEl) return;
+      if (destroyed || !liveStreamMsgEl) return;
+      const shouldFollow = sampleShouldFollowBeforeMutation();
       const preview = extractStreamingPreview(textToRender);
-      const display = preview.visibleProse || (preview.inToolBlock ? '正在准备工具调用...' : '...');
-      updateBubbleContentIncremental(liveStreamBubbleEl, display);
-      scrollToBottom(false);
+
+      if (preview.inlineThinking) {
+        liveInlineReasoning = preview.inlineThinking;
+        const pill = ensureLiveThinkingPill();
+        if (pill) {
+          const combined = [liveNativeReasoning.trim(), liveInlineReasoning.trim()].filter(Boolean).join('\n\n');
+          updateThinkingPill(pill, {
+            text: combined,
+            streaming: Boolean(preview.isInlineThinkingOpen) || (!preview.visibleProse && !preview.inToolBlock),
+          });
+        }
+      }
+
+      if (preview.visibleProse) {
+        const bubble = ensureLiveBubble();
+        if (bubble) updateBubbleContentIncremental(bubble, preview.visibleProse);
+      }
+
+      if (preview.inToolBlock) {
+        const toolLabel = preview.pendingToolName
+          ? `${preview.pendingToolName}${preview.pendingToolTarget ? ` (${preview.pendingToolTarget})` : ''}`
+          : '工具调用';
+        const charsHint = preview.toolBlockChars > 0 ? ` · ${preview.toolBlockChars} 字` : '';
+        setLiveStatusText(`第 ${liveTurnStepIndex} 步 · 准备调用 ${toolLabel}${charsHint}`);
+      } else if (preview.visibleProse) {
+        setLiveStatusText(`第 ${liveTurnStepIndex} 步 · 正在输出回复...`);
+      } else if (preview.inlineThinking || liveNativeReasoning) {
+        const len = (liveNativeReasoning.trim().length + (preview.inlineThinking || '').length);
+        setLiveStatusText(`第 ${liveTurnStepIndex} 步 · 思考中（${len} 字）`);
+      }
+
+      if (shouldFollow) scrollToBottom(true);
     });
   }
 
   function scheduleStreamRender(cleanSoFar) {
     pendingStreamText = cleanSoFar;
     if (throttleTimer === null) {
-      throttleTimer = setTimeout(flushStreamRender, DEFAULT_LIMITS.STREAM_RENDER_THROTTLE_MS);
+      // Adaptive throttle: keep mobile WebView buttery smooth on long streamed outputs
+      const len = String(cleanSoFar || '').length;
+      const delayMs = len > 4000 ? 320 : (len > 1500 ? 220 : DEFAULT_LIMITS.STREAM_RENDER_THROTTLE_MS);
+      throttleTimer = setTimeout(flushStreamRender, delayMs);
     }
   }
 
-  function ensureLiveTurnContainers() {
+  function ensureLiveTurnContainers({ stepIndex = 1 } = {}) {
+    const shouldFollow = sampleShouldFollowBeforeMutation();
+    // Clean up previous turn's active status bar while preserving previous turn's thinking/prose/tools
+    removeLiveStatusBar();
+    if (liveThinkingPillEl) {
+      renderCombinedLiveReasoning({ streaming: false });
+    }
+    clearStreamRenderState({ resetLiveNodes: false });
+
     const emptyEl = messagesEl.querySelector('.lca-empty-state');
     if (emptyEl) emptyEl.remove();
+
+    liveTurnStepIndex = Number(stepIndex) || 1;
+    liveTurnStartedAt = Date.now();
+    liveNativeReasoning = '';
+    liveInlineReasoning = '';
+    liveThinkingPillEl = null;
+    liveStreamBubbleEl = null;
 
     liveStreamMsgEl = document.createElement('div');
     liveStreamMsgEl.className = 'lca-msg is-assistant';
 
-    liveStreamBubbleEl = document.createElement('div');
-    liveStreamBubbleEl.className = 'lca-bubble';
-    liveStreamBubbleEl.textContent = '思考中...';
+    liveStatusEl = document.createElement('div');
+    liveStatusEl.className = 'lca-live-status';
+    const dot = document.createElement('span');
+    dot.className = 'lca-halo-dot is-pulsing';
+    liveStatusTextEl = document.createElement('span');
+    liveStatusTextEl.className = 'lca-live-status-text';
+    liveStatusTextEl.textContent = `第 ${liveTurnStepIndex} 步 · 等待模型响应...`;
+    liveStatusTimerEl = document.createElement('span');
+    liveStatusTimerEl.className = 'lca-live-status-timer';
+    liveStatusTimerEl.textContent = '0s';
+    liveStatusEl.append(dot, liveStatusTextEl, liveStatusTimerEl);
+
+    liveThinkingSlotEl = document.createElement('div');
+    liveThinkingSlotEl.style.width = '100%';
+    liveThinkingSlotEl.style.display = 'none';
+
+    liveBubbleSlotEl = document.createElement('div');
+    liveBubbleSlotEl.style.width = '100%';
+    liveBubbleSlotEl.style.display = 'none';
 
     liveStepsContainer = document.createElement('div');
     liveStepsContainer.className = 'lca-steps-group';
 
-    liveStreamMsgEl.append(liveStreamBubbleEl, liveStepsContainer);
+    liveStreamMsgEl.append(liveStatusEl, liveThinkingSlotEl, liveBubbleSlotEl, liveStepsContainer);
     messagesEl.appendChild(liveStreamMsgEl);
     liveToolPills = new Map();
-    scrollToBottom(true);
+
+    // Lightweight 1s single-textNode heartbeat so non-streaming / slow proxies visibly show liveness
+    stopLiveStatusClock();
+    statusClockTimer = setInterval(() => {
+      if (destroyed || !liveStatusTimerEl) {
+        stopLiveStatusClock();
+        return;
+      }
+      const secs = Math.max(0, Math.floor((Date.now() - liveTurnStartedAt) / 1000));
+      liveStatusTimerEl.textContent = `${secs}s`;
+    }, 1000);
+
+    if (shouldFollow) scrollToBottom(true);
   }
 
   function showStrictConfirmModal(call, { signal = null } = {}) {
@@ -592,9 +800,10 @@ export function createChatView(container, {
         },
       });
       if (!card || destroyed || seq !== diffCardSeq) return;
+      const shouldFollow = sampleShouldFollowBeforeMutation();
       slot.appendChild(card);
       messagesEl.appendChild(slot);
-      scrollToBottom(false);
+      if (shouldFollow) scrollToBottom(true);
     } catch {
       // ignore if workspace has no card baseline yet
     }
@@ -607,29 +816,50 @@ export function createChatView(container, {
         updateSendButtonState();
         updateResumeBanner();
       },
-      onTurnStart: () => {
+      onTurnStart: (info) => {
         if (destroyed) return;
-        ensureLiveTurnContainers();
+        ensureLiveTurnContainers(info || {});
+      },
+      onReasoningDelta: ({ fullReasoning }) => {
+        if (destroyed) return;
+        liveNativeReasoning = String(fullReasoning || '');
+        scheduleReasoningRender();
       },
       onStreamDelta: ({ cleanSoFar }) => {
         if (destroyed) return;
         scheduleStreamRender(cleanSoFar);
       },
-      onTurnParsed: ({ parsed }) => {
+      onTurnParsed: ({ parsed, reasoning }) => {
         if (destroyed) return;
+        const shouldFollow = sampleShouldFollowBeforeMutation();
         clearStreamRenderState({ resetLiveNodes: false });
-        if (liveStreamBubbleEl) {
-          if (parsed.prose) {
-            updateBubbleContentIncremental(liveStreamBubbleEl, parsed.prose);
-          } else {
-            liveStreamBubbleEl.remove();
-            liveStreamBubbleEl = null;
-          }
+        if (typeof reasoning === 'string' && reasoning.trim()) {
+          liveNativeReasoning = reasoning;
         }
+        const thought = extractThinkingTags(parsed.prose || '');
+        if (thought.thinkingText) {
+          liveInlineReasoning = thought.thinkingText;
+        }
+        if (liveNativeReasoning.trim() || liveInlineReasoning.trim()) {
+          const pill = ensureLiveThinkingPill();
+          const combined = [liveNativeReasoning.trim(), liveInlineReasoning.trim()].filter(Boolean).join('\n\n');
+          if (pill) updateThinkingPill(pill, { text: combined, streaming: false });
+        }
+        if (thought.visibleText) {
+          const bubble = ensureLiveBubble();
+          if (bubble) updateBubbleContentIncremental(bubble, thought.visibleText);
+        } else if (liveStreamBubbleEl) {
+          liveStreamBubbleEl.remove();
+          liveStreamBubbleEl = null;
+          if (liveBubbleSlotEl) liveBubbleSlotEl.style.display = 'none';
+        }
+        if (shouldFollow) scrollToBottom(true);
       },
       onToolStart: ({ call }) => {
         if (destroyed || !liveStepsContainer) return;
+        const shouldFollow = sampleShouldFollowBeforeMutation();
         const target = call.args?.path || call.args?.find_regex || call.args?.query || call.args?.subcommand || call.args?.scope || '';
+        setLiveStatusText(`第 ${liveTurnStepIndex} 步 · 执行工具 ${call.name}${target ? ` (${target})` : ''}...`);
         const pill = makeStepPill({
           name: call.name,
           target,
@@ -639,10 +869,11 @@ export function createChatView(container, {
         pill.setAttribute('data-step-key', `live:${call.id}:${call.name}`);
         liveToolPills.set(call.id, pill);
         liveStepsContainer.appendChild(pill);
-        scrollToBottom(false);
+        if (shouldFollow) scrollToBottom(true);
       },
       onToolFinish: ({ call, result }) => {
         if (destroyed) return;
+        const shouldFollow = sampleShouldFollowBeforeMutation();
         const oldPill = liveToolPills.get(call.id);
         const wasOpen = Boolean(oldPill?.open);
         const target = call.args?.path || call.args?.find_regex || call.args?.query || call.args?.subcommand || call.args?.scope || '';
@@ -665,13 +896,16 @@ export function createChatView(container, {
           liveStepsContainer.appendChild(nextPill);
         }
         liveToolPills.set(call.id, nextPill);
-        scrollToBottom(false);
+        setLiveStatusText(`第 ${liveTurnStepIndex} 步 · ${call.name} ${result.ok ? '完成' : '出错'}`);
+        if (shouldFollow) scrollToBottom(true);
       },
       onConfirmTool: (call, opts) => showStrictConfirmModal(call, opts),
       onStepUpdate: ({ type, attempt, errors }) => {
         if (destroyed) return;
         if (type === 'format_retry') {
           appendSystemNotice(`检测到工具格式小瑕疵，正在自动纠错重试（第 ${attempt} 次）：${errors.join('；')}`);
+        } else if (type === 'tool_step') {
+          removeLiveStatusBar();
         }
       },
       onUsageUpdate: () => {
@@ -1015,6 +1249,7 @@ export function createChatView(container, {
 
   resumeBtn.addEventListener('click', async () => {
     if (!activeSession || agentRunner.isRunning()) return;
+    scrollToBottom(true);
     try {
       await agentRunner.resumeSession(activeSession, buildRunnerCallbacks());
     } catch {
@@ -1037,8 +1272,11 @@ export function createChatView(container, {
       activeSession = resp.session;
       onSessionMutated?.();
       if (nextArchived) {
+        const archivedSnap = activeSession;
+        activeSession = null;
+        syncContextRing();
         updateSettings({ activeSessionId: '' });
-        onSessionArchived?.(activeSession);
+        onSessionArchived?.(archivedSnap);
       } else {
         syncToolbarMeta();
         appendSystemNotice('已恢复该会话为活跃状态。');
@@ -1132,10 +1370,14 @@ export function createChatView(container, {
     },
     onKeyboardStateChange({ keyboardLikelyOpen }) {
       const openedNow = Boolean(keyboardLikelyOpen);
-      if (openedNow && !lastKeyboardOpen && isNearBottom()) {
+      if (openedNow && !lastKeyboardOpen && sampleShouldFollowBeforeMutation()) {
         scrollToBottom(true);
       }
       lastKeyboardOpen = openedNow;
+    },
+    onWorkbenchReopened() {
+      if (destroyed) return;
+      if (stickyBottom) scrollToBottom(true);
     },
     destroy() {
       destroyed = true;

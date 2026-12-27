@@ -2,17 +2,33 @@ import {
   TOOL_NAMES,
   extractPlainTextFromMessageContent,
 } from '../../shared/constants.js';
-import { parseAssistantTurn } from '../../shared/tool-protocol.js';
+import { extractThinkingTags, parseAssistantTurn } from '../../shared/tool-protocol.js';
 import { createIcon } from '../icons.js';
 import { getLibsSafe } from '../st-bridge.js';
 
 let showdownConverter = null;
+const MARKDOWN_CACHE_MAX_ENTRIES = 80;
+const MARKDOWN_CACHE_MAX_INPUT_CHARS = 32_768;
+const markdownHtmlCache = new Map();
 
 export function renderSafeMarkdownHtml(markdownText) {
   const libs = getLibsSafe();
   const raw = String(markdownText || '');
+  const hasShowdown = Boolean(libs.showdown?.Converter);
+  const hasPurify = Boolean(libs.DOMPurify?.sanitize);
+  const cacheable = raw.length <= MARKDOWN_CACHE_MAX_INPUT_CHARS;
+  const cacheKey = cacheable ? `${hasShowdown ? 1 : 0}${hasPurify ? 1 : 0}:${raw}` : '';
+
+  if (cacheKey && markdownHtmlCache.has(cacheKey)) {
+    const cached = markdownHtmlCache.get(cacheKey);
+    // Refresh LRU order
+    markdownHtmlCache.delete(cacheKey);
+    markdownHtmlCache.set(cacheKey, cached);
+    return cached;
+  }
+
   let html;
-  if (libs.showdown?.Converter) {
+  if (hasShowdown) {
     if (!showdownConverter) {
       showdownConverter = new libs.showdown.Converter({
         tables: true,
@@ -31,13 +47,25 @@ export function renderSafeMarkdownHtml(markdownText) {
     html = `<p>${escaped.replace(/\n/g, '<br>')}</p>`;
   }
 
-  if (libs.DOMPurify?.sanitize) {
-    return libs.DOMPurify.sanitize(html);
+  let safeHtml;
+  if (hasPurify) {
+    safeHtml = libs.DOMPurify.sanitize(html);
+  } else {
+    // Safe fallback if DOMPurify unavailable outside ST runtime (strictly text-escaped, preserves line breaks)
+    const div = document.createElement('div');
+    div.textContent = raw;
+    safeHtml = div.innerHTML.replace(/\n/g, '<br>');
   }
-  // Safe fallback if DOMPurify unavailable outside ST runtime (strictly text-escaped, preserves line breaks)
-  const div = document.createElement('div');
-  div.textContent = raw;
-  return div.innerHTML.replace(/\n/g, '<br>');
+
+  if (cacheKey) {
+    if (markdownHtmlCache.size >= MARKDOWN_CACHE_MAX_ENTRIES) {
+      const oldestKey = markdownHtmlCache.keys().next().value;
+      if (oldestKey !== undefined) markdownHtmlCache.delete(oldestKey);
+    }
+    markdownHtmlCache.set(cacheKey, safeHtml);
+  }
+
+  return safeHtml;
 }
 
 /**
@@ -110,7 +138,11 @@ export function safeJsonPreview(value, maxChars = 6000, maxDepth = 6) {
 }
 
 export function updateBubbleContentIncremental(bubbleEl, markdownText) {
-  const safeHtml = renderSafeMarkdownHtml(markdownText);
+  const nextMd = String(markdownText || '');
+  if (bubbleEl._lcaLastMd === nextMd) return;
+  bubbleEl._lcaLastMd = nextMd;
+
+  const safeHtml = renderSafeMarkdownHtml(nextMd);
   const { morphdom } = getLibsSafe();
   if (typeof morphdom === 'function') {
     const template = document.createElement('div');
@@ -126,6 +158,69 @@ export function estimateTokens(text) {
   return Math.max(1, Math.ceil(String(text || '').length / 3));
 }
 
+export function makeThinkingPill({ text = '', streaming = false, open = false } = {}) {
+  const details = document.createElement('details');
+  details.className = 'lca-thinking-pill';
+  if (open) details.open = true;
+
+  const summary = document.createElement('summary');
+  const left = document.createElement('div');
+  left.className = 'lca-step-summary-left';
+
+  const indicatorSlot = document.createElement('span');
+  indicatorSlot.className = 'lca-ico';
+  const titleSpan = document.createElement('span');
+  titleSpan.className = 'lca-step-name';
+
+  left.append(indicatorSlot, titleSpan);
+
+  const metaSpan = document.createElement('span');
+  metaSpan.className = 'lca-muted';
+
+  summary.append(left, metaSpan);
+  details.appendChild(summary);
+
+  const body = document.createElement('div');
+  body.className = 'lca-thinking-body';
+  details.appendChild(body);
+
+  details._lcaRefs = { indicatorSlot, titleSpan, metaSpan, body, streaming: null };
+  updateThinkingPill(details, { text, streaming });
+  return details;
+}
+
+export function updateThinkingPill(details, { text = '', streaming = false } = {}) {
+  if (!details?._lcaRefs) return;
+  const refs = details._lcaRefs;
+  const cleanText = String(text || '');
+  const charCount = cleanText.length;
+
+  if (refs.streaming !== Boolean(streaming)) {
+    refs.streaming = Boolean(streaming);
+    refs.indicatorSlot.innerHTML = '';
+    if (streaming) {
+      const dot = document.createElement('span');
+      dot.className = 'lca-halo-dot is-pulsing';
+      dot.title = '思考中';
+      refs.indicatorSlot.appendChild(dot);
+    } else {
+      refs.indicatorSlot.appendChild(createIcon('brain'));
+    }
+  }
+
+  refs.titleSpan.textContent = streaming ? '思考过程（流式）' : '思考过程';
+  refs.metaSpan.textContent = charCount > 0 ? `${charCount} 字` : '';
+
+  if (refs.body.textContent !== cleanText) {
+    const bodyEl = refs.body;
+    const wasNearBodyBottom = (bodyEl.scrollHeight - bodyEl.scrollTop - bodyEl.clientHeight) < 36;
+    bodyEl.textContent = cleanText;
+    if (streaming && details.open && wasNearBodyBottom) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }
+}
+
 export function makeStepPill({ name, target, status = 'ok', durationMs, args, outputText }) {
   const details = document.createElement('details');
   details.className = 'lca-step-pill';
@@ -137,7 +232,7 @@ export function makeStepPill({ name, target, status = 'ok', durationMs, args, ou
   let statusIndicator;
   if (status === 'running') {
     statusIndicator = document.createElement('span');
-    statusIndicator.className = 'lca-halo-dot';
+    statusIndicator.className = 'lca-halo-dot is-pulsing';
     statusIndicator.title = '执行中';
   } else if (status === 'error') {
     statusIndicator = createIcon('alert');
@@ -159,7 +254,9 @@ export function makeStepPill({ name, target, status = 'ok', durationMs, args, ou
 
   const right = document.createElement('span');
   right.className = 'lca-muted';
-  right.textContent = typeof durationMs === 'number' ? `${durationMs}ms` : '';
+  right.textContent = typeof durationMs === 'number'
+    ? `${durationMs}ms`
+    : (status === 'running' ? '执行中...' : '');
 
   summary.append(left, right);
   details.appendChild(summary);
@@ -185,18 +282,21 @@ export function makeStepPill({ name, target, status = 'ok', durationMs, args, ou
 
 export function renderSessionMessageList(messagesEl, msgs, {
   preserveScroll = false,
+  shouldStickToBottom = null,
   isNearBottom,
   scrollToBottom,
 } = {}) {
-  const wasNearBottom = typeof isNearBottom === 'function' ? isNearBottom() : true;
+  const wasAtBottom = typeof shouldStickToBottom === 'boolean'
+    ? shouldStickToBottom
+    : (typeof isNearBottom === 'function' ? isNearBottom() : true);
   const prevScrollTop = messagesEl.scrollTop;
 
-  // Remember any tool step pills the user had expanded so completion refresh doesn't slam them shut
+  // Remember any tool step / thinking pills the user had expanded so completion refresh doesn't slam them shut
   const openPillKeys = new Set();
-  const existingPills = messagesEl.querySelectorAll('.lca-step-pill');
+  const existingPills = messagesEl.querySelectorAll('.lca-step-pill, .lca-thinking-pill');
   for (let idx = 0; idx < existingPills.length; idx += 1) {
     const p = existingPills[idx];
-    if (p.open) {
+    if (p.open && p.getAttribute('data-user-toggled') !== 'closed') {
       const key = p.getAttribute('data-step-key');
       if (key) openPillKeys.add(key);
     }
@@ -271,10 +371,28 @@ export function renderSessionMessageList(messagesEl, msgs, {
       wrap.className = 'lca-msg is-assistant';
 
       const parsed = parseAssistantTurn(msg.content, { allowedTools: Object.values(TOOL_NAMES) });
-      if (parsed.prose) {
+      const inlineThought = extractThinkingTags(parsed.prose || '');
+      const combinedReasoning = [
+        typeof msg.meta?.reasoning === 'string' ? msg.meta.reasoning.trim() : '',
+        inlineThought.thinkingText,
+      ].filter(Boolean).join('\n\n');
+
+      if (combinedReasoning) {
+        const thinkKey = `think:${i}`;
+        const thinkPill = makeThinkingPill({
+          text: combinedReasoning,
+          streaming: false,
+          open: openPillKeys.has(thinkKey),
+        });
+        thinkPill.setAttribute('data-step-key', thinkKey);
+        wrap.appendChild(thinkPill);
+      }
+
+      const displayProse = inlineThought.visibleText;
+      if (displayProse) {
         const bubble = document.createElement('div');
         bubble.className = 'lca-bubble';
-        updateBubbleContentIncremental(bubble, parsed.prose);
+        updateBubbleContentIncremental(bubble, displayProse);
         wrap.appendChild(bubble);
       }
 
@@ -306,7 +424,7 @@ export function renderSessionMessageList(messagesEl, msgs, {
           group.appendChild(pill);
         }
         wrap.appendChild(group);
-      } else if (!parsed.prose && msg.content.trim()) {
+      } else if (!displayProse && !combinedReasoning && String(msg.content || '').trim()) {
         const bubble = document.createElement('div');
         bubble.className = 'lca-bubble';
         updateBubbleContentIncremental(bubble, msg.content);
@@ -318,7 +436,7 @@ export function renderSessionMessageList(messagesEl, msgs, {
   }
 
   messagesEl.appendChild(frag);
-  if (preserveScroll && !wasNearBottom) {
+  if (preserveScroll && !wasAtBottom) {
     messagesEl.scrollTop = prevScrollTop;
   } else {
     scrollToBottom?.(true);

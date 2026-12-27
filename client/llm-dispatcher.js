@@ -141,19 +141,39 @@ export function extractSsePayloadDelta(obj) {
     const choice = obj.choices[0];
     const delta = choice.delta || choice.message || {};
     let content = '';
+    let reasoning = '';
     if (typeof delta.content === 'string') {
       content = delta.content;
     } else if (Array.isArray(delta.content)) {
-      content = delta.content
-        .filter((p) => p && typeof p.text === 'string' && !p.thought)
-        .map((p) => p.text)
-        .join('');
+      for (const p of delta.content) {
+        if (!p || typeof p !== 'object') continue;
+        const txt = typeof p.text === 'string'
+          ? p.text
+          : (typeof p.thinking === 'string' ? p.thinking : '');
+        if (!txt) continue;
+        if (p.thought || p.type === 'thinking' || p.type === 'reasoning') {
+          reasoning += txt;
+        } else {
+          content += txt;
+        }
+      }
     } else if (typeof choice.text === 'string') {
       content = choice.text;
     }
-    const reasoning = typeof delta.reasoning_content === 'string'
+    const directReasoning = typeof delta.reasoning_content === 'string'
       ? delta.reasoning_content
-      : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+      : (typeof delta.reasoning === 'string'
+        ? delta.reasoning
+        : (typeof delta.thinking === 'string'
+          ? delta.thinking
+          : (typeof delta.thought === 'string'
+            ? delta.thought
+            : (typeof choice.reasoning_content === 'string'
+              ? choice.reasoning_content
+              : (typeof choice.reasoning === 'string' ? choice.reasoning : '')))));
+    if (directReasoning) {
+      reasoning += directReasoning;
+    }
     return { content, reasoning, done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
   }
 
@@ -167,12 +187,19 @@ export function extractSsePayloadDelta(obj) {
     }
   }
   if (Array.isArray(obj.content)) {
-    const text = obj.content
-      .filter((part) => part?.type === 'text' && typeof part.text === 'string')
-      .map((part) => part.text)
-      .join('');
-    if (text) {
-      return { content: text, reasoning: '', done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
+    let text = '';
+    let reasoning = '';
+    for (const part of obj.content) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.type === 'text' && typeof part.text === 'string') {
+        text += part.text;
+      } else if (part.type === 'thinking') {
+        const th = typeof part.thinking === 'string' ? part.thinking : (typeof part.text === 'string' ? part.text : '');
+        if (th) reasoning += th;
+      }
+    }
+    if (text || reasoning) {
+      return { content: text, reasoning, done: false, error: null, errorCode: null, suggestedReasoningEffort: null, abortedBySentinel: false, usage };
     }
   }
 

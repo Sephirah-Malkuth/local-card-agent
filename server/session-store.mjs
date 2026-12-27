@@ -157,6 +157,9 @@ async function sanitizeMessages(dirs, messages) {
         toolCalls: Array.isArray(msg.meta.toolCalls) ? msg.meta.toolCalls : undefined,
         toolResults: Array.isArray(msg.meta.toolResults) ? msg.meta.toolResults : undefined,
         abortedBySentinel: Boolean(msg.meta.abortedBySentinel),
+        ...(typeof msg.meta.reasoning === 'string' && msg.meta.reasoning.trim()
+          ? { reasoning: msg.meta.reasoning.trim().slice(0, 24_000) }
+          : {}),
         ...(msg.meta.archiveFile ? { archiveFile: String(msg.meta.archiveFile).slice(0, 120) } : {}),
         ...(typeof msg.meta.archivedCount === 'number' ? { archivedCount: msg.meta.archivedCount } : {}),
         ...(msg.meta.compactionMode ? { compactionMode: String(msg.meta.compactionMode).slice(0, 32) } : {}),
@@ -212,6 +215,16 @@ const sessionSummaryCache = new Map(); // fullPath -> { mtimeMs, size, summary }
 export function invalidateSessionSummaryCache(filePath = '') {
   if (filePath) sessionSummaryCache.delete(filePath);
   else sessionSummaryCache.clear();
+}
+
+export function invalidateWorkspaceSessionSummaryCache(workspaceDir = '') {
+  if (!workspaceDir) return;
+  const prefix = workspaceDir.endsWith(path.sep) ? workspaceDir : `${workspaceDir}${path.sep}`;
+  for (const key of sessionSummaryCache.keys()) {
+    if (key.startsWith(prefix)) {
+      sessionSummaryCache.delete(key);
+    }
+  }
 }
 
 /**

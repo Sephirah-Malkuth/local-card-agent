@@ -12,6 +12,9 @@ import { registerTwRoutes } from './routes/tw.mjs';
 import { registerCardRoutes } from './routes/cards.mjs';
 
 function readJsonBodyFallback(req) {
+  if (req.readableEnded || req.complete) {
+    return Promise.resolve({});
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
@@ -72,7 +75,11 @@ async function ensureJsonBodyMiddleware(req, res, next) {
     return;
   }
   const contentType = String(req.headers?.['content-type'] || '').toLowerCase();
-  if (!contentType.includes('application/json')) {
+  const contentLength = String(req.headers?.['content-length'] ?? '').trim();
+  if (
+    !contentType.includes('application/json')
+    || (method === 'DELETE' && (contentLength === '0' || !contentLength))
+  ) {
     req.body = {};
     next();
     return;

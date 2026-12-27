@@ -170,7 +170,8 @@ export function createAgentRunner({
   }
 
   function computeAllowedTools(settings, depth) {
-    const allowSubagent = depth < DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH;
+    const subagentEnabled = settings?.subagent?.enabled !== false;
+    const allowSubagent = subagentEnabled && depth < DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH;
     const enableWebSearch = Boolean(
       settings?.webSearch?.enabled && String(settings.webSearch.endpointUrl || '').trim(),
     );
@@ -474,6 +475,25 @@ export function createAgentRunner({
     }
 
     if (call.name === TOOL_NAMES.SPAWN_SUBAGENT) {
+      const liveSubSettings = getSettings?.() || settings;
+      if (liveSubSettings?.subagent?.enabled === false) {
+        const durationMs = Date.now() - startedAt;
+        const errMsg = '子代理功能已在设置中关闭，请直接由当前主代理完成任务。';
+        diagnostics?.recordTool({
+          name: call.name,
+          ok: false,
+          durationMs,
+          code: 'SUBAGENT_DISABLED',
+          error: errMsg,
+        });
+        return {
+          id: call.id,
+          name: call.name,
+          ok: false,
+          error: errMsg,
+          durationMs,
+        };
+      }
       if (depth >= DEFAULT_LIMITS.SUBAGENT_MAX_DEPTH) {
         diagnostics?.recordTool({
           name: call.name,
@@ -938,7 +958,7 @@ export function createAgentRunner({
             workspaceId,
             twInstalled,
             enabledTools: liveAllowedTools,
-            subagentPool,
+            subagentPool: getSubagentPoolDescriptors(liveSettings),
             permissionMode: liveSettings.permissionMode,
             customSystemPrompt: liveSettings.customSystemPrompt || '',
             enableBuiltinChecklist: Boolean(liveSettings.enableBuiltinChecklist),
@@ -950,7 +970,7 @@ export function createAgentRunner({
         };
 
         let messages = buildMessagesForPrompt();
-        callbacks.onTurnStart?.({ stepIndex, channel });
+        callbacks.onTurnStart?.({ stepIndex, channel, model: activeModelForUsage });
 
         let completion;
         try {
@@ -1068,6 +1088,10 @@ export function createAgentRunner({
           throw new Error(`模型工具格式连续 ${DEFAULT_LIMITS.MAX_FORMAT_RETRIES} 次纠错仍无效：${parsed.errors.join('；')}`);
         }
 
+        const boundedReasoning = typeof completion.reasoning === 'string' && completion.reasoning.trim()
+          ? completion.reasoning.trim().slice(0, 24_000)
+          : '';
+
         // Case 2: Valid tool calls
         if (parsed.toolCalls.length > 0) {
           formatRetries = 0;
@@ -1079,6 +1103,7 @@ export function createAgentRunner({
               kind: 'tool_turn',
               stepIndex,
               abortedBySentinel: completion.abortedBySentinel,
+              ...(boundedReasoning ? { reasoning: boundedReasoning } : {}),
               toolCalls: parsed.toolCalls.map((c) => ({
                 id: c.id,
                 name: c.name,
@@ -1087,7 +1112,7 @@ export function createAgentRunner({
             },
           };
           session.messages.push(assistantMsg);
-          callbacks.onTurnParsed?.({ stepIndex, parsed, assistantMsg, session });
+          callbacks.onTurnParsed?.({ stepIndex, parsed, reasoning: boundedReasoning, assistantMsg, session });
 
           const toolResults = [];
           for (const call of parsed.toolCalls) {
@@ -1180,7 +1205,11 @@ export function createAgentRunner({
           role: 'assistant',
           content: completion.text,
           ts: Date.now(),
-          meta: { kind: 'final', stepIndex },
+          meta: {
+            kind: 'final',
+            stepIndex,
+            ...(boundedReasoning ? { reasoning: boundedReasoning } : {}),
+          },
         });
 
         await persistSafe({

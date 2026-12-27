@@ -18,6 +18,9 @@ function shouldRecordSuccessEndpoint(method, pathSuffix) {
   if (m === 'GET') {
     return /\/export(?:-zip)?$/.test(clean);
   }
+  if (m === 'DELETE') {
+    return /^\/workspaces\/[^/]+$/.test(clean);
+  }
   return /\/(?:apply|import-from-st|create-blank|upload|restore|archive|models)$|^\/tw\/(?:pull|update|check|rollback)/.test(clean);
 }
 
@@ -137,6 +140,10 @@ export function listWorkspaces() {
 
 export function createWorkspace(workspaceId) {
   return requestJson('POST', '/workspaces', { workspaceId });
+}
+
+export function deleteWorkspace(workspaceId) {
+  return requestJson('DELETE', `/workspaces/${encodeURIComponent(workspaceId)}`);
 }
 
 export function listSessions(workspaceId = DEFAULT_WORKSPACE_ID, { includeArchived = false } = {}) {

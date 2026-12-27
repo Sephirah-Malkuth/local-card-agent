@@ -95,6 +95,8 @@ export function createHomeView(container, {
   let renameDraft = '';
   let renameFocusTimer = null;
   let confirmDeleteKey = '';
+  let pendingDeleteGroup = null;
+  let deletingGroupId = '';
   let expandedGroups = new Set();
   let homeDraft = '';
   let draftAttachments = [];
@@ -260,8 +262,90 @@ export function createHomeView(container, {
     renderAttachmentChips();
   });
 
-  rootEl.append(scrollEl, composerDock, hiddenFileInput);
+  const modalHostEl = el('div');
+  rootEl.append(scrollEl, composerDock, hiddenFileInput, modalHostEl);
   container.appendChild(rootEl);
+
+  async function confirmDeleteWorkspaceGroup(grp) {
+    if (!grp || grp.isSandbox || deletingGroupId || typeof apiClient?.deleteWorkspace !== 'function') return;
+    deletingGroupId = grp.id;
+    renderDeleteGroupModal();
+    try {
+      await apiClient.deleteWorkspace(grp.id);
+      if (destroyed) return;
+      const curActive = getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+      pendingDeleteGroup = null;
+      deletingGroupId = '';
+      if (curActive === grp.id) {
+        const fallback = workspaces.find((w) => w.id !== grp.id && !w.isSandbox)?.id || DEFAULT_WORKSPACE_ID;
+        updateSettings({ activeWorkspaceId: fallback, activeSessionId: '' });
+        onSettingsChanged?.();
+      }
+      noticeText = `已删除项目「${grp.name}」（仅删插件工作区，未影响酒馆原卡与世界书）。`;
+      noticeIsErr = false;
+      onSessionMutated?.();
+      await loadData({ silent: true });
+    } catch (err) {
+      if (destroyed) return;
+      deletingGroupId = '';
+      pendingDeleteGroup = null;
+      noticeText = `删除项目失败：${err.message}`;
+      noticeIsErr = true;
+      renderBody();
+    }
+  }
+
+  function renderDeleteGroupModal() {
+    modalHostEl.innerHTML = '';
+    if (!pendingDeleteGroup || destroyed) return;
+    const grp = pendingDeleteGroup;
+    const isBusy = deletingGroupId === grp.id;
+    const overlay = el('div', {
+      className: 'lca-confirm-modal',
+      onClick: (e) => {
+        if (e.target === overlay && !isBusy) {
+          pendingDeleteGroup = null;
+          renderDeleteGroupModal();
+        }
+      },
+    }, [
+      el('div', { className: 'lca-confirm-dialog' }, [
+        el('div', { className: 'lca-card-title' }, [
+          el('span', { textContent: '确认删除项目' }),
+          el('span', { className: 'lca-pill is-danger', textContent: '不可恢复' }),
+        ]),
+        el('div', {
+          className: 'lca-callout is-danger',
+          textContent: `确定要删除插件内项目「${grp.name} (${grp.id})」吗？这将清除该项目的源码、全部会话、检查点与插件内原卡备份。`,
+        }),
+        el('div', {
+          className: 'lca-muted',
+          style: { marginBottom: '12px' },
+          textContent: '安全提示：仅删除本插件工作区数据，不会删除酒馆里的角色卡与世界书。',
+        }),
+        el('div', { className: 'lca-row', style: { justifyContent: 'flex-end' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            disabled: isBusy,
+            textContent: '取消',
+            onClick: () => {
+              pendingDeleteGroup = null;
+              renderDeleteGroupModal();
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-danger',
+            disabled: isBusy,
+            textContent: isBusy ? '正在删除...' : '确认删除项目',
+            onClick: () => confirmDeleteWorkspaceGroup(grp),
+          }),
+        ]),
+      ]),
+    ]);
+    modalHostEl.appendChild(overlay);
+  }
 
   function sessionKey(s) {
     return `${s.workspaceId || DEFAULT_WORKSPACE_ID}:${s.id}`;
@@ -540,6 +624,7 @@ export function createHomeView(container, {
           groupMap.set(ws.id, {
             id: ws.id,
             name: ws.cardName || (ws.isSandbox ? '默认写卡区' : ws.id),
+            isSandbox: Boolean(ws.isSandbox) || ws.id === DEFAULT_WORKSPACE_ID,
             isPrimary: ws.id === activeWs || ws.origin === 'st_import',
             sessions: [],
           });
@@ -547,12 +632,24 @@ export function createHomeView(container, {
         for (const s of sessions) {
           const wsId = s.workspaceId || DEFAULT_WORKSPACE_ID;
           if (!groupMap.has(wsId)) {
-            groupMap.set(wsId, { id: wsId, name: wsId, isPrimary: wsId === activeWs, sessions: [] });
+            groupMap.set(wsId, {
+              id: wsId,
+              name: wsId,
+              isSandbox: wsId === DEFAULT_WORKSPACE_ID,
+              isPrimary: wsId === activeWs,
+              sessions: [],
+            });
           }
           groupMap.get(wsId).sessions.push(s);
         }
         if (groupMap.size === 0) {
-          groupMap.set(activeWs, { id: activeWs, name: '默认写卡区', isPrimary: true, sessions: [] });
+          groupMap.set(activeWs, {
+            id: activeWs,
+            name: '默认写卡区',
+            isSandbox: activeWs === DEFAULT_WORKSPACE_ID,
+            isPrimary: true,
+            sessions: [],
+          });
         }
 
         const groups = [...groupMap.values()].sort((a, b) => {
@@ -580,13 +677,31 @@ export function createHomeView(container, {
               createIcon(grp.isPrimary ? 'cloud' : 'folder'),
               el('span', { className: 'lca-ws-name', textContent: grp.name }),
             ]),
-            el('button', {
-              type: 'button',
-              className: 'lca-mini-icon-btn',
-              disabled: !connected,
-              title: `在「${grp.name}」新建写卡会话`,
-              onClick: () => onCreateNewChat?.(grp.id),
-            }, [createIcon('plus')]),
+            el('div', { className: 'lca-projects-tools' }, [
+              !grp.isSandbox && typeof apiClient?.deleteWorkspace === 'function'
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-mini-icon-btn',
+                    disabled: !connected,
+                    title: `删除项目「${grp.name}」（仅删插件工作区，不影响酒馆原卡）`,
+                    'aria-label': `删除项目 ${grp.name}`,
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      closeComposerPopover();
+                      onCloseGlobalPopovers?.();
+                      pendingDeleteGroup = grp;
+                      renderDeleteGroupModal();
+                    },
+                  }, [createIcon('trash')])
+                : null,
+              el('button', {
+                type: 'button',
+                className: 'lca-mini-icon-btn',
+                disabled: !connected,
+                title: `在「${grp.name}」新建写卡会话`,
+                onClick: () => onCreateNewChat?.(grp.id),
+              }, [createIcon('plus')]),
+            ]),
           ]));
 
           const isExpanded = expandedGroups.has(grp.id);
@@ -686,6 +801,7 @@ export function createHomeView(container, {
 
     scrollEl.replaceChildren(frag);
     scrollEl.scrollTop = prevTop;
+    renderDeleteGroupModal();
   }
 
   function syncContextRing() {
@@ -701,9 +817,12 @@ export function createHomeView(container, {
       settings,
       workspaceId: settings.activeWorkspaceId,
       twInstalled: Boolean(healthSnap?.twWorkspace?.installed),
+      hasActiveSession: false,
     });
     updateContextRingButton(ctxBtn, usage.ratio, usage.level);
-    ctxBtn.title = `上下文与总 Token：约 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（${usage.percent.toFixed(1)}%）`;
+    ctxBtn.title = usage.totalTokens > 0
+      ? `新会话待发草稿：约 ${usage.totalTokens.toLocaleString('en-US')} / ${formatTokenCount(usage.limitTokens)} tok（另含新会话基底约 ${usage.baselineTokens.toLocaleString('en-US')} tok）`
+      : `未在会话中 · 当前上下文 0 / ${formatTokenCount(usage.limitTokens)} tok`;
     ctxBtn.classList.toggle('is-active', openComposerPopover === 'context');
     return usage;
   }
@@ -947,6 +1066,11 @@ export function createHomeView(container, {
     },
     handleEscape() {
       if (destroyed) return false;
+      if (pendingDeleteGroup && !deletingGroupId) {
+        pendingDeleteGroup = null;
+        renderDeleteGroupModal();
+        return true;
+      }
       if (openComposerPopover) {
         closeComposerPopover();
         return true;

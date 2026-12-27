@@ -6,8 +6,12 @@ import {
   ensureWorkspaceDirs,
   fileExists,
   validateWorkspaceId,
+  withCardLock,
 } from '../user-workspace.mjs';
-import { readSessionSummaryCached } from '../session-store.mjs';
+import {
+  invalidateWorkspaceSessionSummaryCache,
+  readSessionSummaryCached,
+} from '../session-store.mjs';
 
 async function inspectWorkspaceSummary(userCtx, workspaceId) {
   const cardDir = path.join(userCtx.cardsRoot, workspaceId);
@@ -48,12 +52,21 @@ async function inspectWorkspaceSummary(userCtx, workspaceId) {
     }
   }
 
+  let stAvatarExists = null;
+  if (meta?.stAvatar && userCtx.charactersDir) {
+    const safeAvatarName = path.basename(String(meta.stAvatar));
+    if (safeAvatarName && safeAvatarName === meta.stAvatar) {
+      stAvatarExists = await fileExists(path.join(userCtx.charactersDir, safeAvatarName));
+    }
+  }
+
   return {
     id: workspaceId,
     isSandbox: workspaceId === DEFAULT_WORKSPACE_ID,
     cardName: meta?.cardName || '',
     origin: meta?.origin || (workspaceId === DEFAULT_WORKSPACE_ID ? 'sandbox' : 'workspace'),
     stAvatar: meta?.stAvatar || null,
+    stAvatarExists,
     boundWorldName: meta?.boundWorldName || null,
     hasOriginalBackup,
     lastSyncAt: meta?.lastSyncAt || null,
@@ -106,6 +119,74 @@ export async function createBlankWorkspace(userCtx, rawWorkspaceId) {
   return inspectWorkspaceSummary(userCtx, safeId);
 }
 
+/**
+ * Safely deletes a user-owned card workspace inside `<userRoot>/local-card-agent/cards/<id>/`.
+ * - NEVER deletes built-in `_sandbox` workspace.
+ * - NEVER follows symlinks or touches SillyTavern's `characters/` or `worlds/`.
+ * - Runs under per-card async lock with pure non-blocking `fs/promises`.
+ */
+export async function deleteWorkspace(userCtx, rawWorkspaceId) {
+  const safeId = validateWorkspaceId(rawWorkspaceId);
+  if (safeId === DEFAULT_WORKSPACE_ID) {
+    throw new WorkspaceError(
+      `默认写卡区 "${DEFAULT_WORKSPACE_ID}" 为内置工作区不可整目录删除（可单独删除其内部会话）。`,
+      400,
+      'CANNOT_DELETE_SANDBOX',
+    );
+  }
+
+  return withCardLock(`${userCtx.handle}:${safeId}`, async () => {
+    const cardsRoot = path.resolve(userCtx.cardsRoot);
+    const targetDir = path.join(cardsRoot, safeId);
+
+    let targetLstat;
+    try {
+      targetLstat = await fs.lstat(targetDir);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new WorkspaceError(`工作区不存在："${safeId}"`, 404, 'WORKSPACE_NOT_FOUND');
+      }
+      throw err;
+    }
+
+    if (targetLstat.isSymbolicLink()) {
+      throw new WorkspaceError(`检测到符号链接越权路径，拒绝删除："${safeId}"`, 403, 'SYMLINK_ESCAPE');
+    }
+    if (!targetLstat.isDirectory()) {
+      throw new WorkspaceError(`目标不是有效工作区目录："${safeId}"`, 400, 'INVALID_WORKSPACE');
+    }
+
+    const [realCardsRoot, realTarget] = await Promise.all([
+      fs.realpath(cardsRoot),
+      fs.realpath(targetDir),
+    ]);
+    if (path.dirname(realTarget) !== realCardsRoot || path.basename(realTarget) !== safeId) {
+      throw new WorkspaceError(`目标目录超出隔离工作区范围："${safeId}"`, 403, 'PATH_TRAVERSAL');
+    }
+
+    let cardName = '';
+    try {
+      const metaRaw = await fs.readFile(path.join(realTarget, '.meta.json'), 'utf8');
+      const meta = JSON.parse(metaRaw);
+      if (typeof meta?.cardName === 'string') cardName = meta.cardName;
+    } catch {
+      // ignore missing/corrupt meta
+    }
+
+    await fs.rm(realTarget, { recursive: true, force: true });
+    invalidateWorkspaceSessionSummaryCache(targetDir);
+    if (realTarget !== targetDir) {
+      invalidateWorkspaceSessionSummaryCache(realTarget);
+    }
+
+    return {
+      deleted: true,
+      workspaceId: safeId,
+      cardName,
+    };
+  });
+}
+
 export function registerWorkspaceRoutes(router) {
   router.get('/workspaces', async (req, res, next) => {
     try {
@@ -125,6 +206,15 @@ export function registerWorkspaceRoutes(router) {
       const workspaceId = req.body?.workspaceId ?? req.body?.id ?? '';
       const workspace = await createBlankWorkspace(req.lcaUser, workspaceId);
       res.status(201).json({ ok: true, workspace });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.delete('/workspaces/:workspaceId', async (req, res, next) => {
+    try {
+      const result = await deleteWorkspace(req.lcaUser, req.params.workspaceId);
+      res.json({ ok: true, ...result });
     } catch (error) {
       next(error);
     }

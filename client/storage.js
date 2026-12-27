@@ -47,6 +47,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   maxSteps: DEFAULT_LIMITS.MAX_AGENT_STEPS,
   customConcurrency: DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY,
   subagent: {
+    enabled: true,
     mode: SUBAGENT_MODES.FOLLOW_MAIN,
     fixedProfileId: 'st',
     pool: [], // [{ profileId: 'st' | '<customProfileId>', specialty: '' }]
@@ -120,6 +121,7 @@ function normalizeCustomProfileMeta(raw) {
 
 function normalizeSubagentConfig(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const enabled = src.enabled !== false;
   const mode = Object.values(SUBAGENT_MODES).includes(src.mode)
     ? src.mode
     : SUBAGENT_MODES.FOLLOW_MAIN;
@@ -137,7 +139,7 @@ function normalizeSubagentConfig(raw) {
       specialty: String(item.specialty || '').trim().slice(0, 120),
     });
   }
-  return { mode, fixedProfileId, pool };
+  return { enabled, mode, fixedProfileId, pool };
 }
 
 function normalizeWebSearchConfig(raw) {
@@ -311,6 +313,13 @@ export function updateSettings(patch) {
   if (Object.prototype.hasOwnProperty.call(safePatch, 'enableBuiltinChecklist')) {
     safePatch.enableBuiltinChecklist = Boolean(safePatch.enableBuiltinChecklist);
   }
+  if (
+    Object.prototype.hasOwnProperty.call(safePatch, 'activeWorkspaceId')
+    && safePatch.activeWorkspaceId !== settings.activeWorkspaceId
+    && !Object.prototype.hasOwnProperty.call(safePatch, 'activeSessionId')
+  ) {
+    safePatch.activeSessionId = '';
+  }
   delete safePatch.selectedExtensionPromptKeys;
   Object.assign(settings, safePatch);
   saveSettings();
@@ -379,7 +388,7 @@ export function getCustomProfileWithKey(profileId) {
 export function getSubagentPoolDescriptors(settingsOverride = null) {
   const settings = settingsOverride || getSettings();
   const sub = normalizeSubagentConfig(settings.subagent);
-  if (sub.mode !== SUBAGENT_MODES.MODEL_POOL || sub.pool.length === 0) {
+  if (!sub.enabled || sub.mode !== SUBAGENT_MODES.MODEL_POOL || sub.pool.length === 0) {
     return [];
   }
   const byId = new Map((settings.customProfiles || []).map((p) => [p.id, p]));

@@ -70,9 +70,9 @@ export function renderUiSubPage(scroll, settings, ctx) {
       notifyChange('窗口形态已切换。');
     },
   }, [
-    el('option', { value: WINDOW_MODES.FULLSCREEN, textContent: '全屏工作台（手机推荐，防误触）' }),
+    el('option', { value: WINDOW_MODES.FULLSCREEN, textContent: '全屏工作台（专注写卡，防误触）' }),
     el('option', { value: WINDOW_MODES.DRAWER, textContent: '半屏 / 侧边抽屉（边玩边改）' }),
-    el('option', { value: WINDOW_MODES.FLOATING, textContent: '可拖动浮窗（平板 / 电脑宽屏）' }),
+    el('option', { value: WINDOW_MODES.FLOATING, textContent: '可拖动浮窗（缩小悬浮，手机 / 桌面通用）' }),
   ]);
   windowSelect.value = settings.windowMode;
 

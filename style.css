@@ -233,24 +233,172 @@
   text-shadow: none;
 }
 
-/* Defend against SillyTavern global bare-element overrides inside .lca-shell */
+/* Defend against SillyTavern global bare-element & dark-skin overrides inside .lca-shell */
+.lca-shell {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+  text-shadow: none !important;
+}
+
+.lca-shell button {
+  background-image: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
+.lca-shell label {
+  background-image: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
+.lca-shell details,
+.lca-shell summary {
+  background-image: none !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
 .lca-shell input[type="checkbox"],
-.lca-shell input[type="radio"] {
-  -webkit-appearance: auto;
-  -moz-appearance: auto;
-  appearance: auto;
-  outline: none;
-  border: none;
-  background: transparent;
-  width: 15px;
-  height: 15px;
-  position: static;
+.lca-shell input[type="checkbox"]:hover,
+.lca-shell input[type="checkbox"]:checked,
+.lca-shell input[type="radio"],
+.lca-shell input[type="radio"]:hover,
+.lca-shell input[type="radio"]:checked {
+  -webkit-appearance: auto !important;
+  -moz-appearance: auto !important;
+  appearance: auto !important;
+  outline: none !important;
+  border: none !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  filter: none !important;
+  opacity: 1 !important;
+  width: 15px !important;
+  height: 15px !important;
+  min-width: 15px !important;
+  min-height: 15px !important;
+  padding: 0 !important;
+  position: static !important;
+  accent-color: var(--lca-primary-bg) !important;
+}
+
+.lca-shell input[type="checkbox"]::before,
+.lca-shell input[type="checkbox"]::after,
+.lca-shell input[type="radio"]::before,
+.lca-shell input[type="radio"]::after {
+  content: none !important;
+  display: none !important;
+}
+
+.lca-shell input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+.lca-shell input.lca-input,
+.lca-shell input.lca-input:hover,
+.lca-shell input.lca-input:focus,
+.lca-shell input.lca-input:focus-visible,
+.lca-shell textarea.lca-textarea,
+.lca-shell textarea.lca-textarea:hover,
+.lca-shell textarea.lca-textarea:focus,
+.lca-shell textarea.lca-textarea:focus-visible,
+.lca-shell select,
+.lca-shell select.lca-select,
+.lca-shell select.lca-select:hover,
+.lca-shell select.lca-select:focus,
+.lca-shell select.lca-select:focus-visible {
+  background: var(--lca-bg) !important;
+  background-color: var(--lca-bg) !important;
+  background-image: none !important;
+  color: var(--lca-text) !important;
+  caret-color: var(--lca-text) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+  outline: none !important;
 }
 
 .lca-shell .lca-select {
-  -webkit-appearance: auto;
-  -moz-appearance: auto;
-  appearance: auto;
+  -webkit-appearance: auto !important;
+  -moz-appearance: auto !important;
+  appearance: auto !important;
+}
+
+.lca-shell select option,
+.lca-shell select optgroup {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell textarea.lca-composer-input,
+.lca-shell textarea.lca-composer-input:hover,
+.lca-shell textarea.lca-composer-input:focus,
+.lca-shell textarea.lca-composer-input:focus-visible,
+.lca-shell textarea.lca-composer-input:active,
+.lca-shell textarea.lca-composer-input:disabled {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  color: var(--lca-text) !important;
+  caret-color: var(--lca-text) !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+  outline: none !important;
+  padding: 2px 2px 0 0 !important;
+  margin: 0 !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.lca-shell textarea.lca-code-editor,
+.lca-shell textarea.lca-code-editor:hover,
+.lca-shell textarea.lca-code-editor:focus,
+.lca-shell textarea.lca-code-editor:focus-visible {
+  background: var(--lca-bg) !important;
+  background-color: var(--lca-bg) !important;
+  background-image: none !important;
+  color: var(--lca-text) !important;
+  caret-color: var(--lca-text) !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+  outline: none !important;
+}
+
+.lca-shell input.lca-input::placeholder,
+.lca-shell textarea.lca-textarea::placeholder,
+.lca-shell textarea.lca-composer-input::placeholder,
+.lca-shell textarea.lca-code-editor::placeholder {
+  color: var(--lca-text-subtle) !important;
+  opacity: 1 !important;
+}
+
+.lca-shell pre,
+.lca-shell pre.lca-code-box,
+.lca-shell .lca-code-box {
+  background: var(--lca-code-bg) !important;
+  background-color: var(--lca-code-bg) !important;
+  background-image: none !important;
+  color: var(--lca-text-secondary) !important;
+  border: 1px solid var(--lca-border) !important;
+  box-shadow: none !important;
+  text-shadow: none !important;
+  filter: none !important;
+}
+
+.lca-shell .lca-step-body pre {
+  background: transparent !important;
+  background-color: transparent !important;
+  border: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  color: var(--lca-text-secondary) !important;
 }
 
 .lca-shell .lca-composer-input:focus-visible,
@@ -309,6 +457,7 @@
   height: var(--lca-vv-height, 100dvh);
   border-radius: 0;
   border: none;
+  box-shadow: none;
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
   padding-left: env(safe-area-inset-left, 0px);
@@ -340,11 +489,111 @@
 }
 
 .lca-shell.mode-floating {
-  width: min(760px, calc(var(--lca-vv-width, 100dvw) - 24px));
-  height: min(780px, calc(var(--lca-vv-height, 100dvh) - 24px));
-  top: var(--lca-float-top, 36px);
-  left: var(--lca-float-left, 36px);
-  border-radius: var(--lca-radius-lg);
+  width: min(520px, calc(var(--lca-vv-width, 100dvw) - 48px));
+  height: min(580px, calc(var(--lca-vv-height, 100dvh) - 80px));
+  top: var(--lca-float-top, 48px);
+  left: var(--lca-float-left, 48px);
+  border-radius: 18px;
+  border: 1.5px solid var(--lca-border-strong);
+}
+
+@media (max-width: 639px) {
+  .lca-shell.mode-floating {
+    width: min(318px, calc(var(--lca-vv-width, 100dvw) - 36px));
+    height: min(410px, max(280px, calc(var(--lca-vv-height, 100dvh) * 0.60)));
+    border-radius: 18px;
+  }
+  .lca-shell.mode-floating.is-keyboard-open {
+    width: min(340px, calc(var(--lca-vv-width, 100dvw) - 16px));
+    height: min(380px, calc(var(--lca-vv-height, 100dvh) - 16px));
+  }
+}
+
+.lca-shell.mode-floating .lca-header {
+  padding-top: 6px;
+}
+
+.lca-shell.mode-floating .lca-header::before {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 30px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--lca-border-strong);
+  pointer-events: none;
+}
+
+.lca-shell.mode-floating.is-dragging {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lca-shell.mode-floating .lca-header,
+.lca-shell.mode-floating .lca-chat-toolbar {
+  padding-left: 8px;
+  padding-right: 6px;
+}
+
+.lca-shell.mode-floating .lca-header-left {
+  gap: 5px;
+}
+
+.lca-shell.mode-floating .lca-env-pill {
+  max-width: 108px;
+  height: 30px;
+  padding: 0 7px;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.lca-shell.mode-floating .lca-header-actions {
+  gap: 0;
+}
+
+.lca-shell.mode-floating .lca-icon-btn {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  min-height: 30px;
+}
+
+.lca-shell.mode-floating .lca-composer-wrap {
+  padding: 5px 8px 8px;
+}
+
+.lca-shell.mode-floating .lca-double-composer-inner {
+  padding: 8px 8px 6px 10px;
+}
+
+.lca-shell.mode-floating .lca-messages {
+  padding: 10px 10px 8px;
+  gap: 12px;
+}
+
+.lca-mode-toast {
+  position: absolute;
+  top: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 75;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--lca-primary-bg);
+  color: var(--lca-primary-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--lca-shadow-pop);
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.lca-mode-toast.is-visible {
+  opacity: 1;
 }
 
 /* ── Unified 1.5px SVG Helpers & Signature Blue-Core Halo Dot ── */
@@ -398,8 +647,17 @@
   to { transform: rotate(360deg); }
 }
 
+@keyframes lca-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.42; transform: scale(0.84); }
+}
+
 .lca-spinning {
   animation: lca-spin 700ms linear infinite;
+}
+
+.lca-halo-dot.is-pulsing {
+  animation: lca-pulse 1.2s ease-in-out infinite;
 }
 
 /* ── 52px Minimalist Top Header (Antigravity 1:1) ── */
@@ -581,6 +839,7 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  contain: layout style;
   padding: 12px 14px 20px;
 }
 
@@ -1016,10 +1275,11 @@
   background: var(--lca-ring-bg);
 }
 
-.lca-double-composer-inner {
+.lca-shell .lca-double-composer-inner {
   border-radius: 22px;
   border: 1px solid var(--lca-border-strong);
-  background: var(--lca-bg);
+  background: var(--lca-bg) !important;
+  background-color: var(--lca-bg) !important;
   padding: 10px 10px 8px 14px;
   display: flex;
   flex-direction: column;
@@ -1027,7 +1287,7 @@
   transition: border-color 140ms ease;
 }
 
-.lca-double-composer-inner:focus-within {
+.lca-shell .lca-double-composer-inner:focus-within {
   border-color: var(--lca-text-subtle);
 }
 
@@ -1492,11 +1752,79 @@
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  contain: layout style;
   padding: 16px 16px 12px;
   display: flex;
   flex-direction: column;
   gap: 16px;
   background: var(--lca-bg);
+}
+
+/* ── Live Streaming Status & Collapsible Thinking Process ── */
+.lca-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  font-size: 12px;
+  color: var(--lca-text-secondary);
+  line-height: 1.35;
+}
+
+.lca-live-status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lca-live-status-timer {
+  flex: 0 0 auto;
+  font-family: var(--lca-mono);
+  font-size: 11px;
+  color: var(--lca-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.lca-thinking-pill {
+  width: 100%;
+  background: var(--lca-surface);
+  border: 1px solid var(--lca-border);
+  border-radius: 11px;
+  overflow: hidden;
+}
+
+.lca-thinking-pill > summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 7px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--lca-text-muted);
+  user-select: none;
+}
+
+.lca-thinking-pill > summary::-webkit-details-marker { display: none; }
+.lca-thinking-pill > summary:hover { background: var(--lca-surface-hover); color: var(--lca-text); }
+
+.lca-thinking-body {
+  border-top: 1px solid var(--lca-border);
+  padding: 9px 11px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--lca-text-secondary);
+  background: var(--lca-bg);
+  max-height: 220px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .lca-empty-state {
@@ -2460,4 +2788,235 @@
   .lca-param-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ── Final Host-Theme Surface & Control Lock (Prevents ST dark-skin bleed across Settings, Home, Library & IDE) ── */
+.lca-shell .lca-card,
+.lca-shell .lca-session-item,
+.lca-shell .lca-confirm-dialog,
+.lca-shell .lca-popover,
+.lca-shell .lca-at-popover,
+.lca-shell details.lca-fold,
+.lca-shell details.lca-step-pill,
+.lca-shell .lca-diff-file,
+.lca-shell .lca-change-summary-card {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell .lca-session-item.is-selected {
+  background-color: var(--lca-surface) !important;
+}
+
+.lca-shell summary.lca-fold-summary,
+.lca-shell details.lca-step-pill > summary {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell details.lca-step-pill > summary {
+  color: var(--lca-text-muted) !important;
+}
+
+.lca-shell summary.lca-fold-summary:hover,
+.lca-shell details.lca-step-pill > summary:hover {
+  background-color: var(--lca-surface) !important;
+}
+
+.lca-shell details.lca-thinking-pill,
+.lca-shell details.lca-thinking-pill > summary {
+  background-color: var(--lca-surface) !important;
+  color: var(--lca-text-muted) !important;
+}
+
+.lca-shell details.lca-thinking-pill > summary:hover {
+  background-color: var(--lca-surface-hover) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell label.lca-check-item {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell label.lca-check-item:hover {
+  background-color: var(--lca-surface) !important;
+}
+
+.lca-shell .lca-field > label {
+  background: transparent !important;
+  color: var(--lca-text-muted) !important;
+}
+
+.lca-shell button.lca-menu-item {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-menu-item:hover {
+  background-color: var(--lca-surface-hover) !important;
+}
+
+.lca-shell button.lca-btn {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-btn:hover {
+  background-color: var(--lca-surface) !important;
+}
+
+.lca-shell button.lca-btn.is-primary {
+  background-color: var(--lca-primary-bg) !important;
+  border-color: var(--lca-primary-bg) !important;
+  color: var(--lca-primary-text) !important;
+}
+
+.lca-shell button.lca-btn.is-primary:hover {
+  background-color: var(--lca-primary-hover) !important;
+}
+
+.lca-shell button.lca-btn.is-ghost {
+  background-color: transparent !important;
+  border-color: transparent !important;
+  color: var(--lca-text-secondary) !important;
+}
+
+.lca-shell button.lca-btn.is-ghost:hover {
+  background-color: var(--lca-surface-hover) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell button.lca-btn.is-danger {
+  background-color: var(--lca-danger-soft) !important;
+  border-color: var(--lca-danger-border) !important;
+  color: var(--lca-danger) !important;
+}
+
+.lca-shell button.lca-tab-btn {
+  background-color: transparent !important;
+  color: var(--lca-text-muted) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-tab-btn:hover {
+  color: var(--lca-text) !important;
+}
+
+.lca-shell button.lca-tab-btn.is-active {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08) !important;
+}
+
+.lca-shell button.lca-icon-btn,
+.lca-shell button.lca-mini-icon-btn,
+.lca-shell button.lca-brand-btn,
+.lca-shell button.lca-more-btn,
+.lca-shell button.lca-ctx-ring-btn,
+.lca-shell button.lca-projects-toggle,
+.lca-shell button.lca-ws-head-left,
+.lca-shell button.lca-collapse-link,
+.lca-shell button.lca-home-nav-item,
+.lca-shell button.lca-popover-item,
+.lca-shell button.lca-at-item,
+.lca-shell button.lca-model-option,
+.lca-shell button.lca-file-item,
+.lca-shell button.lca-compact-trigger,
+.lca-shell button.lca-export-item {
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-home-nav-item,
+.lca-shell button.lca-popover-item,
+.lca-shell button.lca-at-item,
+.lca-shell button.lca-model-option,
+.lca-shell button.lca-compact-trigger,
+.lca-shell button.lca-export-item {
+  color: var(--lca-text) !important;
+}
+
+.lca-shell button.lca-popover-item.is-danger {
+  color: var(--lca-danger) !important;
+}
+
+.lca-shell button.lca-icon-btn:hover,
+.lca-shell button.lca-icon-btn.is-active,
+.lca-shell button.lca-mini-icon-btn:hover,
+.lca-shell button.lca-brand-btn:hover,
+.lca-shell button.lca-ctx-ring-btn:hover,
+.lca-shell button.lca-ctx-ring-btn.is-active,
+.lca-shell button.lca-home-nav-item:hover,
+.lca-shell button.lca-popover-item:hover,
+.lca-shell button.lca-at-item:hover,
+.lca-shell button.lca-file-item:hover,
+.lca-shell button.lca-compact-trigger:hover,
+.lca-shell button.lca-compact-trigger.is-open,
+.lca-shell button.lca-export-item:hover {
+  background-color: var(--lca-surface-hover) !important;
+}
+
+.lca-shell button.lca-mini-icon-btn.is-active,
+.lca-shell button.lca-model-option.is-selected {
+  background-color: var(--lca-accent-halo) !important;
+  color: var(--lca-accent-text) !important;
+}
+
+.lca-shell button.lca-mini-icon-btn.is-warn {
+  background-color: var(--lca-warn-soft) !important;
+  color: var(--lca-warn) !important;
+}
+
+.lca-shell button.lca-home-nav-item.is-active,
+.lca-shell button.lca-file-item.is-selected {
+  background-color: var(--lca-surface-subtle) !important;
+  color: var(--lca-text) !important;
+}
+
+.lca-shell button.lca-env-pill {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-env-pill:hover {
+  background-color: var(--lca-surface) !important;
+}
+
+.lca-shell button.lca-thinking-trigger {
+  background-color: var(--lca-surface) !important;
+  color: var(--lca-text-secondary) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-thinking-trigger.is-explicit {
+  background-color: var(--lca-accent-halo) !important;
+  border-color: var(--lca-accent-halo) !important;
+  color: var(--lca-accent-text) !important;
+}
+
+.lca-shell button.lca-ctx-cap-btn {
+  background-color: var(--lca-bg) !important;
+  color: var(--lca-text-muted) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-ctx-cap-btn.is-active {
+  background-color: var(--lca-primary-bg) !important;
+  border-color: var(--lca-primary-bg) !important;
+  color: var(--lca-primary-text) !important;
+}
+
+.lca-shell button.lca-send-btn,
+.lca-shell button.lca-send-btn.is-stop {
+  background-color: var(--lca-primary-bg) !important;
+  color: var(--lca-primary-text) !important;
+  box-shadow: none !important;
+}
+
+.lca-shell button.lca-send-btn:hover {
+  background-color: var(--lca-primary-hover) !important;
 }

@@ -51,6 +51,7 @@ export function createCardLibraryView(container, {
   onOpenWorkspaceDiff,
   onOpenWorkspaceIde,
   onWorkspaceChanged,
+  onWorkspaceDeleted = null,
   onCloseGlobalPopovers = null,
 }) {
   let workspaces = [];
@@ -64,6 +65,8 @@ export function createCardLibraryView(container, {
   let activePanel = ['workspaces', 'import', 'blank'].includes(initialPanel) ? initialPanel : 'workspaces';
   let charSearch = '';
   let importingAvatar = '';
+  let pendingDeleteWorkspace = null;
+  let deletingWorkspaceId = '';
   let blankDraft = { name: '', workspaceId: '', creator: '', worldName: '', firstMes: '' };
   let creating = false;
   let statusMsg = '';
@@ -72,7 +75,8 @@ export function createCardLibraryView(container, {
 
   container.innerHTML = '';
   const scrollEl = el('div', { className: 'lca-scroll' });
-  container.appendChild(scrollEl);
+  const modalHostEl = el('div');
+  container.append(scrollEl, modalHostEl);
 
   const exportMenu = createExportMenuController({
     apiClient,
@@ -242,9 +246,93 @@ export function createCardLibraryView(container, {
     }
   }
 
+  async function confirmDeleteWorkspace(ws) {
+    if (!ws || ws.isSandbox || deletingWorkspaceId || typeof apiClient?.deleteWorkspace !== 'function') return;
+    deletingWorkspaceId = ws.id;
+    renderDeleteModal();
+    try {
+      await apiClient.deleteWorkspace(ws.id);
+      if (destroyed) return;
+      const curActive = getSettings().activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+      pendingDeleteWorkspace = null;
+      deletingWorkspaceId = '';
+      if (curActive === ws.id) {
+        const fallback = workspaces.find((item) => item.id !== ws.id && !item.isSandbox)?.id || DEFAULT_WORKSPACE_ID;
+        updateSettings({ activeWorkspaceId: fallback, activeSessionId: '' });
+        onWorkspaceChanged?.(fallback);
+      }
+      statusMsg = `已删除插件工作区「${ws.cardName ? `${ws.cardName} (${ws.id})` : ws.id}」（未影响酒馆原角色卡与世界书）。`;
+      isErrorMsg = false;
+      onWorkspaceDeleted?.(ws.id);
+      await loadAll({ silent: true });
+    } catch (err) {
+      if (destroyed) return;
+      deletingWorkspaceId = '';
+      pendingDeleteWorkspace = null;
+      statusMsg = `删除项目失败：${err.message}`;
+      isErrorMsg = true;
+      render();
+    }
+  }
+
+  function renderDeleteModal() {
+    modalHostEl.innerHTML = '';
+    if (!pendingDeleteWorkspace || destroyed) return;
+    const ws = pendingDeleteWorkspace;
+    const isBusy = deletingWorkspaceId === ws.id;
+    const titleLabel = ws.cardName ? `${ws.cardName} (${ws.id})` : ws.id;
+
+    const overlay = el('div', {
+      className: 'lca-confirm-modal',
+      onClick: (e) => {
+        if (e.target === overlay && !isBusy) {
+          pendingDeleteWorkspace = null;
+          renderDeleteModal();
+        }
+      },
+    }, [
+      el('div', { className: 'lca-confirm-dialog' }, [
+        el('div', { className: 'lca-card-title' }, [
+          el('span', { textContent: '确认删除卡库项目' }),
+          el('span', { className: 'lca-pill is-danger', textContent: '不可恢复' }),
+        ]),
+        el('div', {
+          className: 'lca-callout is-danger',
+          textContent: `确定要删除插件内隔离工作区「${titleLabel}」吗？这将清除该项目的源码、对话会话（${ws.totalSessionCount ?? ws.sessionCount ?? 0} 个）、滚动检查点与原卡备份副本。`,
+        }),
+        el('div', {
+          className: 'lca-muted',
+          style: { marginBottom: '12px' },
+          textContent: '安全提示：此操作仅删除本插件工作区数据，绝不会删除或修改酒馆本体里的角色卡与世界书。',
+        }),
+        el('div', { className: 'lca-row', style: { justifyContent: 'flex-end' } }, [
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            disabled: isBusy,
+            textContent: '取消',
+            onClick: () => {
+              pendingDeleteWorkspace = null;
+              renderDeleteModal();
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-danger',
+            disabled: isBusy,
+            textContent: isBusy ? '正在删除...' : '确认删除项目',
+            onClick: () => confirmDeleteWorkspace(ws),
+          }),
+        ]),
+      ]),
+    ]);
+    modalHostEl.appendChild(overlay);
+  }
+
   function render() {
     if (destroyed) return;
     exportMenu.beginRender();
+    renderDeleteModal();
     const prevScrollTop = scrollEl.scrollTop;
     const settings = getSettings();
     const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
@@ -507,6 +595,9 @@ export function createCardLibraryView(container, {
               el('span', { className: 'lca-session-title', textContent: ws.cardName ? `${ws.cardName} (${ws.id})` : ws.id }),
               el('div', { className: 'lca-row', style: { gap: '4px' } }, [
                 isActive ? el('span', { className: 'lca-pill is-accent', textContent: '当前活动' }) : null,
+                ws.stAvatar && ws.stAvatarExists === false
+                  ? el('span', { className: 'lca-pill is-warn', textContent: '酒馆原卡已移除' })
+                  : null,
                 el('span', { className: `lca-pill ${originBadge.cls}`, textContent: originBadge.text }),
               ]),
             ]),
@@ -593,6 +684,19 @@ export function createCardLibraryView(container, {
                   }
                 },
               }),
+              !ws.isSandbox && typeof apiClient?.deleteWorkspace === 'function'
+                ? el('button', {
+                    type: 'button',
+                    className: 'lca-btn is-sm is-danger',
+                    title: '删除此插件工作区（不会影响酒馆里的角色卡与世界书）',
+                    textContent: '删除项目',
+                    onClick: () => {
+                      exportMenu.close();
+                      pendingDeleteWorkspace = ws;
+                      renderDeleteModal();
+                    },
+                  })
+                : null,
             ]),
           ]));
         }
@@ -622,6 +726,11 @@ export function createCardLibraryView(container, {
       exportMenu.close();
     },
     handleEscape() {
+      if (pendingDeleteWorkspace && !deletingWorkspaceId) {
+        pendingDeleteWorkspace = null;
+        renderDeleteModal();
+        return true;
+      }
       return exportMenu.handleEscape();
     },
     destroy() {

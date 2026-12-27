@@ -222,14 +222,19 @@ export function renderSettingsPanel(container, {
         icon: 'cpu',
         title: '子代理模型池与联网搜索',
         desc: (() => {
+          const subEnabled = settings.subagent?.enabled !== false;
           const subMode = settings.subagent?.mode || SUBAGENT_MODES.FOLLOW_MAIN;
-          const subLabel = subMode === SUBAGENT_MODES.MODEL_POOL
-            ? `模型池 (${settings.subagent?.pool?.length || 0})`
-            : (subMode === SUBAGENT_MODES.FIXED_PROFILE ? '固定指定方案' : '跟随主模型');
+          const subLabel = !subEnabled
+            ? '已关闭'
+            : (subMode === SUBAGENT_MODES.MODEL_POOL
+              ? `模型池 (${settings.subagent?.pool?.length || 0})`
+              : (subMode === SUBAGENT_MODES.FIXED_PROFILE ? '固定指定方案' : '跟随主模型'));
           const searchLabel = settings.webSearch?.enabled ? '搜索已开启' : '搜索默认关闭';
           return `子代理：${subLabel} · ${searchLabel}`;
         })(),
-        badge: settings.webSearch?.enabled ? '搜索开' : '0搜索出网',
+        badge: settings.subagent?.enabled === false
+          ? (settings.webSearch?.enabled ? '子代理关 · 搜索开' : '子代理关')
+          : (settings.webSearch?.enabled ? '搜索开' : '0搜索出网'),
         badgeCls: settings.webSearch?.enabled ? 'is-ok' : '',
       },
       {

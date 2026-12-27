@@ -15,6 +15,30 @@ import { getActiveApiSchemeSummary, getSettings, getSubagentPoolDescriptors, upd
 
 const RING_RADIUS = 7.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
+let cachedBasePromptKey = '';
+let cachedBasePromptTokens = 0;
+
+function getCachedBaseSystemPromptTokens(params) {
+  const poolSig = (params.subagentPool || [])
+    .map((p) => `${p?.id || ''}:${p?.name || ''}:${p?.model || ''}:${p?.specialty || ''}`)
+    .join('|');
+  const key = [
+    params.workspaceId,
+    params.twInstalled ? '1' : '0',
+    params.permissionMode,
+    (params.enabledTools || []).join(','),
+    poolSig,
+    params.enableBuiltinChecklist ? '1' : '0',
+    params.customSystemPrompt || '',
+  ].join('\u0000');
+  if (key === cachedBasePromptKey) {
+    return cachedBasePromptTokens;
+  }
+  const baseSystemPrompt = buildBaseSystemPrompt(params);
+  cachedBasePromptKey = key;
+  cachedBasePromptTokens = estimateTextTokens(baseSystemPrompt);
+  return cachedBasePromptTokens;
+}
 
 export function estimateTextTokens(text) {
   const len = String(text || '').length;
@@ -97,20 +121,22 @@ export function estimateContextUsage({
   presetEntries = null,
   workspaceId = '',
   twInstalled = false,
+  hasActiveSession = true,
 } = {}) {
   const s = settings || getSettings();
   const windowInfo = resolveContextWindowLimit(s, modelId);
   const limitTokens = windowInfo.limitTokens;
 
   const permMode = s?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
+  const allowSubagent = s?.subagent?.enabled !== false;
   const enableWebSearch = Boolean(s?.webSearch?.enabled && String(s?.webSearch?.endpointUrl || '').trim());
   const enabledTools = resolveEnabledTools({
-    allowSubagent: true,
+    allowSubagent,
     enableWebSearch,
     permissionMode: permMode,
   });
   const subagentPool = getSubagentPoolDescriptors(s);
-  const baseSystemPrompt = buildBaseSystemPrompt({
+  const systemTokens = getCachedBaseSystemPromptTokens({
     workspaceId: workspaceId || s?.activeWorkspaceId || DEFAULT_WORKSPACE_ID,
     twInstalled: Boolean(twInstalled),
     enabledTools,
@@ -120,7 +146,6 @@ export function estimateContextUsage({
     customSystemPrompt: s?.customSystemPrompt || '',
     enableBuiltinChecklist: Boolean(s?.enableBuiltinChecklist),
   });
-  const systemTokens = estimateTextTokens(baseSystemPrompt);
 
   const selectedIds = new Set(s?.selectedPresetPromptIds || []);
   let presetTokens = 0;
@@ -147,7 +172,13 @@ export function estimateContextUsage({
     attachmentTokens += Number(att?.tokens) || estimateTextTokens(att?.content || '');
   }
 
-  const normalizedReal = lastUsage ? normalizeTokenUsage(lastUsage, lastUsage.source || 'upstream') : null;
+  const baselineTokens = systemTokens + presetTokens;
+  const pendingInputTokens = draftTokens + attachmentTokens;
+  const inSession = hasActiveSession !== false;
+
+  const normalizedReal = inSession && lastUsage
+    ? normalizeTokenUsage(lastUsage, lastUsage.source || 'upstream')
+    : null;
   const isRealUsage = Boolean(normalizedReal && normalizedReal.totalTokens > 0);
 
   let extraHistoryTokens = 0;
@@ -160,31 +191,37 @@ export function estimateContextUsage({
     }
   }
 
-  const estimatedTotalTokens = systemTokens + presetTokens + historyTokens + draftTokens + attachmentTokens;
+  const estimatedTotalTokens = baselineTokens + historyTokens + pendingInputTokens;
   const realPromptTokens = isRealUsage ? normalizedReal.promptTokens : 0;
   const realCompletionTokens = isRealUsage ? normalizedReal.completionTokens : 0;
   const realTotalTokens = isRealUsage ? normalizedReal.totalTokens : 0;
 
-  const totalTokens = isRealUsage
-    ? (realTotalTokens + extraHistoryTokens + draftTokens + attachmentTokens)
-    : estimatedTotalTokens;
+  // Outside an active session (e.g. Home after exiting a chat), do NOT count idle system/preset baseline
+  // into the live ring reading; stay cleanly at 0 unless the user types a draft or adds attachments.
+  const totalTokens = !inSession
+    ? pendingInputTokens
+    : (isRealUsage
+      ? (realTotalTokens + extraHistoryTokens + pendingInputTokens)
+      : estimatedTotalTokens);
 
   const ratio = Math.max(0, Math.min(1, totalTokens / Math.max(1, limitTokens)));
   const percent = Math.min(999, (totalTokens / Math.max(1, limitTokens)) * 100);
   const level = percent >= 85 ? 'danger' : (percent >= 65 ? 'warn' : 'normal');
 
   return {
+    hasActiveSession: inSession,
     isRealUsage,
-    usageSource: isRealUsage ? normalizedReal.source : 'heuristic',
+    usageSource: !inSession ? 'idle' : (isRealUsage ? normalizedReal.source : 'heuristic'),
     realPromptTokens,
     realCompletionTokens,
     realTotalTokens,
     extraHistoryTokens,
+    baselineTokens,
     systemTokens,
     presetTokens,
     presetCount,
-    historyTokens,
-    messageCount: msgList.length,
+    historyTokens: inSession ? historyTokens : 0,
+    messageCount: inSession ? msgList.length : 0,
     draftTokens,
     attachmentTokens,
     attachmentCount: (attachments || []).length,
@@ -269,10 +306,14 @@ export function updateContextRingButton(btn, ratio = 0, level = 'normal') {
 export function renderContextPopoverContent(containerEl, usage, { onWindowChanged, onCompactSession = null } = {}) {
   containerEl.innerHTML = '';
 
+  const inSession = usage.hasActiveSession !== false;
+
   const head = document.createElement('div');
   head.className = 'lca-popover-head';
   const title = document.createElement('span');
-  title.textContent = usage.isRealUsage ? '上下文与真实 Token 用量' : '上下文与 Token 估算';
+  title.textContent = !inSession
+    ? '上下文（未在会话中）'
+    : (usage.isRealUsage ? '上下文与真实 Token 用量' : '上下文与 Token 估算');
 
   const badges = document.createElement('div');
   badges.className = 'lca-row';
@@ -280,7 +321,7 @@ export function renderContextPopoverContent(containerEl, usage, { onWindowChange
 
   const srcBadge = document.createElement('span');
   srcBadge.className = `lca-pill ${usage.isRealUsage ? 'is-ok' : ''}`;
-  srcBadge.textContent = usage.isRealUsage ? '真实 usage' : '字符估算';
+  srcBadge.textContent = !inSession ? '已退出会话' : (usage.isRealUsage ? '真实 usage' : '字符估算');
 
   const pct = document.createElement('span');
   pct.className = `lca-pill ${usage.level === 'danger' ? 'is-danger' : (usage.level === 'warn' ? 'is-warn' : 'is-accent')}`;
@@ -301,28 +342,34 @@ export function renderContextPopoverContent(containerEl, usage, { onWindowChange
   barTrack.className = 'lca-ctx-bar-track';
   const barFill = document.createElement('div');
   barFill.className = `lca-ctx-bar-fill is-${usage.level}`;
-  barFill.style.width = `${Math.max(2, Math.min(100, usage.percent))}%`;
+  barFill.style.width = `${usage.totalTokens > 0 ? Math.max(2, Math.min(100, usage.percent)) : 0}%`;
   barTrack.appendChild(barFill);
 
   summary.append(bigNum, barTrack);
   containerEl.appendChild(summary);
 
-  const rows = usage.isRealUsage
+  const rows = !inSession
     ? [
-        ['上游真实输入 (prompt)', `${usage.realPromptTokens.toLocaleString('en-US')} tok`],
-        ['上游真实输出 (completion)', `${usage.realCompletionTokens.toLocaleString('en-US')} tok`],
-        ['最近一轮总计 (total)', `${usage.realTotalTokens.toLocaleString('en-US')} tok`],
-        [
-          `待发草稿 + 附件 (${usage.attachmentCount} 项)`,
-          `${(usage.draftTokens + usage.attachmentTokens + usage.extraHistoryTokens).toLocaleString('en-US')} tok`,
-        ],
+        ['当前会话上下文', '未进入会话 (0 tok)'],
+        [`待发草稿 + 附件 (${usage.attachmentCount} 项)`, `${(usage.draftTokens + usage.attachmentTokens).toLocaleString('en-US')} tok`],
+        [`新会话基底参考（系统 + 预设 ${usage.presetCount} 项）`, `约 ${(usage.baselineTokens ?? (usage.systemTokens + usage.presetTokens)).toLocaleString('en-US')} tok`],
       ]
-    : [
-        ['系统规则 + 工具协议', `${usage.systemTokens.toLocaleString('en-US')} tok`],
-        [`已选预设破限 (${usage.presetCount} 项)`, `${usage.presetTokens.toLocaleString('en-US')} tok`],
-        [`当前会话历史 (${usage.messageCount} 条)`, `${usage.historyTokens.toLocaleString('en-US')} tok`],
-        [`草稿 + 附件 (${usage.attachmentCount} 项)`, `${(usage.draftTokens + usage.attachmentTokens).toLocaleString('en-US')} tok`],
-      ];
+    : (usage.isRealUsage
+      ? [
+          ['上游真实输入 (prompt)', `${usage.realPromptTokens.toLocaleString('en-US')} tok`],
+          ['上游真实输出 (completion)', `${usage.realCompletionTokens.toLocaleString('en-US')} tok`],
+          ['最近一轮总计 (total)', `${usage.realTotalTokens.toLocaleString('en-US')} tok`],
+          [
+            `待发草稿 + 附件 (${usage.attachmentCount} 项)`,
+            `${(usage.draftTokens + usage.attachmentTokens + usage.extraHistoryTokens).toLocaleString('en-US')} tok`,
+          ],
+        ]
+      : [
+          ['系统规则 + 工具协议', `${usage.systemTokens.toLocaleString('en-US')} tok`],
+          [`已选预设破限 (${usage.presetCount} 项)`, `${usage.presetTokens.toLocaleString('en-US')} tok`],
+          [`当前会话历史 (${usage.messageCount} 条)`, `${usage.historyTokens.toLocaleString('en-US')} tok`],
+          [`草稿 + 附件 (${usage.attachmentCount} 项)`, `${(usage.draftTokens + usage.attachmentTokens).toLocaleString('en-US')} tok`],
+        ]);
 
   const list = document.createElement('div');
   list.className = 'lca-ctx-breakdown';
@@ -404,7 +451,9 @@ export function renderContextPopoverContent(containerEl, usage, { onWindowChange
 
   const foot = document.createElement('div');
   foot.className = 'lca-ctx-note';
-  if (usage.isRealUsage) {
+  if (!inSession) {
+    foot.textContent = `当前未在会话中，环形读数已归零；新建或进入会话后将自动统计上下文（当前窗口上限 ${formatTokenCount(usage.limitTokens)}）。`;
+  } else if (usage.isRealUsage) {
     foot.textContent = `已接入上游真实 usage（来源：${usage.usageSource}）；${usage.limitSource === 'auto_model' ? `已按模型「${usage.modelId}」自动识别窗口上限。` : '可随时切换自动或手动上限。'}`;
   } else {
     foot.textContent = `当前尚未收到上游 usage，已平滑回退字符估算（约 3 字符 ≈ 1 tok）；${usage.limitSource === 'auto_model' ? `已按模型「${usage.modelId}」自动匹配 ${formatTokenCount(usage.limitTokens)} 窗口。` : '完成一轮对话后将自动优先显示真实用量。'}`;

@@ -35,6 +35,16 @@ const WINDOW_LABELS = {
   [WINDOW_MODES.DRAWER]: '抽屉',
   [WINDOW_MODES.FLOATING]: '浮窗',
 };
+const WINDOW_ICONS = {
+  [WINDOW_MODES.FULLSCREEN]: ICON_MARKUP.windowFullscreen,
+  [WINDOW_MODES.DRAWER]: ICON_MARKUP.windowDrawer,
+  [WINDOW_MODES.FLOATING]: ICON_MARKUP.windowFloating,
+};
+const WINDOW_TOAST_TEXT = {
+  [WINDOW_MODES.FULLSCREEN]: '全屏模式',
+  [WINDOW_MODES.DRAWER]: '抽屉模式',
+  [WINDOW_MODES.FLOATING]: '浮窗模式 · 可拖动顶栏移动',
+};
 
 export function createWorkbench() {
   let isOpen = false;
@@ -53,6 +63,7 @@ export function createWorkbench() {
   let healthSeq = 0;
   let sidebarSeq = 0;
   let refreshing = false;
+  let modeToastTimer = null;
   const disposers = [];
 
   const diagnostics = createDiagnosticsCollector();
@@ -205,8 +216,23 @@ export function createWorkbench() {
   layout.append(sidebar, mainPane);
   body.appendChild(layout);
 
-  shell.append(header, body);
+  const modeToast = document.createElement('div');
+  modeToast.className = 'lca-mode-toast';
+  modeToast.setAttribute('aria-live', 'polite');
+
+  shell.append(header, body, modeToast);
   document.body.append(backdrop, shell);
+
+  function showModeToast(text) {
+    if (destroyed) return;
+    modeToast.textContent = text;
+    modeToast.classList.add('is-visible');
+    if (modeToastTimer !== null) clearTimeout(modeToastTimer);
+    modeToastTimer = setTimeout(() => {
+      modeToastTimer = null;
+      modeToast.classList.remove('is-visible');
+    }, 1500);
+  }
 
   const viewport = createViewportController(shell, header, {
     onViewportChange: (info) => {
@@ -344,7 +370,9 @@ export function createWorkbench() {
     sidebarToggleBtn.classList.toggle('is-active', !shouldHideSidebar);
     sidebarToggleBtn.style.display = activeView === 'onboarding' ? 'none' : '';
 
-    if (shouldHideSidebar) return;
+    // Skip rebuilding invisible desktop sidebar DOM on narrow mobile viewports (<860px)
+    const viewportWidth = Number(globalThis.innerWidth) || 0;
+    if (shouldHideSidebar || (viewportWidth > 0 && viewportWidth < 860)) return;
 
     const prevSidebarTop = sidebar.querySelector('.lca-sidebar-scroll')?.scrollTop || 0;
     sidebar.innerHTML = '';
@@ -490,8 +518,12 @@ export function createWorkbench() {
     if (destroyed) return;
     const settings = getSettings();
     const scheme = getActiveApiSchemeSummary();
+    const winMode = WINDOW_LABELS[settings.windowMode] ? settings.windowMode : WINDOW_MODES.FULLSCREEN;
+    const winLabel = WINDOW_LABELS[winMode];
     envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆通道';
-    modeBtn.title = `窗口形态：${WINDOW_LABELS[settings.windowMode] || '全屏'}（点击切换）`;
+    modeBtn.innerHTML = WINDOW_ICONS[winMode] || ICON_MARKUP.windowMode;
+    modeBtn.title = `当前窗口形态：${winLabel}（点击切换全屏 / 抽屉 / 浮窗）`;
+    modeBtn.setAttribute('aria-label', `切换窗口形态（当前：${winLabel}）`);
     settingsBtn.classList.toggle('is-active', activeView === 'settings');
 
     applyTheme();
@@ -615,7 +647,14 @@ export function createWorkbench() {
           updateSettings({ workbenchViewMode: WORKBENCH_VIEW_MODES.IDE });
           showView('ide', { workspaceId });
         },
-        onWorkspaceChanged: () => refreshHeaderMeta(),
+        onWorkspaceChanged: () => {
+          refreshHeaderMeta();
+          refreshSidebarSessions();
+        },
+        onWorkspaceDeleted: () => {
+          refreshHeaderMeta();
+          refreshSidebarSessions();
+        },
         onCloseGlobalPopovers: () => closeEnvPopover(),
       });
       activeViewInstance = libraryView;
@@ -757,13 +796,30 @@ export function createWorkbench() {
     await probeHealth();
     if (destroyed || !isOpen) return;
 
-    const targetView = preferredView
-      || (!settings.onboardingCompleted || !health?.ok ? 'onboarding' : 'home');
+    const needsOnboarding = !settings.onboardingCompleted || !health?.ok;
 
-    if (hasMountedView && activeView === targetView && targetView !== 'onboarding' && !preferredView) {
+    // Preserve mounted view (especially running/completed chat or IDE!) when reopening without explicit target
+    if (hasMountedView && !preferredView && !needsOnboarding && activeView !== 'onboarding') {
       refreshHeaderMeta();
-      activeViewInstance?.refresh?.();
-      refreshSidebarSessions();
+      if (!agentRunner.isRunning()) {
+        activeViewInstance?.refresh?.();
+        refreshSidebarSessions();
+      } else {
+        chatViewInstance?.onWorkbenchReopened?.();
+      }
+      return;
+    }
+
+    const targetView = preferredView || (needsOnboarding ? 'onboarding' : 'home');
+
+    if (hasMountedView && activeView === targetView && targetView !== 'onboarding') {
+      refreshHeaderMeta();
+      if (!agentRunner.isRunning()) {
+        activeViewInstance?.refresh?.();
+        refreshSidebarSessions();
+      } else {
+        chatViewInstance?.onWorkbenchReopened?.();
+      }
       return;
     }
 
@@ -832,6 +888,7 @@ export function createWorkbench() {
     viewport.setMode(next);
     backdrop.classList.toggle('is-open', isOpen && next === WINDOW_MODES.FULLSCREEN);
     refreshHeaderMeta();
+    showModeToast(WINDOW_TOAST_TEXT[next] || WINDOW_LABELS[next] || '已切换');
   };
   const onThemeClick = () => {
     const cur = getSettings().theme === THEME_MODES.DARK ? THEME_MODES.DARK : THEME_MODES.LIGHT;
@@ -904,6 +961,10 @@ export function createWorkbench() {
     destroy() {
       destroyed = true;
       isOpen = false;
+      if (modeToastTimer !== null) {
+        clearTimeout(modeToastTimer);
+        modeToastTimer = null;
+      }
       agentRunner.stop();
       diagnostics.detachGlobalErrorListeners();
       apiClient.setApiDiagnosticsSink(null);
