@@ -140,10 +140,14 @@ function normalizeModelOptionList(rawItems) {
  * Reads ST's existing DOM model <select> options + active oai_settings value without EVER
  * mutating ST DOM or ST global configuration.
  */
-export function listStChannelModels({ doc = null } = {}) {
+export function listStChannelModels({ doc = null, sourceOverride = '' } = {}) {
   const oai = getChatCompletionSettings();
-  const source = String(oai?.chat_completion_source || 'openai');
-  const activeModel = getActiveStModelName();
+  const explicitSource = String(sourceOverride || '').trim();
+  const source = explicitSource || String(oai?.chat_completion_source || 'openai');
+  const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
+  const activeModel = explicitSource
+    ? String(oai?.[modelKey] || '').trim()
+    : getActiveStModelName();
   const collected = [];
 
   const targetDoc = doc || (typeof globalThis.document !== 'undefined' ? globalThis.document : null);
@@ -180,11 +184,17 @@ export function listStChannelModels({ doc = null } = {}) {
 
 /**
  * Safely queries ST's same-origin read-only `/api/backends/chat-completions/status` endpoint
- * to refresh the model list for the current ST Chat Completion source, merging with DOM options.
- * Strictly NEVER mutates ST `chatCompletionSettings` or calls main chat APIs.
+ * to refresh the model list for the current or overridden ST Chat Completion source,
+ * merging with DOM options. Strictly NEVER mutates ST `chatCompletionSettings`.
  */
-export async function fetchStChannelModels({ fetchImpl = null, doc = null, signal = undefined } = {}) {
-  const local = listStChannelModels({ doc });
+export async function fetchStChannelModels({
+  fetchImpl = null,
+  doc = null,
+  signal = undefined,
+  sourceOverride = '',
+  customUrlOverride = '',
+} = {}) {
+  const local = listStChannelModels({ doc, sourceOverride });
   const oai = getChatCompletionSettings();
   if (!oai) {
     return { ...local, fetchedRemote: false, warning: '未检测到 SillyTavern Chat Completion 设置。' };
@@ -198,14 +208,20 @@ export async function fetchStChannelModels({ fetchImpl = null, doc = null, signa
   }
 
   const source = local.source;
+  const explicitSource = String(sourceOverride || '').trim();
+  const sameAsActiveStSource = !explicitSource || explicitSource === String(oai.chat_completion_source || 'openai');
   const body = { chat_completion_source: source };
-  if (source === 'custom' && typeof oai.custom_url === 'string' && oai.custom_url.trim()) {
-    body.custom_url = oai.custom_url.trim();
-    if (typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+  const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+  const explicitCustomUrl = String(customUrlOverride || '').trim();
+  const effectiveCustomUrl = explicitCustomUrl || stCustomUrlTrimmed;
+  const sameCustomUrlAsSt = !explicitCustomUrl || explicitCustomUrl === stCustomUrlTrimmed;
+  if (source === 'custom' && effectiveCustomUrl) {
+    body.custom_url = effectiveCustomUrl;
+    if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
       body.custom_include_headers = oai.custom_include_headers;
     }
   }
-  if (typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
+  if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
     body.reverse_proxy = oai.reverse_proxy.trim();
     if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
       body.proxy_password = oai.proxy_password;
@@ -357,7 +373,7 @@ export function buildStGeneratePayload(messages, overrides = {}) {
   const mainApi = getMainApi();
   if (mainApi && mainApi !== 'openai') {
     const err = new Error(
-      `当前酒馆主 API 为 "${mainApi}"，复用酒馆同款模式需要 Chat Completion（main_api === "openai"）。请切换至 Chat Completion，或在设置面板选择自定义独立 API。`,
+      `当前酒馆主 API 为 "${mainApi}"，酒馆通道（跟随酒馆 / 酒馆穿透方案）需要 Chat Completion（main_api === "openai"）。请切换至 Chat Completion，或在设置面板选择自定义独立 API。`,
     );
     err.code = 'ST_MAIN_API_UNSUPPORTED';
     err.mainApi = mainApi;
@@ -369,11 +385,15 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     throw new Error('无法读取 SillyTavern chatCompletionSettings，请确认当前酒馆版本为 1.19+ 且已初始化完成。');
   }
 
-  const source = String(oai.chat_completion_source || 'openai');
+  const stSourceOverride = String(overrides?.stSourceOverride ?? overrides?.source ?? '').trim();
+  const activeStSource = String(oai.chat_completion_source || 'openai');
+  const source = stSourceOverride || activeStSource;
+  const sameAsActiveStSource = !stSourceOverride || stSourceOverride === activeStSource;
   const modelKey = SOURCE_MODEL_KEY_MAP[source] || `${source}_model`;
   // Local plugin-only model override (NEVER mutates ST global oai_settings!)
   const stModelOverride = String(overrides?.stModelOverride ?? overrides?.model ?? '').trim();
-  const model = stModelOverride || String(oai[modelKey] || oai.model || '').trim();
+  const model = stModelOverride || String(oai[modelKey] || (sameAsActiveStSource ? oai.model : '') || '').trim();
+  const stCustomUrlOverride = String(overrides?.stCustomUrlOverride ?? overrides?.customUrl ?? '').trim();
 
   // Cross-provider reasoning parameter mapping & Claude 4.7+ sampling guard
   const provider = detectModelProvider(model, { source });
@@ -397,20 +417,24 @@ export function buildStGeneratePayload(messages, overrides = {}) {
     ...explicitParams,
   };
 
-  if (source === 'custom' && typeof oai.custom_url === 'string' && oai.custom_url.trim()) {
-    payload.custom_url = oai.custom_url.trim();
-    if (typeof oai.custom_include_body === 'string' && oai.custom_include_body.trim()) {
+  const stCustomUrlTrimmed = typeof oai.custom_url === 'string' ? oai.custom_url.trim() : '';
+  const effectiveCustomUrl = stCustomUrlOverride || stCustomUrlTrimmed;
+  const sameCustomUrlAsSt = !stCustomUrlOverride || stCustomUrlOverride === stCustomUrlTrimmed;
+  if (source === 'custom' && effectiveCustomUrl) {
+    payload.custom_url = effectiveCustomUrl;
+    if (sameCustomUrlAsSt && typeof oai.custom_include_body === 'string' && oai.custom_include_body.trim()) {
       payload.custom_include_body = oai.custom_include_body;
     }
-    if (typeof oai.custom_exclude_body === 'string' && oai.custom_exclude_body.trim()) {
+    if (sameCustomUrlAsSt && typeof oai.custom_exclude_body === 'string' && oai.custom_exclude_body.trim()) {
       payload.custom_exclude_body = oai.custom_exclude_body;
     }
-    if (typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
+    if (sameCustomUrlAsSt && typeof oai.custom_include_headers === 'string' && oai.custom_include_headers.trim()) {
       payload.custom_include_headers = oai.custom_include_headers;
     }
   }
 
-  if (typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
+  // Only forward ST's global reverse_proxy when following ST's active source (avoid leaking proxy across overridden sources)
+  if (sameAsActiveStSource && typeof oai.reverse_proxy === 'string' && oai.reverse_proxy.trim()) {
     payload.reverse_proxy = oai.reverse_proxy.trim();
     if (typeof oai.proxy_password === 'string' && oai.proxy_password) {
       payload.proxy_password = oai.proxy_password;

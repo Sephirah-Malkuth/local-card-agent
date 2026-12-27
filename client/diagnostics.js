@@ -1,5 +1,5 @@
 import { PLUGIN_ID, PLUGIN_VERSION, pickExplicitLlmParams } from '../shared/constants.js';
-import { getActiveReasoningEffort, getSettings } from './storage.js';
+import { getActiveReasoningEffort, getActiveStProfile, getSettings } from './storage.js';
 import {
   getActivePresetName,
   getActiveStModelName,
@@ -271,6 +271,7 @@ export function createDiagnosticsCollector() {
     const activeCustom = (settings.customProfiles || []).find(
       (p) => p.id === settings.activeCustomProfileId,
     );
+    const activeStProf = getActiveStProfile();
 
     const vv = typeof globalThis.window !== 'undefined' ? getVisibleViewport() : null;
 
@@ -324,6 +325,15 @@ export function createDiagnosticsCollector() {
         stShowThoughts: typeof oai?.show_thoughts === 'boolean' ? oai.show_thoughts : null,
         activeReasoningEffort: getActiveReasoningEffort() || 'auto',
         stActivePresetName: getActivePresetName() || null,
+        stProfileSummary: activeStProf
+          ? {
+              source: activeStProf.source || null,
+              model: activeStProf.model || null,
+              customUrlOrigin: activeStProf.customUrl ? sanitizeUrlToOrigin(activeStProf.customUrl) : null,
+              explicitParamKeys: Object.keys(pickExplicitLlmParams(activeStProf.params)),
+            }
+          : null,
+        stProfileCount: Array.isArray(settings.stProfiles) ? settings.stProfiles.length : 0,
         customProfileSummary: activeCustom
           ? {
               model: activeCustom.model || null,

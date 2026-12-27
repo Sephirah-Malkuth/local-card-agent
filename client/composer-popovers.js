@@ -9,11 +9,14 @@ import {
   getActiveApiSchemeSummary,
   getActiveCustomProfile,
   getActiveReasoningEffort,
+  getActiveStProfile,
   setActiveCustomProfileModel,
   setActiveReasoningEffort,
+  setActiveStProfileModel,
   setStModelOverride,
   updateProfileFetchedModels,
   updateSettings,
+  updateStProfileFetchedModels,
 } from './storage.js';
 
 /**
@@ -57,7 +60,10 @@ export function createSharedComposerPopovers({
     if (!modelPickerRefs || !isActiveMode('model')) return;
     const scheme = getActiveApiSchemeSummary();
     const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
-    const expectedKey = scheme.isCustom ? `custom:${customProf?.id || ''}` : `st:${scheme.source || ''}`;
+    const stProf = scheme.isStProfile ? getActiveStProfile() : null;
+    const expectedKey = scheme.isCustom
+      ? `custom:${customProf?.id || ''}`
+      : (scheme.isStProfile ? `stprof:${stProf?.id || ''}` : `st:${scheme.source || ''}`);
     if (modelPickerRefs.key !== expectedKey) {
       renderModelPicker({ autoFetchIfEmpty: false });
       return;
@@ -74,6 +80,46 @@ export function createSharedComposerPopovers({
       errSlot.appendChild(errDiv);
     }
     renderList();
+  }
+
+  async function fetchStProfileModels() {
+    const stProf = getActiveStProfile();
+    if (!stProf?.source || fetchingModels) return;
+    const targetId = stProf.id;
+    fetchingModels = true;
+    fetchModelsError = '';
+    activeModelsFetchCtrl?.abort();
+    const ctrl = new AbortController();
+    activeModelsFetchCtrl = ctrl;
+    updateModelPickerInPlace();
+    try {
+      const res = await fetchStChannelModels({
+        sourceOverride: stProf.source,
+        customUrlOverride: stProf.source === 'custom' ? (stProf.customUrl || '') : '',
+        signal: ctrl.signal,
+      });
+      if (isDestroyed() || activeModelsFetchCtrl !== ctrl) return;
+      const ids = (res?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
+      updateStProfileFetchedModels(targetId, ids);
+      if (res?.warning && getActiveStProfile()?.id === targetId) {
+        fetchModelsError = res.warning;
+      } else if (ids.length === 0 && getActiveStProfile()?.id === targetId) {
+        fetchModelsError = `酒馆来源「${stProf.source}」未返回模型列表，可直接在上方手动输入模型 ID。`;
+      }
+    } catch (err) {
+      if (isDestroyed() || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
+      if (getActiveStProfile()?.id === targetId) {
+        fetchModelsError = err?.message || '拉取酒馆模型列表失败';
+      }
+    } finally {
+      if (activeModelsFetchCtrl === ctrl) {
+        activeModelsFetchCtrl = null;
+        fetchingModels = false;
+        if (!isDestroyed() && isActiveMode('model')) {
+          updateModelPickerInPlace();
+        }
+      }
+    }
   }
 
   async function fetchStModels() {
@@ -152,13 +198,16 @@ export function createSharedComposerPopovers({
 
     const scheme = getActiveApiSchemeSummary();
     const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
+    const stProf = scheme.isStProfile ? getActiveStProfile() : null;
 
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
     const title = document.createElement('span');
     title.textContent = scheme.isCustom
-      ? `选择模型 · ${scheme.name}`
-      : `选择模型 · 酒馆通道 (${scheme.source || 'st'})`;
+      ? `选择模型 · ${scheme.name}（独立）`
+      : (scheme.isStProfile
+        ? `选择模型 · ${scheme.name}（酒馆穿透:${scheme.source}）`
+        : `选择模型 · 跟随酒馆 (${scheme.source || 'st'})`);
     head.appendChild(title);
 
     const pullBtn = document.createElement('button');
@@ -169,12 +218,136 @@ export function createSharedComposerPopovers({
     pullBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (scheme.isCustom) fetchCustomModels();
+      else if (scheme.isStProfile) fetchStProfileModels();
       else fetchStModels();
     });
     head.appendChild(pullBtn);
     popoverEl.appendChild(head);
 
     const errSlot = document.createElement('div');
+
+    if (scheme.isStProfile && stProf) {
+      const localSt = listStChannelModels({ sourceOverride: stProf.source });
+      const listWrap = document.createElement('div');
+      listWrap.style.maxHeight = '170px';
+      listWrap.style.overflowY = 'auto';
+
+      const renderStProfList = () => {
+        listWrap.innerHTML = '';
+        const profNow = getActiveStProfile();
+        const cached = Array.isArray(profNow?.fetchedModelsCache) ? profNow.fetchedModelsCache : [];
+        const localIds = (localSt.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
+        const mergedIds = [];
+        const seen = new Set();
+        for (const id of [profNow?.model || '', ...cached, ...localIds]) {
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          mergedIds.push(id);
+        }
+        if (fetchingModels && mergedIds.length === 0) {
+          const loadingDiv = document.createElement('div');
+          loadingDiv.className = 'lca-muted';
+          loadingDiv.style.padding = '8px';
+          loadingDiv.textContent = `正在拉取酒馆「${stProf.source}」模型列表...`;
+          listWrap.appendChild(loadingDiv);
+          return;
+        }
+        const q = modelSearchQuery.trim().toLowerCase();
+        const filtered = q ? mergedIds.filter((id) => id.toLowerCase().includes(q)) : mergedIds;
+        if (filtered.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'lca-muted';
+          empty.style.padding = '6px 8px';
+          empty.textContent = mergedIds.length === 0
+            ? '暂无缓存模型，点右上「拉取酒馆模型」或在上方直接输入模型 ID。'
+            : '未匹配到已有模型，可点击下方直接使用输入值。';
+          listWrap.appendChild(empty);
+        } else {
+          for (const id of filtered.slice(0, 80)) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'lca-popover-item';
+            const isCur = id === (profNow?.model || '');
+            const lbl = document.createElement('span');
+            lbl.style.fontFamily = 'var(--lca-mono)';
+            lbl.style.fontSize = '12px';
+            lbl.style.fontWeight = isCur ? '500' : '400';
+            lbl.style.overflow = 'hidden';
+            lbl.style.textOverflow = 'ellipsis';
+            lbl.style.whiteSpace = 'nowrap';
+            lbl.textContent = id;
+            btn.appendChild(lbl);
+            if (isCur) {
+              const dot = document.createElement('span');
+              dot.className = 'lca-halo-dot';
+              btn.appendChild(dot);
+            }
+            btn.addEventListener('click', () => {
+              setActiveStProfileModel(id);
+              close();
+              syncControls?.();
+              onSettingsChanged?.();
+            });
+            listWrap.appendChild(btn);
+          }
+        }
+        const manualId = modelSearchQuery.trim();
+        if (manualId && !filtered.includes(manualId)) {
+          const manualBtn = document.createElement('button');
+          manualBtn.type = 'button';
+          manualBtn.className = 'lca-popover-item';
+          manualBtn.textContent = `切换该方案模型为：${manualId}`;
+          manualBtn.addEventListener('click', () => {
+            setActiveStProfileModel(manualId);
+            close();
+            syncControls?.();
+            onSettingsChanged?.();
+          });
+          listWrap.appendChild(manualBtn);
+        }
+      };
+
+      const searchInp = document.createElement('input');
+      searchInp.className = 'lca-input';
+      searchInp.style.height = '32px';
+      searchInp.style.margin = '4px 0 6px';
+      searchInp.style.fontSize = '12.5px';
+      searchInp.placeholder = '筛选或输入模型 ID（仅改本方案，不改酒馆全局）...';
+      searchInp.value = modelSearchQuery;
+      searchInp.addEventListener('input', (e) => {
+        modelSearchQuery = e.target.value;
+        renderStProfList();
+      });
+
+      modelPickerRefs = { key: `stprof:${stProf.id}`, pullBtn, errSlot, listWrap, searchInp, renderList: renderStProfList };
+      updateModelPickerInPlace();
+      popoverEl.append(errSlot, searchInp, listWrap);
+
+      const sep = document.createElement('div');
+      sep.className = 'lca-popover-sep';
+      const note = document.createElement('div');
+      note.className = 'lca-ctx-note';
+      note.textContent = '酒馆穿透方案（穿透双马尾等拦截插件 · 复用酒馆已存 Key · 不改酒馆全局设置）。';
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = 'lca-popover-item';
+      const goLeft = document.createElement('span');
+      goLeft.className = 'lca-popover-item-left';
+      goLeft.append(createIcon('sliders'), document.createTextNode('前往 API 方案管理...'));
+      goBtn.appendChild(goLeft);
+      goBtn.addEventListener('click', () => {
+        close();
+        onOpenSettings?.('api');
+      });
+      popoverEl.append(sep, note, goBtn);
+
+      const initialCount = (Array.isArray(stProf.fetchedModelsCache) ? stProf.fetchedModelsCache.length : 0)
+        + (localSt.models?.length || 0);
+      if (autoFetchIfEmpty && initialCount === 0 && !fetchingModels) {
+        fetchStProfileModels();
+      }
+      return;
+    }
 
     if (!scheme.isCustom) {
       const localSt = listStChannelModels();
@@ -293,7 +466,7 @@ export function createSharedComposerPopovers({
       sep.className = 'lca-popover-sep';
       const note = document.createElement('div');
       note.className = 'lca-ctx-note';
-      note.textContent = '局部覆写仅作用于本插件，严禁修改酒馆全局配置。';
+      note.textContent = '跟随酒馆当前 API（穿透双马尾等拦截插件 · 局部覆写仅作用于本插件，不改酒馆全局配置）。';
       const goBtn = document.createElement('button');
       goBtn.type = 'button';
       goBtn.className = 'lca-popover-item';
@@ -390,6 +563,24 @@ export function createSharedComposerPopovers({
     modelPickerRefs = { key: `custom:${customProf.id}`, pullBtn, errSlot, listWrap, searchInp, renderList: renderCustomList };
     updateModelPickerInPlace();
     popoverEl.append(errSlot, searchInp, listWrap);
+
+    const customSep = document.createElement('div');
+    customSep.className = 'lca-popover-sep';
+    const customNote = document.createElement('div');
+    customNote.className = 'lca-ctx-note';
+    customNote.textContent = '自定义独立 API（独立 Key · 不穿透双马尾等拦截插件 · 静态预设破限仍生效）。';
+    const customGoBtn = document.createElement('button');
+    customGoBtn.type = 'button';
+    customGoBtn.className = 'lca-popover-item';
+    const customGoLeft = document.createElement('span');
+    customGoLeft.className = 'lca-popover-item-left';
+    customGoLeft.append(createIcon('sliders'), document.createTextNode('前往 API 方案管理...'));
+    customGoBtn.appendChild(customGoLeft);
+    customGoBtn.addEventListener('click', () => {
+      close();
+      onOpenSettings?.('api');
+    });
+    popoverEl.append(customSep, customNote, customGoBtn);
 
     const cachedInitial = Array.isArray(customProf.fetchedModelsCache) ? customProf.fetchedModelsCache : [];
     if (autoFetchIfEmpty && cachedInitial.length === 0 && !fetchingModels) {

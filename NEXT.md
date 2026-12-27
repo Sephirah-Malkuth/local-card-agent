@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收，以及手机真机首轮实测反馈（输入框深浅主题隔离、真正缩小浮窗、实时流式思考/工具流动/粘滞跟底、运行态流畅度优化与工作区切换 404 消除）专项修复均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **114 / 114（20 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收、手机真机首轮实测反馈专项修复（含全控件深浅主题隔离、缩小浮窗、实时流式思考/工具流动/粘滞跟底、子代理开关、项目安全删除与 UI 文案去内部术语），以及「三模式 API 方案（跟随酒馆当前 API / 酒馆穿透方案 / 自定义独立 API）」均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **121 / 121（21 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
 
 ---
 
@@ -11,7 +11,7 @@
 - **当前版本**：`0.4.0`（`manifest.json` 与 `shared/constants.js` 一致）
 - **作者**：`AnomTokyo`
 - **本地工作区根目录**：`/root/workspace/基于TW的酒馆内Agent写卡插件/`
-- **GitHub 公开仓库**：`https://github.com/Sephirah-Malkuth/local-card-agent`（`origin` 已绑定，`main` 分支，已同步 `5ebcf55`；**推送前先由用户确认**）
+- **GitHub 公开仓库**：`https://github.com/Sephirah-Malkuth/local-card-agent`（`origin` 已绑定，`main` 分支）
 - **本地推送说明（仅本地存在、已被 `.gitignore` 严格排除）**：`GIT_LOCAL.md`（**严禁取消忽略或提交进 Git 仓库**）
 - **开源协议**：**PolyForm Noncommercial License 1.0.0**（[LICENSE](./LICENSE) 已收录 SPDX 官方全文，与官方 `LiarMTTT/TavernWeave` 同款标准非商业开源许可）
 - **只读参考工作区**：`/root/workspace/TW写卡/`（全程严格只读，零改动）
@@ -65,7 +65,10 @@
       - 完整接入 `onReasoningDelta`（原生 `reasoning_content`/`reasoning`/`thinking`/`thought`、数组型 `content[].thought` 与 Anthropic `thinking` 块）及工具块外层 `<think>`/`<thinking>`/`<thought>` 标签提取，实时渲染可折叠思考流卡片（流式纯 `textContent` 更新零 `morphdom`）并随 `meta.reasoning` 持久化到会话历史；
       - 新增每轮轻量脉动阶段状态条（`.lca-live-status`，含 `1s` 单文本节点耗时跳动，消除假流式长等待死寂感），流式解析 `<<<LCA_TOOL_CALL>>>` 实时显示目标工具名/路径与字数增长，每步工具调用流动记录实时渲染并保留；
     - **UI 文案去内部黑话净化（`client/settings-panel.js` + `client/settings/*.js` + `client/card-library-view.js` + `client/onboarding.js` + `client/entries.js`）**：全面清理用户界面中残留的内部设计文档术语（`方案 1A`、`导出 1`/`导出 2`、`起点 1`/`起点 2`、`轨道 1`/`轨道 2`、`层级收纳`、`双导出彻底分家`、`Antigravity`/`AGY`、`安全沙箱红线`、`纯血`、`Mobile-First` 等），统一改写为自然直观的产品文案，并补充自动化防泄漏单测门禁；
-    - **移动端运行态流畅度优化、退出会话圆环归零 & 跨工作区 404 消除（`client/viewport.js` + `client/chat/message-renderer.js` + `client/context-meter.js` + `client/home-view.js` + `client/chat-view.js` + `client/storage.js` + `style.css`）**：`viewport.js` 缓存视口值并 `rAF` 合帧消除 `visualViewport.scroll` 高频回流；全屏模式移除 56px GPU 大阴影、滚动区启用 `contain: layout style`；`renderSafeMarkdownHtml` 新增 80 条 LRU 缓存与 `updateBubbleContentIncremental` 去重；`context-meter.js` 缓存 `buildBaseSystemPrompt` Token 估算，并新增 `hasActiveSession` 区分「已退出会话 / 首页」与「会话内」，退出会话回到首页时环形指示器与进度条严格归零（仅在首页输入草稿/加附件时按待发量递增，系统/预设基底仅作参考明细）；手机窄屏跳过重建不可见桌面侧栏；`storage.js` 切换 `activeWorkspaceId` 时自动清空过期 `activeSessionId` 消除 `SESSION_NOT_FOUND` 404 诊断噪音；新增 `tests/mobile-ux-and-streaming.test.mjs`（全仓 **114 / 114** 全绿）。
+    - **移动端运行态流畅度优化、退出会话圆环归零 & 跨工作区 404 消除（`client/viewport.js` + `client/chat/message-renderer.js` + `client/context-meter.js` + `client/home-view.js` + `client/chat-view.js` + `client/storage.js` + `style.css`）**：`viewport.js` 缓存视口值并 `rAF` 合帧消除 `visualViewport.scroll` 高频回流；全屏模式移除 56px GPU 大阴影、滚动区启用 `contain: layout style`；`renderSafeMarkdownHtml` 新增 80 条 LRU 缓存与 `updateBubbleContentIncremental` 去重；`context-meter.js` 缓存 `buildBaseSystemPrompt` Token 估算，并新增 `hasActiveSession` 区分「已退出会话 / 首页」与「会话内」，退出会话回到首页时环形指示器与进度条严格归零（仅在首页输入草稿/加附件时按待发量递增，系统/预设基底仅作参考明细）；手机窄屏跳过重建不可见桌面侧栏；`storage.js` 切换 `activeWorkspaceId` 时自动清空过期 `activeSessionId` 消除 `SESSION_NOT_FOUND` 404 诊断噪音；新增 `tests/mobile-ux-and-streaming.test.mjs`。
+  - ✅ **三模式 API 方案升级：新增「酒馆穿透方案」并与「跟随酒馆当前 API / 自定义独立 API」清晰区分（2026-12-28，121 / 121 全绿）**：
+    - **协议与调度核心（`shared/constants.js` + `client/st-bridge.js` + `client/storage.js` + `client/llm-dispatcher.js` + `client/agent-runner.js` + `client/diagnostics.js`）**：新增 `CHANNEL_MODES.ST_PROFILE = 'st_profile'` 与 21 项 `ST_COMPLETION_SOURCES`；扩展 `buildStGeneratePayload` / `fetchStChannelModels` / `listStChannelModels` 支持局部 `stSourceOverride` / `stModelOverride` / `stCustomUrlOverride`（严禁修改酒馆全局 `chatCompletionSettings`，跨源时不泄漏无关全局 `reverse_proxy` 或不同 `custom_url` 的自定义请求头）；`storage.js` 新增多套 `stProfiles` 增删改查/复制/模型缓存/备份导出导入（强制剥离 `apiKey`，删除时同步清理子代理悬空引用并在删空时回退 `CHANNEL_MODES.ST`）；`llm-dispatcher.js` 将 `ST_PROFILE` 路由至 `window.fetch('/api/backends/chat-completions/generate')` 并共享 ST 串行并发 1 限流器，天然穿透双马尾等请求拦截插件；`agent-runner.js` 主循环与子代理三模式（跟随/固定/模型池）完整支持 `ST_PROFILE`；`diagnostics.js` 新增脱敏 `stProfileSummary`（`customUrlOrigin` 去凭证/去查询串，零密钥）；
+    - **全链路 UI 清晰区分三种模式（`client/settings-panel.js` + `client/settings/api-pages.js` + `client/settings/presets-tw-pages.js` + `client/settings/subagent-search-page.js` + `client/settings/agent-ui-storage-pages.js` + `client/workbench.js` + `client/composer-popovers.js` + `client/onboarding.js`）**：在设置 API 页、新建/编辑酒馆穿透方案子页、顶栏方案胶囊与下拉弹层、底部模型选择器、子代理方案池、预设破限说明与首次引导第 3 步均用醒目小字/括号清晰区分三种模式——① **跟随酒馆当前 API**（穿透双马尾等拦截插件 · 自动跟随酒馆当前设置 · 免配置）、② **酒馆穿透方案**（穿透双马尾等拦截插件 · 独立保存多套酒馆来源/模型/反代 · 复用酒馆已存 Key · 不改酒馆全局设置）、③ **自定义独立 API 方案**（独立 Base URL + 浏览器本地 Key · 不穿透双马尾等拦截插件 · 静态预设破限条目仍生效）；新增 `tests/st-profile-mode.test.mjs`（全仓 **121 / 121** 全绿）。
 
 ---
 
@@ -88,10 +91,10 @@
 | :--- | :--- |
 | `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.0` + 生命周期钩子）、单例入口、Antigravity 极简浅色/深色隔离样式（`.lca-shell` 作用域、零模糊） |
 | `client/icons.js` / `client/attachment-upload.js` / `client/context-meter.js` | 统一 `1.5px` 单色细线内联 SVG 图标集、本地文本附件读取估算器与底栏环状上下文/总 Token 查看器 |
-| `shared/constants.js` | 全局配额（检查点 10、大文件 Diff 50KB/1500 行 ±5 折叠、子代理深度 1、搜索 8000 字截断）、工具开关解析 `resolveEnabledTools`、空默认推理参数工具 |
+| `shared/constants.js` | 全局配额（检查点 10、大文件 Diff 50KB/1500 行 ±5 折叠、子代理深度 1、搜索 8000 字截断）、三模式渠道常量 `CHANNEL_MODES`（`st`/`st_profile`/`custom`）与 `ST_COMPLETION_SOURCES`、工具开关解析 `resolveEnabledTools`、空默认推理参数工具 |
 | `shared/tool-protocol.js` | 防碰撞纯文本工具协议、跨 chunk `createSentinelScanner`、支持 `spawn_subagent`（含模型池提示）与按需暴露的 `web_search` |
-| `client/st-bridge.js` | ST 1.19 能力探测、预设条目读取、`buildStGeneratePayload`、只读 `readMvuVariablesSnapshot`、原地热回写免 F5 缓存刷新 `refreshStCachesAfterApply` |
-| `client/storage.js` | `extensionSettings` 非敏感偏好 + `localStorage` 本地密钥分仓（多方案 API Key + `webSearchApiKey` 强制零落盘）、子代理策略/模型池与 `workbenchViewMode` |
+| `client/st-bridge.js` | ST 1.19 能力探测、预设条目读取、`buildStGeneratePayload` / `fetchStChannelModels` / `listStChannelModels`（支持跨源局部覆写且零修改 ST 全局设置）、只读 `readMvuVariablesSnapshot`、原地热回写免 F5 缓存刷新 `refreshStCachesAfterApply` |
+| `client/storage.js` | `extensionSettings` 非敏感偏好 + `localStorage` 本地密钥分仓（多套酒馆穿透方案 `stProfiles` 零 Key + 自定义独立 API Key + `webSearchApiKey` 强制零落盘）、子代理总开关/策略/模型池与 `workbenchViewMode` |
 | `client/frontend-inspector.js` | Phase 3 零平时负载按需前端视口体检器（30 条错误环形缓冲、单次扫最近 1–3 楼布局溢出/破图/同源 iframe/异常资源，零 `MutationObserver`） |
 | `client/diagnostics.js` | 纯内存环形缓冲 + 永久脱敏 + 去内容 SSE 骨架 + 7 区块排错报告（含子代理/搜索/视图元数据脱敏摘要） |
 | `client/api-client.js` | 同源 `/api/plugins/local-card-agent/*` 全量封装（`health`/`workspaces`/`sessions`/`tools`/`web-search`/`llm`/`tw`/`cards`，含三合一导出 `downloadCardExport` 与兼容 `downloadCardSrcZip`） |
@@ -114,7 +117,7 @@
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（`bearer`/`x-api-key`/`body` 单通道鉴权、SSRF `safeFetch` 防护、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘与 `.sessions/*.archive.*.json` 归档压缩、SSRF 防护自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用（支持只读 `--check` 诊断与 `--disable`）与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` + `.github/workflows/test.yml` | **20 套 `node:test` 自动化测试（114 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、手机端输入框隔离/缩小浮窗/实时思考流/工具流动/粘滞跟底与重开保活、ST `v1.20.1` `include_reasoning`/跨源契约/`worldInfoCache` 刷新/4 空格对齐与 `z-index`/360px CSS 防护、排错诊断包全链路故障采集与永久脱敏、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
+| `tests/*.test.mjs` + `.github/workflows/test.yml` | **21 套 `node:test` 自动化测试（121 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、三模式 API（跟随酒馆 / 酒馆穿透方案 / 自定义独立 API）全链路与拦截穿透、手机端输入框隔离/缩小浮窗/实时思考流/工具流动/粘滞跟底/项目删除/子代理开关与文案净化、ST `v1.20.1` `include_reasoning`/跨源契约/`worldInfoCache` 刷新/4 空格对齐与 `z-index`/360px CSS 防护、排错诊断包全链路故障采集与永久脱敏、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
 
 ---
 

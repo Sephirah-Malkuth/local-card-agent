@@ -442,7 +442,7 @@ export function renderOnboardingView(container, {
         apiAlert.style.marginBottom = '8px';
         const apiAlertText = document.createElement('div');
         apiAlertText.style.marginBottom = '6px';
-        apiAlertText.textContent = `检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion / openai）。复用酒馆同款通道仅支持 Chat Completion，建议直接切换至自定义独立 API，或先在酒馆切回 Chat Completion。`;
+        apiAlertText.textContent = `检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion / openai）。跟随酒馆当前 API 与酒馆穿透方案均仅支持 Chat Completion，建议直接切换至自定义独立 API，或先在酒馆切回 Chat Completion。`;
         const switchCustomBtn = document.createElement('button');
         switchCustomBtn.type = 'button';
         switchCustomBtn.className = 'lca-btn is-sm is-primary';
@@ -463,15 +463,30 @@ export function renderOnboardingView(container, {
 
       const channelWrap = document.createElement('div');
       channelWrap.className = 'lca-field';
-      channelWrap.innerHTML = '<label>默认推理渠道</label>';
+      channelWrap.innerHTML = '<label>默认推理模式（3 种模式可随时在顶栏或设置切换）</label>';
+
+      const isCustomSel = settings.channel === CHANNEL_MODES.CUSTOM;
+      const isStProfileSel = settings.channel === CHANNEL_MODES.ST_PROFILE;
+      const isFollowStSel = !isCustomSel && !isStProfileSel;
 
       const stOpt = document.createElement('label');
       stOpt.className = 'lca-check-item';
       stOpt.innerHTML = `
-        <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.ST}" ${settings.channel !== CHANNEL_MODES.CUSTOM ? 'checked' : ''} />
+        <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.ST}" ${isFollowStSel ? 'checked' : ''} />
         <div class="lca-check-meta">
-          <div class="lca-check-title">复用酒馆同款 API${stChannelUnsupported ? `（当前 ${mainApi} 不兼容）` : '（推荐，默认）'}</div>
-          <div class="lca-check-preview">${stChannelUnsupported ? '需先将酒馆主 API 切至 Chat Completion (openai)，否则请选择下方自定义通道' : '直接经由浏览器同源接口复用酒馆模型、反代与已装破限插件'}</div>
+          <div class="lca-check-title">跟随酒馆当前 API${stChannelUnsupported ? `（当前 ${mainApi} 不兼容）` : '（推荐，默认 · 穿透拦截插件）'}</div>
+          <div class="lca-check-preview">${stChannelUnsupported ? '需先将酒馆主 API 切至 Chat Completion (openai)，否则请选择下方自定义独立 API' : '复用酒馆当前来源与模型 · 天然穿透双马尾等请求拦截插件 · 免配置、不碰主聊天'}</div>
+        </div>
+      `;
+
+      const stProfileOpt = document.createElement('label');
+      stProfileOpt.className = 'lca-check-item';
+      stProfileOpt.style.marginTop = '6px';
+      stProfileOpt.innerHTML = `
+        <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.ST_PROFILE}" ${isStProfileSel ? 'checked' : ''} />
+        <div class="lca-check-meta">
+          <div class="lca-check-title">酒馆穿透方案（多套独立来源/模型 · 穿透拦截插件）</div>
+          <div class="lca-check-preview">走酒馆接口，可穿透双马尾等拦截插件；复用酒馆对应来源已存 Key，不改酒馆全局设置（请在「设置 → API 与模型方案」新建方案，未建前自动跟随酒馆）</div>
         </div>
       `;
 
@@ -479,10 +494,10 @@ export function renderOnboardingView(container, {
       customOpt.className = 'lca-check-item';
       customOpt.style.marginTop = '6px';
       customOpt.innerHTML = `
-        <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.CUSTOM}" ${settings.channel === CHANNEL_MODES.CUSTOM ? 'checked' : ''} />
+        <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.CUSTOM}" ${isCustomSel ? 'checked' : ''} />
         <div class="lca-check-meta">
-          <div class="lca-check-title">自定义独立 API</div>
-          <div class="lca-check-preview">独立配置 Base URL + Key（仅存本机浏览器 localStorage，服务端零落盘）</div>
+          <div class="lca-check-title">自定义独立 API（独立 Key · 不穿透拦截插件）</div>
+          <div class="lca-check-preview">独立配置 Base URL + 浏览器本地 Key（服务端零落盘）；不穿透双马尾等拦截插件，已勾选的静态预设破限条目仍生效</div>
         </div>
       `;
 
@@ -492,9 +507,10 @@ export function renderOnboardingView(container, {
         }
       };
       stOpt.querySelector('input').addEventListener('change', onChannelChange);
+      stProfileOpt.querySelector('input').addEventListener('change', onChannelChange);
       customOpt.querySelector('input').addEventListener('change', onChannelChange);
 
-      channelWrap.append(stOpt, customOpt);
+      channelWrap.append(stOpt, stProfileOpt, customOpt);
       card.appendChild(channelWrap);
 
       const footer = document.createElement('div');

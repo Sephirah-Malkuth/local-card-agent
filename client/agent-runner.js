@@ -37,7 +37,9 @@ import {
   listPresetPromptEntries,
 } from './st-bridge.js';
 import {
+  getActiveStProfile as defaultGetActiveStProfile,
   getCustomProfileWithKey,
+  getStProfileById as defaultGetStProfileById,
   getSubagentPoolDescriptors,
   getWebSearchApiKey,
 } from './storage.js';
@@ -54,8 +56,10 @@ export function resolveSubagentTarget({
   settings,
   mainChannel,
   mainCustomProfile,
+  mainStProfile = null,
   requestedModelId = '',
   getCustomProfileFn = getCustomProfileWithKey,
+  getStProfileFn = defaultGetStProfileById,
 }) {
   const sub = settings?.subagent || { mode: SUBAGENT_MODES.FOLLOW_MAIN, fixedProfileId: 'st', pool: [] };
   const resolveById = (profileId) => {
@@ -63,9 +67,21 @@ export function resolveSubagentTarget({
       return {
         channel: CHANNEL_MODES.ST,
         profile: null,
+        stProfile: null,
         stParams: settings?.stParams,
         stModelOverride: settings?.stModelOverride || '',
-        label: settings?.stModelOverride ? `酒馆通道 (${settings.stModelOverride})` : '酒馆同款 (ST)',
+        label: settings?.stModelOverride ? `跟随酒馆 (${settings.stModelOverride})` : '跟随酒馆 (ST)',
+      };
+    }
+    const stProf = getStProfileFn?.(profileId);
+    if (stProf && stProf.source) {
+      return {
+        channel: CHANNEL_MODES.ST_PROFILE,
+        profile: null,
+        stProfile: stProf,
+        stParams: null,
+        stModelOverride: '',
+        label: `${stProf.name} [酒馆穿透:${stProf.source}] (${stProf.model || stProf.source})`,
       };
     }
     const prof = getCustomProfileFn(profileId);
@@ -75,7 +91,9 @@ export function resolveSubagentTarget({
     return {
       channel: CHANNEL_MODES.CUSTOM,
       profile: prof,
+      stProfile: null,
       stParams: null,
+      stModelOverride: '',
       label: `${prof.name} (${prof.model})`,
     };
   };
@@ -98,6 +116,24 @@ export function resolveSubagentTarget({
       }
       for (const item of sub.pool) {
         if (!item?.profileId || item.profileId === 'st') continue;
+        const stProf = getStProfileFn?.(item.profileId);
+        if (
+          stProf
+          && stProf.source
+          && (
+            (stProf.model && stProf.model.toLowerCase() === reqLower)
+            || stProf.name.toLowerCase() === reqLower
+          )
+        ) {
+          return {
+            channel: CHANNEL_MODES.ST_PROFILE,
+            profile: null,
+            stProfile: stProf,
+            stParams: null,
+            stModelOverride: '',
+            label: `${stProf.name} [酒馆穿透:${stProf.source}] (${stProf.model || stProf.source})`,
+          };
+        }
         const prof = getCustomProfileFn(item.profileId);
         if (
           prof
@@ -108,7 +144,9 @@ export function resolveSubagentTarget({
           return {
             channel: CHANNEL_MODES.CUSTOM,
             profile: prof,
+            stProfile: null,
             stParams: null,
+            stModelOverride: '',
             label: `${prof.name} (${prof.model})`,
           };
         }
@@ -123,9 +161,21 @@ export function resolveSubagentTarget({
     }
   }
 
+  if (mainChannel === CHANNEL_MODES.ST_PROFILE && mainStProfile) {
+    return {
+      channel: CHANNEL_MODES.ST_PROFILE,
+      profile: null,
+      stProfile: mainStProfile,
+      stParams: null,
+      stModelOverride: '',
+      label: `${mainStProfile.name} [酒馆穿透:${mainStProfile.source}] (${mainStProfile.model || mainStProfile.source})`,
+    };
+  }
+
   return {
     channel: mainChannel,
     profile: mainCustomProfile,
+    stProfile: null,
     stParams: mainChannel === CHANNEL_MODES.ST ? settings?.stParams : null,
     stModelOverride: mainChannel === CHANNEL_MODES.ST ? (settings?.stModelOverride || '') : '',
     label: mainChannel === CHANNEL_MODES.CUSTOM
@@ -147,7 +197,9 @@ export function createAgentRunner({
   llmDispatcher,
   getSettings,
   getActiveCustomProfile,
+  getActiveStProfile = defaultGetActiveStProfile,
   getCustomProfileById = getCustomProfileWithKey,
+  getStProfileById = defaultGetStProfileById,
   getWebSearchApiKeyFn = getWebSearchApiKey,
   getHealthSnapshot,
   frontendInspector = null,
@@ -189,6 +241,7 @@ export function createAgentRunner({
     settings,
     mainChannel,
     mainCustomProfile,
+    mainStProfile = null,
     twInstalled,
     depth,
     parentSignal,
@@ -207,8 +260,10 @@ export function createAgentRunner({
       settings,
       mainChannel,
       mainCustomProfile,
+      mainStProfile,
       requestedModelId,
       getCustomProfileFn: getCustomProfileById,
+      getStProfileFn: getStProfileById,
     });
 
     const childController = new AbortController();
@@ -248,6 +303,7 @@ export function createAgentRunner({
         const completion = await llmDispatcher.runCompletion({
           channel: target.channel,
           profile: target.profile,
+          stProfile: target.stProfile || null,
           stParams: target.stParams,
           stModelOverride: target.stModelOverride || '',
           messages: assembled,
@@ -283,6 +339,7 @@ export function createAgentRunner({
               settings,
               mainChannel: target.channel,
               mainCustomProfile: target.profile,
+              mainStProfile: target.stProfile || null,
               twInstalled,
               depth: childDepth,
               permissionMode: settings.permissionMode,
@@ -340,6 +397,7 @@ export function createAgentRunner({
     settings,
     mainChannel,
     mainCustomProfile,
+    mainStProfile = null,
     twInstalled,
     depth = 0,
     permissionMode,
@@ -518,6 +576,7 @@ export function createAgentRunner({
           settings,
           mainChannel,
           mainCustomProfile,
+          mainStProfile,
           twInstalled,
           depth,
           parentSignal: signal,
@@ -650,8 +709,17 @@ export function createAgentRunner({
       DEFAULT_LIMITS.MIN_AGENT_STEPS,
       Math.min(DEFAULT_LIMITS.MAX_ALLOWED_AGENT_STEPS, Number(settings.maxSteps) || DEFAULT_LIMITS.MAX_AGENT_STEPS),
     );
-    const channel = settings.channel === CHANNEL_MODES.CUSTOM ? CHANNEL_MODES.CUSTOM : CHANNEL_MODES.ST;
+    let channel = CHANNEL_MODES.ST;
+    if (settings.channel === CHANNEL_MODES.CUSTOM) {
+      channel = CHANNEL_MODES.CUSTOM;
+    } else if (settings.channel === CHANNEL_MODES.ST_PROFILE) {
+      channel = CHANNEL_MODES.ST_PROFILE;
+    }
     const customProfile = channel === CHANNEL_MODES.CUSTOM ? getActiveCustomProfile() : null;
+    let stProfile = channel === CHANNEL_MODES.ST_PROFILE ? getActiveStProfile() : null;
+    if (channel === CHANNEL_MODES.ST_PROFILE && !stProfile) {
+      channel = CHANNEL_MODES.ST;
+    }
     const health = getHealthSnapshot?.() || null;
     const twInstalled = Boolean(health?.twWorkspace?.installed);
     const subagentPool = getSubagentPoolDescriptors(settings);
@@ -736,7 +804,9 @@ export function createAgentRunner({
 
     const activeModelForUsage = channel === CHANNEL_MODES.CUSTOM
       ? (customProfile?.model || '')
-      : (settings.stModelOverride || getActiveStModelName() || '');
+      : (channel === CHANNEL_MODES.ST_PROFILE
+        ? (stProfile?.model || stProfile?.source || '')
+        : (settings.stModelOverride || getActiveStModelName() || ''));
 
     const recordCompletionUsage = (usage, nextMessageCount) => {
       if (!usage) return;
@@ -798,6 +868,7 @@ export function createAgentRunner({
           const summaryResp = await llmDispatcher.runCompletion({
             channel,
             profile: customProfile,
+            stProfile,
             stParams: liveSettings.stParams,
             stModelOverride: liveSettings.stModelOverride || '',
             messages: compactMsgs,
@@ -977,6 +1048,7 @@ export function createAgentRunner({
           completion = await llmDispatcher.runCompletion({
             channel,
             profile: customProfile,
+            stProfile,
             stParams: liveSettings.stParams,
             stModelOverride: liveSettings.stModelOverride || '',
             messages,
@@ -1008,6 +1080,7 @@ export function createAgentRunner({
               completion = await llmDispatcher.runCompletion({
                 channel,
                 profile: customProfile,
+                stProfile,
                 stParams: liveSettings.stParams,
                 stModelOverride: liveSettings.stModelOverride || '',
                 messages,
@@ -1124,6 +1197,7 @@ export function createAgentRunner({
               settings,
               mainChannel: channel,
               mainCustomProfile: customProfile,
+              mainStProfile: stProfile,
               twInstalled,
               depth: 0,
               permissionMode: settings.permissionMode,

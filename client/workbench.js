@@ -24,6 +24,7 @@ import { getMainApi } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
   getActiveCustomProfile,
+  getActiveStProfile,
   getSettings,
   updateSettings,
 } from './storage.js';
@@ -84,6 +85,7 @@ export function createWorkbench() {
     llmDispatcher,
     getSettings,
     getActiveCustomProfile,
+    getActiveStProfile,
     getHealthSnapshot: () => health,
     frontendInspector,
     diagnostics,
@@ -288,18 +290,25 @@ export function createWorkbench() {
       warn.className = 'lca-callout is-warn';
       warn.style.margin = '4px 6px 6px';
       warn.style.fontSize = '12px';
-      warn.textContent = `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），酒馆通道不可用，请选下方自定义方案或点管理去配置。`;
+      warn.textContent = `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），跟随酒馆与酒馆穿透方案均不可用，请选下方自定义独立方案或点管理去配置。`;
       envPopover.appendChild(warn);
     }
+
+    const stProfiles = Array.isArray(settings.stProfiles) ? settings.stProfiles : [];
+    const customProfiles = Array.isArray(settings.customProfiles) ? settings.customProfiles : [];
+    const isStProfileMode = settings.channel === CHANNEL_MODES.ST_PROFILE && stProfiles.length > 0;
+    const isFollowStMode = settings.channel !== CHANNEL_MODES.CUSTOM && !isStProfileMode;
+    const activeStProfId = isStProfileMode ? (getActiveStProfile()?.id || '') : '';
+    const activeCustomProfId = settings.channel === CHANNEL_MODES.CUSTOM ? (getActiveCustomProfile()?.id || '') : '';
 
     const schemes = [
       {
         id: 'st',
-        name: stMainApiUnsupported ? `酒馆通道（${mainApi} 不兼容）` : '酒馆通道',
+        name: stMainApiUnsupported ? `跟随酒馆当前 API（${mainApi} 不兼容）` : '跟随酒馆当前 API',
         sub: stMainApiUnsupported
           ? '需要酒馆主 API 为 Chat Completion (openai)'
-          : '复用 SillyTavern Chat Completion',
-        active: settings.channel !== CHANNEL_MODES.CUSTOM,
+          : '复用酒馆当前设置 · 穿透双马尾等拦截插件',
+        active: isFollowStMode,
         onSelect: () => {
           updateSettings({ channel: CHANNEL_MODES.ST });
           closeEnvPopover();
@@ -307,11 +316,23 @@ export function createWorkbench() {
           activeViewInstance?.refresh?.({ schemeOnly: true });
         },
       },
-      ...(settings.customProfiles || []).map((prof) => ({
+      ...stProfiles.map((sp) => ({
+        id: sp.id,
+        name: sp.name || '酒馆穿透方案',
+        sub: `酒馆穿透 (${sp.source} · ${sp.model || '默认'}) · 穿透拦截插件`,
+        active: isStProfileMode && activeStProfId === sp.id,
+        onSelect: () => {
+          updateSettings({ channel: CHANNEL_MODES.ST_PROFILE, activeStProfileId: sp.id });
+          closeEnvPopover();
+          refreshHeaderMeta();
+          activeViewInstance?.refresh?.({ schemeOnly: true });
+        },
+      })),
+      ...customProfiles.map((prof) => ({
         id: prof.id,
         name: prof.name || '自定义方案',
-        sub: prof.model || prof.baseUrl || '未填模型',
-        active: settings.channel === CHANNEL_MODES.CUSTOM && settings.activeCustomProfileId === prof.id,
+        sub: `自定义独立 (${prof.model || prof.baseUrl || '未填模型'}) · 不穿透拦截插件`,
+        active: settings.channel === CHANNEL_MODES.CUSTOM && activeCustomProfId === prof.id,
         onSelect: () => {
           updateSettings({ channel: CHANNEL_MODES.CUSTOM, activeCustomProfileId: prof.id });
           closeEnvPopover();
@@ -520,7 +541,14 @@ export function createWorkbench() {
     const scheme = getActiveApiSchemeSummary();
     const winMode = WINDOW_LABELS[settings.windowMode] ? settings.windowMode : WINDOW_MODES.FULLSCREEN;
     const winLabel = WINDOW_LABELS[winMode];
-    envPillText.textContent = scheme.isCustom ? scheme.name : '酒馆通道';
+    envPillText.textContent = scheme.isCustom
+      ? scheme.name
+      : (scheme.isStProfile ? scheme.name : '跟随酒馆');
+    envPillBtn.title = scheme.isCustom
+      ? `当前：自定义独立 API · ${scheme.name}（不穿透拦截插件 · 点击切换方案）`
+      : (scheme.isStProfile
+        ? `当前：酒馆穿透方案 · ${scheme.name}（穿透双马尾等拦截插件 · 点击切换方案）`
+        : '当前：跟随酒馆当前 API（穿透双马尾等拦截插件 · 点击切换方案）');
     modeBtn.innerHTML = WINDOW_ICONS[winMode] || ICON_MARKUP.windowMode;
     modeBtn.title = `当前窗口形态：${winLabel}（点击切换全屏 / 抽屉 / 浮窗）`;
     modeBtn.setAttribute('aria-label', `切换窗口形态（当前：${winLabel}）`);

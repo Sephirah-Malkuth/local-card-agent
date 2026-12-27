@@ -184,8 +184,33 @@ export const SUBAGENT_MODES = Object.freeze({
 
 export const CHANNEL_MODES = Object.freeze({
   ST: 'st',
+  ST_PROFILE: 'st_profile',
   CUSTOM: 'custom',
 });
+
+export const ST_COMPLETION_SOURCES = Object.freeze([
+  { value: 'custom', label: 'Custom (OpenAI 兼容反代 / 中转站)' },
+  { value: 'openai', label: 'OpenAI' },
+  { value: 'claude', label: 'Claude (Anthropic)' },
+  { value: 'makersuite', label: 'Google AI Studio (MakerSuite)' },
+  { value: 'vertexai', label: 'Google Vertex AI' },
+  { value: 'openrouter', label: 'OpenRouter' },
+  { value: 'deepseek', label: 'DeepSeek' },
+  { value: 'xai', label: 'xAI (Grok)' },
+  { value: 'moonshot', label: 'Moonshot (Kimi)' },
+  { value: 'zai', label: 'Z.AI / 智谱' },
+  { value: 'siliconflow', label: 'SiliconFlow (硅基流动)' },
+  { value: 'groq', label: 'Groq' },
+  { value: 'mistralai', label: 'Mistral AI' },
+  { value: 'cohere', label: 'Cohere' },
+  { value: 'perplexity', label: 'Perplexity' },
+  { value: 'ai21', label: 'AI21' },
+  { value: 'aimlapi', label: 'AIML API' },
+  { value: 'fireworks', label: 'Fireworks' },
+  { value: 'cometapi', label: 'CometAPI' },
+  { value: 'pollinations', label: 'Pollinations' },
+  { value: 'azure_openai', label: 'Azure OpenAI' },
+]);
 
 export const WEB_SEARCH_AUTH_MODES = Object.freeze({
   BEARER: 'bearer',

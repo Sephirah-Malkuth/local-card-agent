@@ -91,10 +91,14 @@ export function renderSubagentAndSearchSubPage(scroll, settings, ctx) {
   }
 
   const allSchemes = [
-    { id: 'st', label: '内置 · 复用酒馆同款 API' },
+    { id: 'st', label: '跟随酒馆当前 API（穿透拦截插件）' },
+    ...(settings.stProfiles || []).map((p) => ({
+      id: p.id,
+      label: `酒馆穿透 · ${p.name} (${p.source} / ${p.model || '默认'} · 穿透拦截)`,
+    })),
     ...(settings.customProfiles || []).map((p) => ({
       id: p.id,
-      label: `自定义 · ${p.name} (${p.model || '未填模型'})`,
+      label: `自定义独立 · ${p.name} (${p.model || '未填模型'} · 不穿透拦截)`,
     })),
   ];
 

@@ -491,6 +491,7 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
   async function runCompletion({
     channel = CHANNEL_MODES.ST,
     profile = null,
+    stProfile = null,
     stParams = null,
     stModelOverride = '',
     messages = [],
@@ -549,9 +550,33 @@ export function createLlmDispatcher({ fetchImpl, customConcurrency, diagnostics 
             body: JSON.stringify(customBody),
             signal: internalController.signal,
           });
+        } else if (channel === CHANNEL_MODES.ST_PROFILE) {
+          if (!stProfile || !stProfile.source) {
+            throw new Error('请先在设置面板中配置并启用至少一个「酒馆穿透方案」，或切回「跟随酒馆当前 API」。');
+          }
+          // ST passthrough profile: still dispatches through window.fetch('/api/backends/chat-completions/generate')
+          // so browser-level jailbreak/interception extensions naturally intercept it while reusing ST's stored keys.
+          const stOverrides = {
+            ...(stProfile.params && typeof stProfile.params === 'object' ? stProfile.params : {}),
+            stSourceOverride: stProfile.source,
+            ...(stProfile.model ? { stModelOverride: stProfile.model } : {}),
+            ...(stProfile.customUrl ? { stCustomUrlOverride: stProfile.customUrl } : {}),
+          };
+          requestedReasoningEffort = pickExplicitLlmParams(stOverrides).reasoningEffort || '';
+          const payload = buildStGeneratePayload(messages, stOverrides);
+          requestedModel = String(payload.model || stProfile.model || stProfile.source || '');
+          requestedIncludeReasoning = typeof payload.include_reasoning === 'boolean'
+            ? payload.include_reasoning
+            : undefined;
+          response = await doFetch(endpoint, {
+            method: 'POST',
+            headers: getRequestHeadersSafe(),
+            body: JSON.stringify(payload),
+            signal: internalController.signal,
+          });
         } else {
-          // ST-compatible channel: strictly NO dryRun, NO type:'quiet', NO body.tools,
-          // and NO default inference overrides unless explicitly set by user.
+          // ST-compatible channel (follow ST active settings): strictly NO dryRun, NO type:'quiet',
+          // NO body.tools, and NO default inference overrides unless explicitly set by user.
           const stOverrides = {
             ...(stParams || {}),
             ...(stModelOverride ? { stModelOverride } : {}),

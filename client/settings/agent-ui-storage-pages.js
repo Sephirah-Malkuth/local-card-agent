@@ -174,7 +174,7 @@ export function renderAgentSubPage(scroll, settings, ctx) {
         Math.min(DEFAULT_LIMITS.CUSTOM_CHANNEL_MAX_CONCURRENCY, Number(e.target.value) || DEFAULT_LIMITS.CUSTOM_CHANNEL_CONCURRENCY),
       );
       updateSettings({ customConcurrency: clamped });
-      notifyChange(`自定义独立 API 并发上限已设为 ${clamped}（酒馆同款通道固定串行 1 防撞限流）。`);
+      notifyChange(`自定义独立 API 并发上限已设为 ${clamped}（跟随酒馆 / 酒馆穿透方案均固定串行 1 防撞限流）。`);
     },
   });
 
