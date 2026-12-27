@@ -1,7 +1,7 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷，以及下一阶段修正修复与优化实施（Batch 1 ～ Batch 5：SSRF 防护与 `web_search` 单通道鉴权、PNG `zTXt`/压缩 `iTXt` 流式异步限长解压、ST 世界书 0–7 权威枚举无损双向映射、动态 System Token 估算、只读沙盒 Worker `test_regex`、双层长会话上下文自动折叠与 `.sessions/` 归档压缩、自定义写卡附加指令与原创轻量 CCV3 兜底清单、4 环境引导与 `--check` 只读自检、`extensionPrompts` 死代码清理，以及三大单体文件模块化拆分）均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **84 / 84（16 套测试套件）全部通过**（当前 `manifest.json` 版本暂维持 `0.4.0`，待用户确认后再升级版本号并推送远程）。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包，以及「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出定向功能优化均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **97 / 97（18 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
 
 ---
 
@@ -15,7 +15,7 @@
 - **本地推送说明（仅本地存在、已被 `.gitignore` 严格排除）**：`GIT_LOCAL.md`（**严禁取消忽略或提交进 Git 仓库**）
 - **开源协议**：**PolyForm Noncommercial License 1.0.0**（[LICENSE](./LICENSE) 已收录 SPDX 官方全文，与官方 `LiarMTTT/TavernWeave` 同款标准非商业开源许可）
 - **只读参考工作区**：`/root/workspace/TW写卡/`（全程严格只读，零改动）
-- **当前代码端交付总览（2026-12-26）**：
+- **当前代码端交付总览（截至 2026-12-27）**：
   - ✅ **Phase 1**：0 状态 ST 1.19+ UI 壳 + 纯 ESM `Server Plugin` + 兼容态主管道 + 防碰撞哨兵截停文本工具协议 + 永久脱敏诊断报告 + 防误伤卸载工具；
   - ✅ **Phase 1.5**：AGY 默认首页 + 可折叠跨工作区会话管理 + 分级/三级菜单设置 + 多方案 API / `/llm/models` 拉取模型 / 6 项空默认可调推理参数 + 常驻滚动防回顶 + 预设全选/全不选 + 兼容态破限穿透手机真机实测通过；
   - ✅ **Phase 2**：纯 JS 异步 `.tar.gz` 官方 TW 拉取器（零 npm、零 `git`/`tar`、零同步压缩，支持 PAX 长路径）+ 纯异步 Node.js PNG `chara`/`ccv3` 读写与结构校验兜底（解决 Termux 无 `python3`）+ 卡库双起点（已有卡入库永久只读原卡备份并自动合并外部绑定世界书 / 从零新建 CCV3 空白卡）+ 单卡 ≤10 个滚动检查点与时光倒流 + 懒加载红绿 Diff（>50KB/1500 行自动 ±5 行上下文折叠）+ HTTP 409 冲突三选一与原地热回写免 F5；
@@ -37,6 +37,19 @@
     - **Batch 3（P1 核心 Agent 能力补齐）**：① `context-meter.js` 移除写死的 `1250`，改为基于 `buildBaseSystemPrompt` 实时动态估算 System Prompt Token；② 新增只读沙盒工具 `test_regex`（`client/regex-tester.js`，一次性 Blob Web Worker + 1000ms 硬超时强杀 + `AbortSignal` 级联中止 + 零宽死循环防护 + CSP 禁用 Worker 时严禁回退主线程，`read_only` 模式亦可用）；③ 新增双层长会话上下文自动折叠与压缩（`client/context-compactor.js` + `POST /sessions/:sessionId/archive`：72% 触发零 Token 非破坏性只读输出折叠；85% 或上游报上下文超长时自动归档至 `.sessions/<sid>.archive.<ts>.json` 并生成 LLM/零 Token 确定性兜底摘要，`deleteSession` 同步清理归档且列表自动过滤 `.archive.` 文件）；
     - **Batch 4（P2 体验打磨与死代码清理）**：① 新增自定义写卡附加指令（上限 8000 字，诊断报告严禁泄露正文）与 100% 原创轻量 CCV3 兜底清单（安装官方 TW 后自动退让，收纳于设置二级子页折叠区，引导第 2 步拉取失败提供一键启用）；② 引导页步骤 1 升级为 4 环境标签（Termux / Windows PowerShell / Linux-macOS / Docker）+ 分步状态诊断卡片，`scripts/enable-server-plugin.mjs` 新增只读 `--check` 参数；③ 彻底清理未使用的 `extensionPrompts` / `listExtensionPrompts` / `selectedExtensionPromptKeys` 死代码（保留 `probeStCapabilities().hasExtensionPrompts` 探针与老配置文件导入静默兼容）；
     - **Batch 5（P3 单体大文件模块化拆分）**：逐个拆分 `server/card-library.mjs`（→ `server/card-library/{worldbook-codec,src-codec,diff-engine,st-sync}.mjs`）、`client/chat-view.js`（→ `client/chat/{message-renderer,at-popovers}.js`）、`client/settings-panel.js`（→ `client/settings/{dom-helpers,api-pages,presets-tw-pages,subagent-search-page,agent-ui-storage-pages}.js`），原文件完整保留全部具名导出与零重建保焦/浮层互斥行为。
+  - ✅ **Batch 6（审计加固与轻量化迭代包，2026-12-27，93 / 93 全绿）**：
+    - **P0 性能缓存与归档过滤**：`server/png-card.mjs` 新增纯异步 `readCardMetadataFromPngFile`（`fs.open` 跳过 `IDAT` 多兆像素块直读 `chara`/`ccv3`）；`server/card-library/st-sync.mjs` 为 `listStCharacters` 建立 `(mtimeMs, size)` 轻量元数据缓存与单次 `worldsDir` 批量检测，`client/card-library-view.js` 切到「酒馆卡入库」页签才懒拉取；修复 `server/routes/workspaces.mjs` 漏过滤 `.archive.` 导致活跃会话数虚增，并为 `server/session-store.mjs` 会话摘要读取加上 `(mtimeMs, size)` 缓存与变更自动失效；
+    - **P0 长循环可重复压缩**：将 `client/agent-runner.js` 单次锁定 `compactedThisRun` 升级为带 `CONTEXT_COMPACT_COOLDOWN_STEPS`（3 步）冷却的可重复压缩与按步隔离的上游溢出兜底；修复 `client/context-compactor.js` `selectCompactionSplit` 在“单条用户输入 + 多步工具调用”长链下的死区（保留用户核心目标并归档早期成对工具调用）；
+    - **P1 引导与 CI**：`client/st-bridge.js` 为非 `openai` 主 API 标记结构化错误码 `ST_MAIN_API_UNSUPPORTED`，在 `onboarding.js` 第 3 步、`workbench.js` 顶栏弹层与 `chat-view.js` 报错条提供前置警示与一键跳转自定义 API；新增零依赖 `.github/workflows/test.yml`（Node 20/22 自动运行 `node --test tests/*.test.mjs`）；
+    - **零 Token 静态预检 + 世界书触发模拟**：新建 `server/card-library/card-linter.mjs`，内置 manifest 断链文件硬拦截（根治 `src-codec` 缺文件静默清空写回风险）、局部正则语法编译检查、`<script>`/`<style>` 未闭合阻断、世界书单字/未拆分逗号串误触发词、损坏宏与白名单块标签提示，外加 0 Token 世界书触发模拟（`POST /cards/:ws/simulate-worldbook`）与「一键带问题交 Agent 修复」闭环；
+    - **Diff 单文件撤销 + 纯 Node `.zip` 重卡逃生舱**：新增 `POST /cards/:ws/diff/revert-file`（支持单文件回退至 `.baseline/`、删新增文件、清待应用自定义封面）与 `server/card-library/zip-exporter.mjs`（`GET /cards/:ws/export-zip`，纯异步 `deflateRaw` + `crc32` + UTF-8 文件名，严格仅含 `src/` 零 `.sessions`/`.backups`/`.checkpoints` 泄漏），卡库新增导出与「复制脱敏路径」按钮（随后在下方三合一导出中升级收拢为「导出 ▾」）；
+    - **协议宽容解析 + 单点快修 + 去重瘦身**：`shared/tool-protocol.js` 支持剥离外层 Markdown 围栏、兼容全角冒号、支持防碰撞自定义 EOF 后缀（如 `<<<LCA_ARG:content:EOF1>>>`）并坚持拒收截断块；新增 `GET /cards/:ws/quick-targets` 与「单点快修（开场白 / 世界书 / 正则）」+ IDE「AI 快修」按钮（附带全文跳过全库扫描 1 轮直达修改）；新建共享模块 `client/composer-popovers.js` 消除 `home-view.js` 与 `chat/at-popovers.js` 约 500 行重复代码；顺带修复 `client/chat-view.js` 调用异步 `createChatChangeSummaryCard` 漏加 `await` 的真实缺陷。
+  - ✅ **定向功能优化 · 三合一导出「导出 ▾（PNG / JSON / 源码 ZIP）」（2026-12-27，97 / 97 全绿）**：
+    - **后端统一只读导出引擎（`server/card-library/card-exporter.mjs` + `zip-exporter.mjs` + `routes/cards.mjs`）**：新增统一路由 `GET /cards/:workspaceId/export?format=png|json|zip`（非法 `format` 返回 `400 INVALID_EXPORT_FORMAT`），完整保留旧路由 `GET /cards/:workspaceId/export-zip` 与 `exportWorkspaceSrcZip`/`buildZipBufferAsync` 具名导出向后兼容；全程严格只读无副作用（零创建目录、零修改酒馆 `characters/`/`worlds/`、工作区 `src/`、`.baseline/`、`.meta.json` 与检查点），零隐私泄漏（严禁包含 `.sessions/`、`.backups/`、`.checkpoints/`、`.baseline/`、`.meta.json` 或密钥）；
+      - `format=png`：导出前运行 `lintWorkspaceManifestLinks` + `compileSrcToCard` + `lintCompiledCard`，仅阻断错误返回 `400 CARD_VALIDATION_FAILED`，仅有警告正常放行并仅通过响应头 `X-LCA-Lint-Warnings` 回传纯数字计数；按 `.backups/custom-cover.png` → 绑定酒馆原卡最新 PNG → `.backups/original.png` → `.backups/cover.png` → `createMinimalPngBuffer()` 严格只读优先级解析封面，双写 `chara`（V2）+ `ccv3`（V3）块无损打包完整世界书（0–7 映射）、`regex_scripts`、`tavern_helper` 与 `residual`；
+      - `format=json`：同校验策略输出 V2/V3 双兼容标准 JSON（不含封面像素）；
+      - `format=zip`：允许半成品（即使存在校验错误或缺少 `card.json`）随时导出纯 `src/` 目录树逃生交接至电脑端 IDE / Vibe Coding；
+    - **前端 API 与「导出 ▾」收拢下拉菜单（`client/api-client.js` + `client/export-menu.js` + `card-library-view.js` + `diff-view.js` + `ide-view.js` + `workbench.js` + `style.css`）**：新增 `downloadCardExport(workspaceId, format)`（保留 `downloadCardSrcZip` 兼容封装），将卡库与 Diff 页独立的「导出源码 ZIP」收拢为紧凑的 **「导出 ▾」** 下拉浮层（固定 3 项清晰区分「PNG 成品卡 / JSON 成品卡 / 源码 ZIP 开发源码」），完整接入同屏及跨视图浮层互斥、点击外部与 `Escape` 关闭、下载期按钮防连点禁用、不重置 `.lca-scroll` 滚动位置、成品导出含 warning 温和提示与 360px 窄屏/深浅双主题 `.lca-shell` 样式隔离，并保留卡库「复制路径」按钮；新增 `tests/tri-format-card-export.test.mjs` 全链路验收测试。
 
 ---
 
@@ -44,7 +57,7 @@
 
 1. **绝不触碰 `.dsh-go/` 与 `GIT_LOCAL.md`**（二者继续保持 `.gitignore` 严格排除，零改动、零引用）。
 2. **绝不调用 ST 主聊天 `Generate()` / `generateQuietPrompt()` / `generateRaw()` / `saveChat()` / `substituteParams()`**；发 `/api/backends/chat-completions/generate` 绝不传 `dryRun: true` / `type: 'quiet'` / `body.tools` / `response_format`。
-3. **后端 `server/` 零同步阻塞 I/O**：全仓库 `server/` 严格采用 `node:fs/promises`、流式异步 `zlib.createGunzip`、异步 `zlib.deflate` 与异步 `execFile`（零 `*Sync` 调用），严禁开放通用 Shell（`bash`）。
+3. **后端 `server/` 零同步阻塞 I/O**：全仓库 `server/` 严格采用 `node:fs/promises`、流式异步 `zlib.createGunzip`/`zlib.createInflate`、异步 `zlib.deflate`/`zlib.deflateRaw` 与异步 `execFile`（零 `*Sync` 调用），严禁开放通用 Shell（`bash`）。
 4. **API Key（自定义模型 + 可选联网搜索）严格仅存浏览器 `localStorage`**：服务端 `extensionSettings` 强制剥离任何 `apiKey` 字段，后端代理仅单次请求内存透传、用完即弃、错误脱敏、零落盘、零日志。
 5. **联网搜索默认关闭**：`webSearch.enabled === false` 时绝不向 Agent 协议暴露 `web_search`（彻底零搜索出网）。
 6. **方案 1A 存储锁定 & 双导出彻底分家**：前端不开放任意服务器路径选择；排错诊断报告永久强制脱敏（无“含密钥”选项）。
@@ -65,13 +78,13 @@
 | `client/storage.js` | `extensionSettings` 非敏感偏好 + `localStorage` 本地密钥分仓（多方案 API Key + `webSearchApiKey` 强制零落盘）、子代理策略/模型池与 `workbenchViewMode` |
 | `client/frontend-inspector.js` | Phase 3 零平时负载按需前端视口体检器（30 条错误环形缓冲、单次扫最近 1–3 楼布局溢出/破图/同源 iframe/异常资源，零 `MutationObserver`） |
 | `client/diagnostics.js` | 纯内存环形缓冲 + 永久脱敏 + 去内容 SSE 骨架 + 7 区块排错报告（含子代理/搜索/视图元数据脱敏摘要） |
-| `client/api-client.js` | 同源 `/api/plugins/local-card-agent/*` 全量封装（`health`/`workspaces`/`sessions`/`tools`/`web-search`/`llm`/`tw`/`cards`） |
+| `client/api-client.js` | 同源 `/api/plugins/local-card-agent/*` 全量封装（`health`/`workspaces`/`sessions`/`tools`/`web-search`/`llm`/`tw`/`cards`，含三合一导出 `downloadCardExport` 与兼容 `downloadCardSrcZip`） |
 | `client/prompt-assembler.js` | 干净写卡消息体拼装（前/后/深度 `injection_depth` & `injection_order`、子代理系统角色、5 类 `@` 只读引用块格式化） |
 | `client/llm-dispatcher.js` | ST 兼容态 `window.fetch` SSE + 自定义独立 API 代理统一调度器（主/子代理共享串行 1 / 并发 2–3 限流器） |
 | `client/agent-runner.js` / `client/regex-tester.js` / `client/context-compactor.js` | 多轮工具循环、2 次格式自愈、每步落盘、严格模式确认、单层子代理 `spawn_subagent`、按需 `web_search`、只读沙盒 Worker 正则测试 `test_regex`（1000ms 硬超时/禁回退主线程）与双层长会话上下文自动折叠/归档压缩 |
-| `client/diff-view.js` | 改动汇总折叠卡片、单文件懒加载红绿 Diff（大文件 ±5 行折叠横幅）、409 冲突三选一弹窗、原地热回写流与检查点时光机面板 |
-| `client/card-library-view.js` | Phase 2 完整卡库（起点 1：选酒馆已有卡入库含原卡永久备份与外部世界书合并；起点 2：从零新建 CCV3 空白卡；隔离工作区快捷进对话/Diff/IDE） |
-| `client/chat-view.js` + `client/chat/*` | 极简纯对话视图顶层协调、常驻输入盒与流式 rAF 节流 + 模块化 `message-renderer.js`（安全 Markdown/步骤条/严格确认弹窗）与 `at-popovers.js`（`@` 5 项菜单/附件/模型/思考/上下文/权限浮层） |
+| `client/diff-view.js` / `client/export-menu.js` | 改动汇总折叠卡片、单文件懒加载红绿 Diff（大文件 ±5 行折叠横幅、单文件撤销）、409 冲突三选一弹窗、原地热回写流、检查点时光机面板，以及共享三合一「导出 ▾（PNG / JSON / 源码 ZIP）」下拉菜单控制器 |
+| `client/card-library-view.js` | Phase 2 完整卡库（起点 1：选酒馆已有卡入库含原卡永久备份与外部世界书合并；起点 2：从零新建 CCV3 空白卡；隔离工作区快捷进对话/Diff/IDE/三合一「导出 ▾」/复制脱敏路径） |
+| `client/chat-view.js` + `client/chat/*` + `client/composer-popovers.js` | 极简纯对话视图顶层协调、常驻输入盒与流式 rAF 节流 + 模块化 `message-renderer.js` / `at-popovers.js`（含语义化「单点快修」与 `@` 5 项菜单）+ 首页/对话共享底栏弹层 `composer-popovers.js` |
 | `client/ide-view.js` | Phase 4 IDE 双视图（手机顶部标签 `对话 \| 文件 \| Diff \| 检查点` 保持对话常驻；宽屏经典三栏：源码/TW只读文件树 + 编辑器/Diff/检查点时光机 + 实时对话） |
 | `client/home-view.js` | Antigravity 极简首页（无框细线入口、`项目列表 ∨` 分组会话树与蓝晕圆点/`···` 菜单、底部双层大圆角输入盒含上传附件/思考档位/读写权限盾/箭头发送键） |
 | `client/onboarding.js` | 0 状态 3 步引导（步骤 1 含 4 环境一键命令 + 分步状态诊断卡片 + `--check` 自检提示；步骤 2 接入一键 0 Token 纯 JS 官方 TW 拉取及失败兜底清单开关） |
@@ -81,11 +94,11 @@
 | `server/tw-updater.mjs` + `server/routes/tw.mjs` | 纯 JS 异步 `.tar.gz` 官方 TW 拉取与双轨更新器（流式 `createGunzip` + POSIX ustar/PAX/GNU LongName、符号链接与路径穿越拦截、`AGENTS.md` 标记区合并、`.tw-backup` 与 `check-client.mjs` 自检自动回滚、`tw-staging/` 隔离暂存） |
 | `server/png-card.mjs` | 纯异步 Node.js PNG `chara`+`ccv3` 读写（支持 `tEXt`/未压缩与压缩 `iTXt`/`zTXt` 流式异步限长防解压炸弹）、IEEE CRC32 校验、占位封面异步生成与 CCV2/CCV3 结构校验兜底 |
 | `server/checkpoints.mjs` | 永久只读 `.backups/original.png` 保护 + 单卡最多 10 个滚动检查点创建/淘汰/时光倒流恢复 |
-| `server/card-library.mjs` + `server/card-library/*` + `server/routes/cards.mjs` | 公共兼容入口 + 4 子模块（`worldbook-codec` 权威 0–7 位置双向映射 / `src-codec` 拆包编译 / `diff-engine` Myers Diff ±5 折叠 / `st-sync` 入库/建空卡/热回写/409冲突/检查点/封面与资产上传） |
+| `server/card-library.mjs` + `server/card-library/*` + `server/routes/cards.mjs` | 公共兼容入口 + 7 子模块（`worldbook-codec` 权威 0–7 位置双向映射 / `src-codec` 拆包编译与单点快修目标 / `diff-engine` Myers Diff ±5 折叠与单文件撤销 / `st-sync` 轻量缓存扫描、入库/建空卡/热回写/409冲突/封面资产上传 / `card-linter` 零 Token 静态预检与世界书触发模拟 / `zip-exporter` 纯异步 Node `src/` ZIP 逃生舱导出 / `card-exporter` 统一只读 PNG/JSON/ZIP 三合一导出引擎） |
 | `server/web-search.mjs` | 默认关闭的自配 `URL + API Key` 搜索代理（`bearer`/`x-api-key`/`body` 单通道鉴权、SSRF `safeFetch` 防护、内存透传零落盘、错误脱敏、15s 超时、8000 字截断） |
 | `server/sandbox-tools.mjs` / `session-store.mjs` / `llm-proxy.mjs` / `user-workspace.mjs` | 全异步多用户隔离安全沙箱（含无 `python3` 自动降级纯 Node.js `check`）、会话原子落盘与 `.sessions/*.archive.*.json` 归档压缩、SSRF 防护自定义 API 流式与 `/models` 代理 |
 | `scripts/enable-server-plugin.mjs` & `scripts/uninstall.mjs` | 双路径 ESM 垫片一键启用（支持只读 `--check` 诊断与 `--disable`）与三重指纹校验防误伤一键卸载脚本 |
-| `tests/*.test.mjs` | **16 套 `node:test` 自动化测试（84 项用例全部通过）**，含全仓库红线 + CSS 隔离静态审计门禁、SSRF 与单通道搜索鉴权、PNG 异步限长解压、0–7 世界书枚举、`test_regex` 沙盒、双层上下文折叠压缩、自定义指令/引导诊断/死代码清理与端到端数字模拟/故障注入套件 |
+| `tests/*.test.mjs` + `.github/workflows/test.yml` | **18 套 `node:test` 自动化测试（97 项用例全部通过）** + 零依赖 GitHub Actions CI（Node 20/22 自动门禁），覆盖全仓库红线审计、SSRF 与单通道搜索鉴权、PNG 跳过 IDAT 轻量读取与限长解压、0–7 世界书枚举、`test_regex` 沙盒、可重复双层上下文压缩、零 Token 静态预检与世界书触发模拟、单文件撤销、三合一导出（PNG / JSON / 源码 ZIP）只读隔离与封面优先级、协议容错解析、单点快修与端到端数字模拟套件 |
 
 ---
 
@@ -101,7 +114,7 @@
 ### 逐模块真机验收项（手机 Termux + 桌面/云酒馆）
 - [ ] **A. 后端健康与纯 Node 兜底**：打开工作台首页 → 确认绿点连通、用户隔离路径只读展示；手机 Termux 无 `python3` 时确认显示「纯 Node PNG 兜底已就绪」。
 - [ ] **B. 官方 TW 纯 JS 拉取与双轨更新（Phase 2 + 4）**：
-  - [ ] 引导第 2 步或首页「TW 工作区」点击 **「轨道 1 · 直接拉取更新（0 Token）」** → 验证无需 `git`/`tar` 成功拉取 `.agents/skills/` 与 `AGENTS.md`，版本号与技能数正确更新，且已有 `cards/` 不受任何影响；
+  - [ ] 引导第 2 步或「设置 → 官方 TW 工作区与双轨更新」点击 **「轨道 1 · 直接拉取更新（0 Token）」** → 验证无需 `git`/`tar` 成功拉取 `.agents/skills/` 与 `AGENTS.md`，版本号与技能数正确更新，且已有 `cards/` 不受任何影响；
   - [ ] 点击 **「从备份回滚」** 验证备份恢复正常；
   - [ ] 点击 **「轨道 2 · Agent 智能更新」** → 验证先弹出**醒目消耗 Token 警告弹窗**，确认后拉取至隔离暂存目录并可一键发起迁移会话或 0 Token 直接应用。
 - [ ] **C. 卡库双起点 + 外部世界书合并 + 懒加载 Diff + 热回写免 F5（Phase 2）**：
@@ -110,6 +123,7 @@
   - [ ] 在对话中让 Agent 修改 `src/description.md` 与世界书条目（观察 `<<<LCA_WAIT_TOOL>>>` 哨兵截停与工具步骤条）→ 完成后展开底部**折叠改动汇总卡片** → 点击单文件名懒加载红绿 Diff（测试大文件自动 ±5 行折叠）；
   - [ ] 点击 **「确认应用回酒馆（热回写免 F5）」** → 验证酒馆角色卡与外部世界书已原地更新、**无 `角色A (1)` 副本**、关掉插件抽屉免 F5 即刻生效；
   - [ ] **冲突三选一**：在酒馆原界面手动改一下角色描述后再次点击应用 → 验证弹出「酒馆端外部手改冲突三选一」弹窗，测试①/②/③及「检查点时光机」还原至任意检查点与「永久原卡备份」。
+  - [ ] **静态预检、单文件撤销与三合一「导出 ▾」**：在 Diff 页运行「0 Token 静态预检」与「0 Token 世界书触发词模拟」，测试单文件「撤销」；在卡库或 Diff 页点「导出 ▾」分别验证导出 **PNG（成品卡）**（拖入酒馆验证封面与世界书/正则完整且酒馆原卡未被静默修改）、**JSON（成品卡）** 与 **源码 ZIP（开发源码）**（解压核验仅含 `src/`、零 `.sessions`/密钥泄漏）。
 - [ ] **D. 按需前端体检 + 完整 `@` 菜单 + 多模型子代理池 + 可选搜索（Phase 3）**：
   - [ ] 平时正常玩卡验证流畅零卡顿（零 DOM 扫描）；在对话输入栏点 `@` → 依次实测 `@选文件`、`@最近试玩`（1/3/5 楼）、`@前端报错`（按需单次视口快照）、`@当前世界书`、`@MVU状态`，均显示 Token 估算芯片且完全只读不污染聊天；
   - [ ] 进入「设置 → 子代理模型池与联网搜索」：测试「跟随主模型 / 固定方案 / 多模型池（填特长备注）」，发指令让主模型调用 `spawn_subagent` 协作，测试中途点击【停止】能瞬间熔断子代理；
@@ -123,7 +137,7 @@
 
 ## 5. 待修正与后续增强清单（P0 & P1 已全部闭环）
 
-> P0 前端接线缺口与 P1 后端/协议增强已全部实现并补齐 `node:test` 自动化验证（64/64 全绿）；下方保留闭环记录与剩余 P2 可选/真机终验项：
+> P0 前端接线缺口与 P1 后端/协议增强已全部实现并补齐 `node:test` 自动化验证（当时 64/64，现全仓累计 97/97 全绿）；下方保留闭环记录与剩余 P2 可选/真机终验项：
 
 ### P0 · 前端联动与接口接线缺口（✅ 已全部闭环）
 1. **✅ 顶栏切 API 方案 ↔ Chat / IDE 底栏实时同步 & `onOpenSettings('api')` 直达**

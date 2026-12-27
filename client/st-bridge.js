@@ -356,9 +356,12 @@ export function listPresetPromptEntries() {
 export function buildStGeneratePayload(messages, overrides = {}) {
   const mainApi = getMainApi();
   if (mainApi && mainApi !== 'openai') {
-    throw new Error(
+    const err = new Error(
       `当前酒馆主 API 为 "${mainApi}"，复用酒馆同款模式需要 Chat Completion（main_api === "openai"）。请切换至 Chat Completion，或在设置面板选择自定义独立 API。`,
     );
+    err.code = 'ST_MAIN_API_UNSUPPORTED';
+    err.mainApi = mainApi;
+    throw err;
   }
 
   const oai = getChatCompletionSettings();

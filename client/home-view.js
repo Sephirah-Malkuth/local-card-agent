@@ -5,23 +5,17 @@ import {
   REASONING_EFFORT_OPTIONS,
 } from '../shared/constants.js';
 import { UPLOAD_ACCEPT_ATTR, readLocalFileAsAttachment } from './attachment-upload.js';
+import { createSharedComposerPopovers } from './composer-popovers.js';
 import {
   estimateContextUsage,
   formatTokenCount,
-  renderContextPopoverContent,
   updateContextRingButton,
 } from './context-meter.js';
 import { ICON_MARKUP, createIcon } from './icons.js';
-import { fetchStChannelModels, listStChannelModels } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
-  getActiveCustomProfile,
   getActiveReasoningEffort,
   getSettings,
-  setActiveCustomProfileModel,
-  setActiveReasoningEffort,
-  setStModelOverride,
-  updateProfileFetchedModels,
   updateSettings,
 } from './storage.js';
 
@@ -105,13 +99,6 @@ export function createHomeView(container, {
   let homeDraft = '';
   let draftAttachments = [];
   let openComposerPopover = ''; // '' | 'plus' | 'model' | 'thinking' | 'context' | 'permission'
-  let modelSearchQuery = '';
-  let fetchingModels = false;
-  let fetchModelsError = '';
-  let stModelsCache = [];
-  let stModelsSource = '';
-  let activeModelsFetchCtrl = null;
-  let modelPickerRefs = null;
   let destroyed = false;
 
   // Persistent DOM scaffold so re-renders NEVER reset scroll position or destroy textarea / IME!
@@ -182,21 +169,7 @@ export function createHomeView(container, {
     className: 'lca-compact-trigger',
     onClick: (e) => {
       e.stopPropagation();
-      const opening = openComposerPopover !== 'model';
-      if (opening) {
-        modelSearchQuery = '';
-        fetchModelsError = '';
-      }
-      toggleComposerPopover('model');
-      if (opening) {
-        const scheme = getActiveApiSchemeSummary();
-        if (scheme.isCustom) {
-          const prof = getActiveCustomProfile();
-          if (prof?.baseUrl && (!prof.fetchedModelsCache || prof.fetchedModelsCache.length === 0)) {
-            triggerFetchModelsForActiveProfile();
-          }
-        }
-      }
+      toggleComposerPopover('model', { resetSearch: true });
     },
   }, [createIcon('spark'), modelLabelSpan, createIcon('chevronDown')]);
 
@@ -801,13 +774,26 @@ export function createHomeView(container, {
   function closeComposerPopover() {
     if (!openComposerPopover) return;
     openComposerPopover = '';
-    modelPickerRefs = null;
+    sharedPopovers.resetRefs();
     composerPopoverEl.style.display = 'none';
     composerPopoverEl.innerHTML = '';
     syncComposerControls();
   }
 
-  function toggleComposerPopover(mode) {
+  const sharedPopovers = createSharedComposerPopovers({
+    popoverEl: composerPopoverEl,
+    apiClient,
+    getSettings,
+    isDestroyed: () => destroyed,
+    isActiveMode: (mode) => openComposerPopover === mode,
+    close: closeComposerPopover,
+    syncControls: syncComposerControls,
+    syncContextRing,
+    onOpenSettings,
+    onSettingsChanged,
+  });
+
+  function toggleComposerPopover(mode, opts = {}) {
     if (openComposerPopover === mode) {
       closeComposerPopover();
       return;
@@ -819,113 +805,43 @@ export function createHomeView(container, {
       renderBody();
     }
     openComposerPopover = mode;
-    modelPickerRefs = null;
-    renderComposerPopover();
+    sharedPopovers.resetRefs();
+    renderComposerPopover(opts);
     syncComposerControls();
   }
 
-  function updateModelPickerInPlace() {
-    if (!modelPickerRefs || openComposerPopover !== 'model') {
-      renderComposerPopover();
-      return;
-    }
-    const scheme = getActiveApiSchemeSummary();
-    const customProfile = scheme.isCustom ? getActiveCustomProfile() : null;
-    const expectedKey = scheme.isCustom ? `custom:${customProfile?.id || ''}` : `st:${scheme.source || ''}`;
-    if (modelPickerRefs.key !== expectedKey) {
-      modelPickerRefs = null;
-      renderComposerPopover();
-      return;
-    }
-
-    const { pullBtn, errSlot, listWrap } = modelPickerRefs;
-    pullBtn.disabled = fetchingModels;
-    pullBtn.textContent = fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型');
-
-    errSlot.innerHTML = '';
-    if (fetchModelsError) {
-      errSlot.appendChild(el('div', {
-        className: `lca-callout ${scheme.isCustom ? 'is-danger' : 'is-warn'}`,
-        style: { margin: '4px 6px' },
-        textContent: fetchModelsError,
-      }));
-    }
-
-    if (!scheme.isCustom) {
-      const localSt = listStChannelModels();
-      if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
-        stModelsSource = localSt.source;
-        stModelsCache = localSt.models;
-      }
-      renderStModelListInto(listWrap, scheme);
-    } else if (customProfile) {
-      const cached = Array.isArray(customProfile.fetchedModelsCache) ? customProfile.fetchedModelsCache : [];
-      renderModelListInto(listWrap, cached, customProfile.model);
-    }
-  }
-
-  function renderStModelListInto(listWrap, scheme) {
-    listWrap.innerHTML = '';
-    const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
-    const q = modelSearchQuery.trim().toLowerCase();
-    const filtered = q ? stIds.filter((id) => id.toLowerCase().includes(q)) : stIds;
-    if (filtered.length === 0) {
-      listWrap.appendChild(el('div', {
-        className: 'lca-muted',
-        style: { padding: '6px 8px' },
-        textContent: stIds.length === 0
-          ? '未在酒馆面板读取到模型列表，可点右上「拉取酒馆模型」或在上方直接输入模型 ID 局部覆写。'
-          : '未匹配到已有模型，可直接点击下方按钮使用输入值局部覆写。',
-      }));
-    } else {
-      for (const id of filtered.slice(0, 80)) {
-        const isCur = scheme.isModelOverridden && scheme.stModelOverride === id;
-        listWrap.appendChild(el('button', {
-          type: 'button',
-          className: 'lca-popover-item',
-          onClick: () => {
-            setStModelOverride(id);
-            closeComposerPopover();
-            onSettingsChanged?.();
-          },
-        }, [
-          el('span', {
-            style: { fontFamily: 'var(--lca-mono)', fontSize: '12px', fontWeight: isCur ? '500' : '400', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-            textContent: id,
-          }),
-          isCur ? el('span', { className: 'lca-halo-dot' }) : null,
-        ]));
-      }
-    }
-    const manualId = modelSearchQuery.trim();
-    if (manualId && !filtered.includes(manualId)) {
-      listWrap.appendChild(el('button', {
-        type: 'button',
-        className: 'lca-popover-item',
-        onClick: () => {
-          setStModelOverride(manualId);
-          closeComposerPopover();
-          onSettingsChanged?.();
-        },
-      }, [
-        el('span', { style: { fontSize: '12px' }, textContent: `使用局部覆写：${manualId}` }),
-      ]));
-    }
-  }
-
-  function renderComposerPopover() {
+  function renderComposerPopover(opts = {}) {
     if (destroyed) return;
     if (!openComposerPopover) {
       composerPopoverEl.style.display = 'none';
       composerPopoverEl.innerHTML = '';
-      modelPickerRefs = null;
+      sharedPopovers.resetRefs();
+      return;
+    }
+
+    if (openComposerPopover === 'model') {
+      sharedPopovers.renderModelPicker({
+        autoFetchIfEmpty: opts.autoFetchIfEmpty !== false,
+        resetSearch: Boolean(opts.resetSearch),
+      });
+      return;
+    }
+    if (openComposerPopover === 'thinking') {
+      sharedPopovers.renderThinkingPicker();
+      return;
+    }
+    if (openComposerPopover === 'context') {
+      sharedPopovers.renderContextPicker();
+      return;
+    }
+    if (openComposerPopover === 'permission') {
+      sharedPopovers.renderPermissionPicker();
       return;
     }
 
     const settings = getSettings();
     composerPopoverEl.innerHTML = '';
     composerPopoverEl.style.display = 'block';
-    modelPickerRefs = null;
 
     if (openComposerPopover === 'plus') {
       composerPopoverEl.appendChild(el('div', { className: 'lca-popover-head' }, [
@@ -963,290 +879,11 @@ export function createHomeView(container, {
         el('span', { className: 'lca-popover-item-left' }, [
           createIcon('at'),
           el('div', { style: { minWidth: '0' } }, [
-            el('div', { textContent: '进入对话使用 @ 快捷引用' }),
-            el('div', { className: 'lca-popover-item-sub', textContent: '选文件 / 最近试玩 / 前端报错 / 世界书 / MVU' }),
+            el('div', { textContent: '进入对话使用单点快修 / @ 引用' }),
+            el('div', { className: 'lca-popover-item-sub', textContent: '单点快修 / 选文件 / 最近试玩 / 前端报错 / 世界书 / MVU' }),
           ]),
         ]),
       ]));
-      return;
-    }
-
-    if (openComposerPopover === 'model') {
-      const scheme = getActiveApiSchemeSummary();
-      const customProfile = scheme.isCustom ? getActiveCustomProfile() : null;
-      const pullBtn = el('button', {
-        type: 'button',
-        className: 'lca-btn is-sm',
-        disabled: fetchingModels,
-        textContent: fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型'),
-        onClick: () => (scheme.isCustom ? triggerFetchModelsForActiveProfile() : triggerFetchStChannelModels()),
-      });
-
-      composerPopoverEl.appendChild(el('div', { className: 'lca-popover-head' }, [
-        el('span', { textContent: scheme.isCustom ? `选择模型 · ${scheme.name}` : `选择模型 · 酒馆通道 (${scheme.source || 'st'})` }),
-        pullBtn,
-      ]));
-
-      const errSlot = el('div');
-
-      if (!scheme.isCustom) {
-        const localSt = listStChannelModels();
-        if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
-          stModelsSource = localSt.source;
-          stModelsCache = localSt.models;
-        }
-
-        composerPopoverEl.appendChild(el('button', {
-          type: 'button',
-          className: 'lca-popover-item',
-          onClick: () => {
-            setStModelOverride('');
-            closeComposerPopover();
-            onSettingsChanged?.();
-          },
-        }, [
-          el('div', { style: { minWidth: '0', flex: '1' } }, [
-            el('div', { style: { fontWeight: !scheme.isModelOverridden ? '500' : '400' }, textContent: `跟随酒馆当前模型 (${scheme.stFollowModel || '未检测到'})` }),
-            el('div', { className: 'lca-popover-item-sub', textContent: '留空局部覆写，默认随酒馆当前选定模型' }),
-          ]),
-          !scheme.isModelOverridden ? el('span', { className: 'lca-halo-dot' }) : null,
-        ]));
-
-        const listWrap = el('div', { style: { maxHeight: '160px', overflowY: 'auto' } });
-        const searchBox = el('input', {
-          className: 'lca-input',
-          style: { height: '32px', margin: '4px 0 6px', fontSize: '12.5px' },
-          placeholder: '筛选或输入局部覆写模型 ID（不改酒馆全局设置）...',
-          value: modelSearchQuery,
-          onInput: (e) => {
-            modelSearchQuery = e.target.value;
-            renderStModelListInto(listWrap, getActiveApiSchemeSummary());
-          },
-        });
-        modelPickerRefs = { key: `st:${scheme.source || ''}`, pullBtn, errSlot, listWrap, searchBox };
-        updateModelPickerInPlace();
-        composerPopoverEl.append(errSlot, searchBox, listWrap);
-
-        composerPopoverEl.appendChild(el('div', { className: 'lca-popover-sep' }));
-        composerPopoverEl.appendChild(el('div', {
-          className: 'lca-ctx-note',
-          textContent: '局部覆写仅作用于本插件请求，严禁修改酒馆全局配置。',
-        }));
-        composerPopoverEl.appendChild(el('button', {
-          type: 'button',
-          className: 'lca-popover-item',
-          onClick: () => {
-            closeComposerPopover();
-            onOpenSettings?.('api');
-          },
-        }, [
-          el('span', { className: 'lca-popover-item-left' }, [createIcon('sliders'), '前往 API 方案管理...']),
-        ]));
-        return;
-      }
-
-      if (!customProfile?.baseUrl) {
-        composerPopoverEl.appendChild(el('div', { className: 'lca-callout is-warn', style: { margin: '6px' }, textContent: '当前自定义方案尚未填写 Base URL，请先在设置中补全后再拉取模型。' }));
-        return;
-      }
-
-      const listWrap = el('div', { style: { maxHeight: '180px', overflowY: 'auto' } });
-      const searchBox = el('input', {
-        className: 'lca-input',
-        style: { height: '32px', margin: '4px 0 6px', fontSize: '12.5px' },
-        placeholder: '筛选模型名称...',
-        value: modelSearchQuery,
-        onInput: (e) => {
-          modelSearchQuery = e.target.value;
-          const profNow = getActiveCustomProfile();
-          const cached = Array.isArray(profNow?.fetchedModelsCache) ? profNow.fetchedModelsCache : [];
-          renderModelListInto(listWrap, cached, profNow?.model || '');
-        },
-      });
-      modelPickerRefs = { key: `custom:${customProfile.id}`, pullBtn, errSlot, listWrap, searchBox };
-      updateModelPickerInPlace();
-      composerPopoverEl.append(errSlot, searchBox, listWrap);
-      return;
-    }
-
-    if (openComposerPopover === 'thinking') {
-      const currentEffort = getActiveReasoningEffort();
-      composerPopoverEl.appendChild(el('div', { className: 'lca-popover-head' }, [
-        el('span', { textContent: '思考档位（AUTO 默认不传入思考参数）' }),
-      ]));
-      for (const opt of REASONING_EFFORT_OPTIONS) {
-        const active = (currentEffort || '') === opt.value;
-        composerPopoverEl.appendChild(el('button', {
-          type: 'button',
-          className: 'lca-popover-item',
-          onClick: () => {
-            setActiveReasoningEffort(opt.value);
-            closeComposerPopover();
-            onSettingsChanged?.();
-          },
-        }, [
-          el('div', { style: { minWidth: '0', flex: '1' } }, [
-            el('div', { style: { fontWeight: active ? '500' : '400' }, textContent: opt.label }),
-          ]),
-          active ? el('span', { className: 'lca-halo-dot' }) : null,
-        ]));
-      }
-      return;
-    }
-
-    if (openComposerPopover === 'context') {
-      const usage = syncContextRing();
-      renderContextPopoverContent(composerPopoverEl, usage, {
-        onWindowChanged: () => {
-          onSettingsChanged?.();
-          renderComposerPopover();
-          syncContextRing();
-        },
-      });
-      return;
-    }
-
-    if (openComposerPopover === 'permission') {
-      const curPerm = settings.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
-      composerPopoverEl.appendChild(el('div', { className: 'lca-popover-head' }, [
-        el('span', { textContent: '工具读写权限档位' }),
-      ]));
-      const perms = [
-        {
-          value: PERMISSION_MODES.WORKSPACE_AUTO,
-          title: '工作区自动放行（推荐）',
-          desc: '卡源码内自动读写与校验，回写酒馆前仍需确认',
-        },
-        {
-          value: PERMISSION_MODES.STRICT,
-          title: '严格确认模式',
-          desc: '每次写文件、改文件或执行校验均弹窗手动批准',
-        },
-        {
-          value: PERMISSION_MODES.READ_ONLY,
-          title: '纯只读问答（完全禁写）',
-          desc: '仅可只读检索源码与上下文，屏蔽 write / edit / 校验工具',
-        },
-      ];
-      for (const pm of perms) {
-        const active = curPerm === pm.value;
-        composerPopoverEl.appendChild(el('button', {
-          type: 'button',
-          className: 'lca-popover-item',
-          onClick: () => {
-            updateSettings({ permissionMode: pm.value });
-            closeComposerPopover();
-            onSettingsChanged?.();
-          },
-        }, [
-          el('div', { style: { minWidth: '0', flex: '1' } }, [
-            el('div', { style: { fontWeight: active ? '500' : '400' }, textContent: pm.title }),
-            el('div', { className: 'lca-popover-item-sub', textContent: pm.desc }),
-          ]),
-          active ? el('span', { className: 'lca-halo-dot' }) : null,
-        ]));
-      }
-    }
-  }
-
-  function renderModelListInto(containerEl, cachedModels, activeModelId) {
-    containerEl.innerHTML = '';
-    if (fetchingModels && cachedModels.length === 0) {
-      containerEl.appendChild(el('div', { className: 'lca-muted', style: { padding: '8px' }, textContent: '正在拉取上游 /models 列表...' }));
-      return;
-    }
-    const q = modelSearchQuery.trim().toLowerCase();
-    const filtered = q ? cachedModels.filter((id) => id.toLowerCase().includes(q)) : cachedModels;
-    if (filtered.length === 0) {
-      containerEl.appendChild(el('div', {
-        className: 'lca-muted',
-        style: { padding: '8px' },
-        textContent: cachedModels.length === 0 ? '暂无缓存模型，点击右上「拉取模型」获取最新列表。' : '未匹配到模型。',
-      }));
-      return;
-    }
-    for (const id of filtered.slice(0, 80)) {
-      const isCur = id === activeModelId;
-      containerEl.appendChild(el('button', {
-        type: 'button',
-        className: 'lca-popover-item',
-        onClick: () => {
-          setActiveCustomProfileModel(id);
-          closeComposerPopover();
-          onSettingsChanged?.();
-        },
-      }, [
-        el('span', {
-          style: { fontFamily: 'var(--lca-mono)', fontSize: '12px', fontWeight: isCur ? '500' : '400', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-          textContent: id,
-        }),
-        isCur ? el('span', { className: 'lca-halo-dot' }) : null,
-      ]));
-    }
-  }
-
-  async function triggerFetchStChannelModels() {
-    if (fetchingModels) return;
-    fetchingModels = true;
-    fetchModelsError = '';
-    activeModelsFetchCtrl?.abort();
-    const ctrl = new AbortController();
-    activeModelsFetchCtrl = ctrl;
-    updateModelPickerInPlace();
-    try {
-      const res = await fetchStChannelModels({ signal: ctrl.signal });
-      if (destroyed || activeModelsFetchCtrl !== ctrl) return;
-      stModelsSource = res.source;
-      stModelsCache = res.models || [];
-      if (res.warning) fetchModelsError = res.warning;
-    } catch (err) {
-      if (destroyed || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
-      fetchModelsError = err?.message || '拉取酒馆模型列表失败';
-    } finally {
-      if (activeModelsFetchCtrl === ctrl) {
-        activeModelsFetchCtrl = null;
-        fetchingModels = false;
-        if (!destroyed && openComposerPopover === 'model') {
-          updateModelPickerInPlace();
-        }
-      }
-    }
-  }
-
-  async function triggerFetchModelsForActiveProfile() {
-    const prof = getActiveCustomProfile();
-    if (!prof?.baseUrl || !apiClient?.fetchCustomModels || fetchingModels) return;
-    const targetProfId = prof.id;
-    fetchingModels = true;
-    fetchModelsError = '';
-    activeModelsFetchCtrl?.abort();
-    const ctrl = new AbortController();
-    activeModelsFetchCtrl = ctrl;
-    updateModelPickerInPlace();
-    try {
-      const res = await apiClient.fetchCustomModels(
-        { baseUrl: prof.baseUrl, apiKey: prof.apiKey || '' },
-        ctrl.signal,
-      );
-      if (destroyed || activeModelsFetchCtrl !== ctrl) return;
-      const ids = (res?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
-      updateProfileFetchedModels(targetProfId, ids);
-      if (ids.length === 0 && getActiveCustomProfile()?.id === targetProfId) {
-        fetchModelsError = '上游返回了空模型列表，可在设置中手动输入模型名。';
-      }
-    } catch (err) {
-      if (destroyed || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
-      if (getActiveCustomProfile()?.id === targetProfId) {
-        fetchModelsError = err?.message || '拉取模型列表失败';
-      }
-    } finally {
-      if (activeModelsFetchCtrl === ctrl) {
-        activeModelsFetchCtrl = null;
-        fetchingModels = false;
-        if (!destroyed && openComposerPopover === 'model') {
-          updateModelPickerInPlace();
-        }
-      }
     }
   }
 
@@ -1288,19 +925,15 @@ export function createHomeView(container, {
     refresh({ schemeOnly = false } = {}) {
       if (destroyed) return undefined;
       if (schemeOnly) {
-        activeModelsFetchCtrl?.abort('SCHEME_CHANGED');
-        activeModelsFetchCtrl = null;
-        fetchingModels = false;
-        fetchModelsError = '';
+        sharedPopovers.abortModelsFetch('SCHEME_CHANGED');
         syncComposerControls();
         if (openComposerPopover) {
-          modelPickerRefs = null;
-          renderComposerPopover();
+          renderComposerPopover({ autoFetchIfEmpty: false });
         }
         return undefined;
       }
       syncComposerControls();
-      if (openComposerPopover) renderComposerPopover();
+      if (openComposerPopover) renderComposerPopover({ autoFetchIfEmpty: false });
       return loadData({ silent: true });
     },
     closePopovers() {
@@ -1337,8 +970,7 @@ export function createHomeView(container, {
         clearTimeout(renameFocusTimer);
         renameFocusTimer = null;
       }
-      activeModelsFetchCtrl?.abort('VIEW_UNMOUNTED');
-      activeModelsFetchCtrl = null;
+      sharedPopovers.destroy();
       document.removeEventListener('click', onDocClickOutside);
       container.innerHTML = '';
     },

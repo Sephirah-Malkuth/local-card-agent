@@ -7,6 +7,7 @@ import {
   fileExists,
   validateWorkspaceId,
 } from '../user-workspace.mjs';
+import { readSessionSummaryCached } from '../session-store.mjs';
 
 async function inspectWorkspaceSummary(userCtx, workspaceId) {
   const cardDir = path.join(userCtx.cardsRoot, workspaceId);
@@ -35,13 +36,12 @@ async function inspectWorkspaceSummary(userCtx, workspaceId) {
   let lastUpdatedAt = cardStat ? Math.round(cardStat.mtimeMs) : 0;
 
   for (const name of sessionFiles) {
-    if (!name.endsWith('.json') || name.includes('.tmp.')) continue;
+    if (!name.endsWith('.json') || name.includes('.tmp.') || name.includes('.archive.')) continue;
     try {
-      const raw = await fs.readFile(path.join(sessionsDir, name), 'utf8');
-      const data = JSON.parse(raw);
-      if (data.archived) archivedSessionCount += 1;
+      const summary = await readSessionSummaryCached(path.join(sessionsDir, name), workspaceId);
+      if (summary.archived) archivedSessionCount += 1;
       else activeSessionCount += 1;
-      const ts = Number(data.updatedAt) || 0;
+      const ts = Number(summary.updatedAt) || 0;
       if (ts > lastUpdatedAt) lastUpdatedAt = ts;
     } catch {
       // Ignore malformed session files

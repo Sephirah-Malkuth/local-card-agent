@@ -3,13 +3,18 @@ import {
   applyCardToSt,
   checkCardWorkspace,
   createBlankCardWorkspace,
+  exportCardWorkspace,
+  formatExportContentDisposition,
   getCardWorkspaceDetails,
   getSingleFileDiff,
   getWorkspaceDiffSummary,
   importCardFromSt,
+  listCardQuickTargets,
   listStCharacters,
   readStWorldbookSummary,
   restoreCardCheckpoint,
+  revertSingleFileToBaseline,
+  simulateWorkspaceWorldbook,
   uploadCardWorkspaceAsset,
 } from '../card-library.mjs';
 import { createCheckpoint, listCheckpoints } from '../checkpoints.mjs';
@@ -94,11 +99,91 @@ export function registerCardRoutes(router) {
     }
   });
 
+  router.post('/cards/:workspaceId/diff/revert-file', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const filePath = String(req.body?.path || '').trim();
+      const result = await revertSingleFileToBaseline(req.lcaUser, ws, filePath);
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
   router.post('/cards/:workspaceId/check', async (req, res, next) => {
     try {
       const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
       const result = await checkCardWorkspace(req.lcaUser, ws);
       res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/cards/:workspaceId/simulate-worldbook', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const sampleText = String(req.body?.sampleText ?? '');
+      const result = await simulateWorkspaceWorldbook(req.lcaUser, ws, sampleText);
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/cards/:workspaceId/quick-targets', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const result = await listCardQuickTargets(req.lcaUser, ws);
+      res.json(result);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  const sendExportResponse = (res, exported) => {
+    res.status(200);
+    res.setHeader('Content-Type', exported.contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-LCA-Export-Format', exported.format);
+    if (exported.format === 'png' || exported.format === 'json') {
+      res.setHeader('X-LCA-Lint-Warnings', String(exported.warningCount || 0));
+    }
+    if (Number.isFinite(exported.fileCount)) {
+      res.setHeader('X-LCA-File-Count', String(exported.fileCount));
+    }
+    res.setHeader(
+      'Content-Disposition',
+      formatExportContentDisposition(exported.asciiFallback, exported.filename),
+    );
+    if (typeof res.send === 'function') {
+      res.send(exported.buffer);
+    } else {
+      res.end(exported.buffer);
+    }
+  };
+
+  router.get('/cards/:workspaceId/export', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const format = String(req.query?.format || '').trim().toLowerCase();
+      const exported = await exportCardWorkspace(req.lcaUser, ws, { format });
+      sendExportResponse(res, exported);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Legacy route kept for backward compatibility (delegates to unified format=zip exporter)
+  router.get('/cards/:workspaceId/export-zip', async (req, res, next) => {
+    try {
+      const ws = req.params.workspaceId || DEFAULT_WORKSPACE_ID;
+      const includePng = req.query?.includePng === '1' || req.query?.includePng === 'true';
+      const exported = await exportCardWorkspace(req.lcaUser, ws, {
+        format: 'zip',
+        includePng,
+      });
+      sendExportResponse(res, exported);
     } catch (error) {
       next(error);
     }

@@ -186,6 +186,7 @@ export function createIdeView(container, {
 
   function selectMobileTab(nextTab) {
     mobileTab = nextTab;
+    diffViewInstance?.closePopovers?.();
     if (nextTab === 'diff') {
       centerMode = 'diff';
       mountOrRefreshDiffPanel('diff');
@@ -213,6 +214,7 @@ export function createIdeView(container, {
         className: `lca-tab-btn ${centerMode === id ? 'is-active' : ''}`,
         textContent: label,
         onClick: () => {
+          diffViewInstance?.closePopovers?.();
           centerMode = id;
           if (id === 'diff' || id === 'checkpoints') {
             mountOrRefreshDiffPanel(id);
@@ -240,6 +242,16 @@ export function createIdeView(container, {
         onRestored: () => {
           loadFileTree({ silent: true });
           if (selectedFilePath) openFile(selectedFilePath, selectedFileScope, { keepCenterMode: true });
+        },
+        onFixWithAgent: ({ prompt }) => {
+          if (destroyed) return;
+          mobileTab = 'chat';
+          syncActivePanes();
+          chatViewInstance?.prefillPrompt?.(prompt, { focus: true });
+        },
+        onCloseGlobalPopovers: () => {
+          onCloseGlobalPopovers?.();
+          chatViewInstance?.closePopovers?.();
         },
       });
       diffViewInstance.activate();
@@ -538,12 +550,39 @@ export function createIdeView(container, {
         })
       : null;
 
+    const aiQuickBtn = !readOnly && !fileLoading
+      ? el('button', {
+          type: 'button',
+          className: 'lca-btn is-sm',
+          title: '带着当前文件全文直达对话，1 轮精准修改省 Token',
+          textContent: 'AI 快修',
+          onClick: () => {
+            const nameOnly = selectedFilePath.split('/').pop() || selectedFilePath;
+            const totalL = fileTotalLines || (fileContent ? fileContent.split('\n').length : 0);
+            mobileTab = 'chat';
+            syncActivePanes();
+            chatViewInstance?.prefillPrompt?.(`请帮我修改「${selectedFilePath}」：`, {
+              attach: {
+                kind: 'quick_edit_target',
+                path: selectedFilePath,
+                range: totalL > 0 ? `L1-${totalL}/${totalL}` : '',
+                label: `快修: ${nameOnly}`,
+                chipLabel: `⚡快修:${nameOnly.slice(0, 14)}`,
+                content: fileContent,
+                tokens: Math.ceil((fileContent || '').length / 3),
+              },
+              focus: true,
+            });
+          },
+        })
+      : null;
+
     const head = el('div', { className: 'lca-ide-editor-head' }, [
       el('div', { className: 'lca-row', style: { gap: '6px', minWidth: '0' } }, [
         el('span', { className: 'lca-file-path', textContent: selectedFilePath }),
         statusPill,
       ]),
-      saveBtn,
+      el('div', { className: 'lca-row', style: { gap: '6px' } }, [aiQuickBtn, saveBtn]),
     ]);
     const noticeSlot = el('div');
     renderEditorNoticeInto(noticeSlot);
@@ -582,7 +621,10 @@ export function createIdeView(container, {
     onOpenSettings,
     onBackHome,
     onSettingsChanged,
-    onCloseGlobalPopovers,
+    onCloseGlobalPopovers: () => {
+      onCloseGlobalPopovers?.();
+      diffViewInstance?.closePopovers?.();
+    },
     onSessionArchived,
     onSessionMutated,
     onWorkspaceDiffChanged: () => {
@@ -619,8 +661,10 @@ export function createIdeView(container, {
     },
     closePopovers() {
       chatViewInstance?.closePopovers?.();
+      diffViewInstance?.closePopovers?.();
     },
     handleEscape() {
+      if (diffViewInstance?.handleEscape?.()) return true;
       return Boolean(chatViewInstance?.handleEscape?.());
     },
     getActiveSessionId() {

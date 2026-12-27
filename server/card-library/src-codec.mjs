@@ -4,7 +4,10 @@ import {
   WorkspaceError,
   assertSafePath,
   atomicWriteFile,
+  ensureWorkspaceDirs,
+  fileExists,
 } from '../user-workspace.mjs';
+import { DEFAULT_WORKSPACE_ID } from '../../shared/constants.js';
 import { normalizeCardObject } from '../png-card.mjs';
 import {
   POSITION_NUM_TO_CCV3_STR,
@@ -363,4 +366,120 @@ export async function scanTextFilesMap(rootDir, baseDir = rootDir, out = new Map
     }
   }
   return out;
+}
+
+/**
+ * Maps a workspace's `src/` tree into human-friendly semantic Quick-Edit targets
+ * (Core fields / Greetings / Worldbook entries / Local Regex / Scripts)
+ * so mobile users can jump directly to editing a single item in 1 turn without full repo scanning.
+ */
+export async function listCardQuickTargets(userCtx, workspaceId = DEFAULT_WORKSPACE_ID) {
+  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
+  const srcDir = dirs.srcDir;
+
+  const [cardJson, greetingManifest, wbMeta, regexManifest, hasDesc, hasPers, hasScen, hasEx, hasTh] = await Promise.all([
+    readJsonOptional(path.join(srcDir, 'card.json'), null).catch(() => null),
+    readJsonOptional(path.join(srcDir, 'greetings', 'manifest.json'), null).catch(() => null),
+    readJsonOptional(path.join(srcDir, 'worldbook', 'meta.json'), null).catch(() => null),
+    readJsonOptional(path.join(srcDir, 'regex', 'manifest.json'), null).catch(() => null),
+    fileExists(path.join(srcDir, 'description.md')),
+    fileExists(path.join(srcDir, 'personality.md')),
+    fileExists(path.join(srcDir, 'scenario.md')),
+    fileExists(path.join(srcDir, 'mes_example.md')),
+    fileExists(path.join(srcDir, 'scripts', 'tavern_helper.json')),
+  ]);
+
+  const groups = [];
+
+  const coreItems = [];
+  if (hasDesc) coreItems.push({ kind: 'core', label: '角色设定 (description)', path: 'src/description.md', hint: '外貌 / 背景 / 人设主体' });
+  if (hasPers) coreItems.push({ kind: 'core', label: '性格摘要 (personality)', path: 'src/personality.md', hint: '简明性格特征' });
+  if (hasScen) coreItems.push({ kind: 'core', label: '场景背景 (scenario)', path: 'src/scenario.md', hint: '开场世界观与情景' });
+  if (hasEx) coreItems.push({ kind: 'core', label: '对话示例 (mes_example)', path: 'src/mes_example.md', hint: '文风与台词范例' });
+  if (cardJson) coreItems.push({ kind: 'core', label: '卡元数据 (card.json)', path: 'src/card.json', hint: '角色名 / 标签 / 系统提示词' });
+  if (coreItems.length > 0) {
+    groups.push({ id: 'core', label: '核心字段', items: coreItems });
+  }
+
+  const greetingItems = [];
+  if (Array.isArray(greetingManifest?.greetings)) {
+    greetingManifest.greetings.forEach((g, idx) => {
+      if (!g?.file) return;
+      const label = g.kind === 'default'
+        ? '默认开场白 (first_mes)'
+        : (g.kind === 'groupOnly' ? `群聊开场白 #${(g.index ?? idx) + 1}` : `备用开场白 #${(g.index ?? idx) + 1}`);
+      greetingItems.push({
+        kind: 'greeting',
+        label,
+        path: `src/${String(g.file).replace(/^src\//, '')}`,
+        hint: g.file,
+      });
+    });
+  } else if (await fileExists(path.join(srcDir, 'greetings', '000-first_mes.md'))) {
+    greetingItems.push({ kind: 'greeting', label: '默认开场白 (first_mes)', path: 'src/greetings/000-first_mes.md', hint: 'greetings/000-first_mes.md' });
+  }
+  if (greetingItems.length > 0) {
+    groups.push({ id: 'greetings', label: '开场白', items: greetingItems });
+  }
+
+  const wbItems = [];
+  if (Array.isArray(wbMeta?.entries)) {
+    wbMeta.entries.slice(0, 120).forEach((row, idx) => {
+      if (!row?.file) return;
+      const entry = row.entry || {};
+      const keys = Array.isArray(entry.keys) ? entry.keys.slice(0, 4).join(', ') : '';
+      wbItems.push({
+        kind: 'worldbook',
+        label: String(entry.comment || `世界书条目 #${entry.id ?? idx}`),
+        path: `src/${String(row.file).replace(/^src\//, '')}`,
+        metaPath: 'src/worldbook/meta.json',
+        hint: `${entry.enabled === false ? '[已禁用] ' : ''}${entry.constant ? '常驻' : (keys ? `词: ${keys}` : '无关键词')}`,
+        entryMeta: {
+          id: entry.id ?? idx,
+          comment: entry.comment || '',
+          keys: Array.isArray(entry.keys) ? entry.keys : [],
+          constant: Boolean(entry.constant),
+          enabled: entry.enabled !== false,
+          position: entry.extensions?.position ?? entry.position ?? 1,
+          depth: entry.extensions?.depth ?? 4,
+          order: entry.insertion_order ?? 100,
+        },
+      });
+    });
+  }
+  if (wbItems.length > 0) {
+    groups.push({ id: 'worldbook', label: `世界书 (${wbMeta.entries.length})`, items: wbItems });
+  }
+
+  const regexItems = [];
+  if (Array.isArray(regexManifest?.scripts)) {
+    regexManifest.scripts.slice(0, 80).forEach((row, idx) => {
+      if (!row?.file) return;
+      regexItems.push({
+        kind: 'regex',
+        label: String(row.scriptName || `局部正则 #${idx + 1}`),
+        path: `src/${String(row.file).replace(/^src\//, '')}`,
+        hint: row.file,
+      });
+    });
+  }
+  if (regexItems.length > 0) {
+    groups.push({ id: 'regex', label: `局部正则 (${regexManifest.scripts.length})`, items: regexItems });
+  }
+
+  if (hasTh) {
+    groups.push({
+      id: 'scripts',
+      label: '酒馆助手脚本',
+      items: [{ kind: 'script', label: 'TavernHelper 脚本配置', path: 'src/scripts/tavern_helper.json', hint: 'tavern_helper.json' }],
+    });
+  }
+
+  return {
+    ok: true,
+    workspaceId: dirs.workspaceId,
+    cardName: cardJson?.name || '',
+    groups,
+    totalTargets: groups.reduce((acc, g) => acc + g.items.length, 0),
+  };
 }

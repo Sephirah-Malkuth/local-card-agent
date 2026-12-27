@@ -188,8 +188,115 @@ export function getCardFileDiff(workspaceId = DEFAULT_WORKSPACE_ID, filePath) {
   );
 }
 
+export function revertCardFileDiff(workspaceId = DEFAULT_WORKSPACE_ID, filePath) {
+  return requestJson(
+    'POST',
+    `/cards/${encodeURIComponent(workspaceId)}/diff/revert-file`,
+    { path: filePath },
+  );
+}
+
 export function checkCard(workspaceId = DEFAULT_WORKSPACE_ID) {
   return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/check`, {});
+}
+
+export function simulateCardWorldbook(workspaceId = DEFAULT_WORKSPACE_ID, sampleText = '') {
+  return requestJson('POST', `/cards/${encodeURIComponent(workspaceId)}/simulate-worldbook`, {
+    sampleText,
+  });
+}
+
+export function listCardQuickTargets(workspaceId = DEFAULT_WORKSPACE_ID) {
+  return requestJson('GET', `/cards/${encodeURIComponent(workspaceId)}/quick-targets`);
+}
+
+function parseDownloadFilename(contentDisposition, fallbackName) {
+  const disp = String(contentDisposition || '');
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disp);
+  if (utf8Match) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // Fall through to ASCII fallback
+    }
+  }
+  const asciiMatch = /filename="([^"]+)"/i.exec(disp);
+  return asciiMatch ? asciiMatch[1] : fallbackName;
+}
+
+export async function downloadCardExport(workspaceId = DEFAULT_WORKSPACE_ID, format = 'png') {
+  const fmt = String(format || 'png').trim().toLowerCase();
+  const headers = getRequestHeadersSafe();
+  delete headers['Content-Type'];
+  const resp = await fetch(
+    `${API_BASE}/cards/${encodeURIComponent(workspaceId)}/export?format=${encodeURIComponent(fmt)}`,
+    {
+      method: 'GET',
+      headers,
+    },
+  );
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    let msg = `导出失败（HTTP ${resp.status}）`;
+    let code = 'EXPORT_ERROR';
+    let data = null;
+    try {
+      const parsed = JSON.parse(text);
+      data = parsed;
+      if (parsed?.error) msg = parsed.error;
+      if (parsed?.code) code = parsed.code;
+    } catch {
+      if (text) msg = `${msg}：${text.slice(0, 140)}`;
+    }
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.code = code;
+    err.data = data;
+    throw err;
+  }
+  const blob = await resp.blob();
+  const defaultSuffix = fmt === 'zip' ? '-src.zip' : (fmt === 'json' ? '.json' : '.png');
+  const filename = parseDownloadFilename(
+    resp.headers?.get?.('content-disposition'),
+    `${workspaceId}${defaultSuffix}`,
+  );
+  const rawWarnings = Number.parseInt(String(resp.headers?.get?.('x-lca-lint-warnings') || '0'), 10);
+  const warningCount = Number.isFinite(rawWarnings) && rawWarnings > 0 ? rawWarnings : 0;
+  return { blob, filename, format: fmt, warningCount };
+}
+
+export async function downloadCardSrcZip(workspaceId = DEFAULT_WORKSPACE_ID, { includePng = false } = {}) {
+  if (!includePng) {
+    return downloadCardExport(workspaceId, 'zip');
+  }
+  const headers = getRequestHeadersSafe();
+  delete headers['Content-Type'];
+  const resp = await fetch(`${API_BASE}/cards/${encodeURIComponent(workspaceId)}/export-zip?includePng=1`, {
+    method: 'GET',
+    headers,
+  });
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    let msg = `导出源码包失败（HTTP ${resp.status}）`;
+    let code = 'EXPORT_ERROR';
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.error) msg = parsed.error;
+      if (parsed?.code) code = parsed.code;
+    } catch {
+      if (text) msg = `${msg}：${text.slice(0, 140)}`;
+    }
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.code = code;
+    throw err;
+  }
+  const blob = await resp.blob();
+  const filename = parseDownloadFilename(
+    resp.headers?.get?.('content-disposition'),
+    `${workspaceId}-src.zip`,
+  );
+  return { blob, filename, format: 'zip', warningCount: 0 };
 }
 
 export function applyCardToSt(workspaceId = DEFAULT_WORKSPACE_ID, { resolution = '', newCardName = '' } = {}) {

@@ -6,8 +6,9 @@ import {
   assertSafePath,
   ensureWorkspaceDirs,
   fileExists,
+  withCardLock,
 } from '../user-workspace.mjs';
-import { readCardMeta, scanTextFilesMap } from './src-codec.mjs';
+import { readCardMeta, scanTextFilesMap, writeCardMeta } from './src-codec.mjs';
 
 function splitLines(text) {
   if (!text) return [];
@@ -399,4 +400,96 @@ export async function getSingleFileDiff(userCtx, workspaceId = DEFAULT_WORKSPACE
     removedLines,
     hunks,
   };
+}
+
+/**
+ * Reverts a single changed file under `src/` back to `.baseline/` (or removes a newly added file),
+ * or clears a pending custom cover override (`.backups/custom-cover.png`) without touching `.backups/original.png`.
+ */
+export async function revertSingleFileToBaseline(userCtx, workspaceId = DEFAULT_WORKSPACE_ID, requestedPath) {
+  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
+  const cleanReq = String(requestedPath || '').replace(/\\/g, '/').trim().replace(/^\/+/, '');
+  if (!cleanReq) {
+    throw new WorkspaceError('请指定要撤销改动的文件路径', 400, 'MISSING_PATH');
+  }
+
+  return withCardLock(`${userCtx.handle}:${dirs.workspaceId}`, async () => {
+    // Special case: discard pending custom cover override without touching permanent original.png
+    if (cleanReq === '.backups/custom-cover.png' || cleanReq === 'custom-cover') {
+      const customCoverPath = path.join(dirs.cardDir, '.backups', 'custom-cover.png');
+      await fs.unlink(customCoverPath).catch((err) => {
+        if (err?.code !== 'ENOENT') throw err;
+      });
+      const meta = await readCardMeta(dirs.cardDir);
+      if (meta && meta.hasCustomCover) {
+        meta.hasCustomCover = false;
+        await writeCardMeta(dirs.cardDir, meta);
+      }
+      return {
+        ok: true,
+        workspaceId: dirs.workspaceId,
+        path: '.backups/custom-cover.png',
+        action: 'reverted_custom_cover',
+      };
+    }
+
+    const innerRel = cleanReq.startsWith('src/') ? cleanReq.slice(4) : cleanReq;
+    if (!innerRel) {
+      throw new WorkspaceError('请指定有效的 src/ 内相对路径', 400, 'MISSING_PATH');
+    }
+
+    const srcCheck = await assertSafePath(dirs.srcDir, innerRel, { allowMissing: true });
+    if (!srcCheck.relPath) {
+      throw new WorkspaceError('不能直接撤销整个 src 根目录', 400, 'INVALID_PATH');
+    }
+
+    const baselineDir = path.join(dirs.cardDir, '.baseline');
+    await fs.mkdir(baselineDir, { recursive: true });
+    const baseCheck = await assertSafePath(baselineDir, innerRel, { allowMissing: true });
+
+    const [baseExists, srcExists] = await Promise.all([
+      fileExists(baseCheck.absPath),
+      fileExists(srcCheck.absPath),
+    ]);
+
+    if (!baseExists && !srcExists) {
+      throw new WorkspaceError(`文件不存在：src/${srcCheck.relPath}`, 404, 'NOT_FOUND');
+    }
+
+    let action;
+    if (baseExists) {
+      await fs.mkdir(path.dirname(srcCheck.absPath), { recursive: true });
+      const tmpPath = path.join(
+        path.dirname(srcCheck.absPath),
+        `${path.basename(srcCheck.absPath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+      );
+      try {
+        await fs.copyFile(baseCheck.absPath, tmpPath);
+        await fs.rename(tmpPath, srcCheck.absPath);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+      action = srcExists ? 'reverted_modified' : 'restored_deleted';
+    } else {
+      await fs.unlink(srcCheck.absPath);
+      // Clean up empty intermediate folders inside src/ (never removes dirs.srcDir itself)
+      let curParent = path.dirname(srcCheck.absPath);
+      const realSrcRoot = await fs.realpath(dirs.srcDir);
+      while (curParent !== realSrcRoot && curParent.startsWith(realSrcRoot + path.sep)) {
+        const remaining = await fs.readdir(curParent).catch(() => ['keep']);
+        if (remaining.length > 0) break;
+        await fs.rmdir(curParent).catch(() => {});
+        curParent = path.dirname(curParent);
+      }
+      action = 'removed_added';
+    }
+
+    return {
+      ok: true,
+      workspaceId: dirs.workspaceId,
+      path: `src/${srcCheck.relPath}`,
+      action,
+    };
+  });
 }

@@ -20,6 +20,7 @@ import { createIdeView } from './ide-view.js';
 import { createLlmDispatcher } from './llm-dispatcher.js';
 import { renderOnboardingView } from './onboarding.js';
 import { renderSettingsPanel } from './settings-panel.js';
+import { getMainApi } from './st-bridge.js';
 import {
   getActiveApiSchemeSummary,
   getActiveCustomProfile,
@@ -241,6 +242,8 @@ export function createWorkbench() {
     envPopover.style.display = 'block';
 
     const settings = getSettings();
+    const mainApi = getMainApi();
+    const stMainApiUnsupported = Boolean(mainApi && mainApi !== 'openai');
     const head = document.createElement('div');
     head.className = 'lca-popover-head';
     const statusLabel = document.createElement('span');
@@ -252,11 +255,22 @@ export function createWorkbench() {
     head.append(statusLabel, statusDot);
     envPopover.appendChild(head);
 
+    if (stMainApiUnsupported && settings.channel !== CHANNEL_MODES.CUSTOM) {
+      const warn = document.createElement('div');
+      warn.className = 'lca-callout is-warn';
+      warn.style.margin = '4px 6px 6px';
+      warn.style.fontSize = '12px';
+      warn.textContent = `当前酒馆主 API 为 "${mainApi}"（非 Chat Completion），酒馆通道不可用，请选下方自定义方案或点管理去配置。`;
+      envPopover.appendChild(warn);
+    }
+
     const schemes = [
       {
         id: 'st',
-        name: '酒馆通道',
-        sub: '复用 SillyTavern Chat Completion',
+        name: stMainApiUnsupported ? `酒馆通道（${mainApi} 不兼容）` : '酒馆通道',
+        sub: stMainApiUnsupported
+          ? '需要酒馆主 API 为 Chat Completion (openai)'
+          : '复用 SillyTavern Chat Completion',
         active: settings.channel !== CHANNEL_MODES.CUSTOM,
         onSelect: () => {
           updateSettings({ channel: CHANNEL_MODES.ST });
@@ -541,7 +555,7 @@ export function createWorkbench() {
             return false;
           }
         },
-        onOpenSettings: () => showView('settings'),
+        onOpenSettings: (subpage = 'root') => showView('settings', { initialSubpage: subpage }),
         onFinishOnboarding: () => showView('home'),
       });
       activeViewInstance = onboardingInstance;
@@ -600,6 +614,7 @@ export function createWorkbench() {
           showView('ide', { workspaceId });
         },
         onWorkspaceChanged: () => refreshHeaderMeta(),
+        onCloseGlobalPopovers: () => closeEnvPopover(),
       });
       activeViewInstance = libraryView;
       await libraryView.activate();
@@ -615,6 +630,15 @@ export function createWorkbench() {
         showHeader: true,
         onBack: () => showView('home'),
         onApplied: () => refreshHeaderMeta(),
+        onFixWithAgent: ({ workspaceId: targetWs, prompt }) => {
+          updateSettings({ activeWorkspaceId: targetWs || ws, workbenchViewMode: WORKBENCH_VIEW_MODES.CHAT });
+          showView('chat', {
+            workspaceId: targetWs || ws,
+            initialPrompt: prompt,
+            autoSend: false,
+          });
+        },
+        onCloseGlobalPopovers: () => closeEnvPopover(),
       });
       activeViewInstance = diffView;
       await diffView.activate();

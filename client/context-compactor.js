@@ -169,8 +169,10 @@ export function foldToolResultsView(
  * Selects a safe split index for Layer 2 history archival & compaction.
  * Guarantees:
  * - Preserves at least `keepRecent` trailing messages;
- * - Keeps the latest user_input turn and all subsequent steps intact;
- * - Never splits an assistant `tool_turn` away from its paired `tool_result` user message.
+ * - Prefers keeping the latest `user_input` turn intact when older multi-turn history exists;
+ * - Also supports compacting long single-turn tool chains (where a single `user_input` triggers
+ *   many sequential tool calls) by archiving early tool pairs while capturing the user goal in summary;
+ * - Never splits an assistant `tool_turn` away from its paired `tool_result` / `format_correction` user message.
  */
 export function selectCompactionSplit(
   sessionMessages = [],
@@ -183,9 +185,19 @@ export function selectCompactionSplit(
     return { canCompact: false, splitIndex: 0, toArchive: [], toKeep: list };
   }
 
-  let splitIndex = list.length - minKeep;
+  const alignBoundary = (idx) => {
+    let cursor = Math.max(0, Math.min(idx, list.length - 1));
+    // Avoid starting `toKeep` with an orphaned `tool_result` or `format_correction`
+    while (
+      cursor > 0
+      && (list[cursor]?.meta?.kind === 'tool_result'
+        || list[cursor]?.meta?.kind === 'format_correction')
+    ) {
+      cursor -= 1;
+    }
+    return cursor;
+  };
 
-  // Never split right after the latest user_input (keep current active user task intact)
   let latestUserInputIdx = -1;
   for (let i = list.length - 1; i >= 0; i -= 1) {
     if (list[i]?.role === 'user' && list[i]?.meta?.kind === 'user_input') {
@@ -193,17 +205,22 @@ export function selectCompactionSplit(
       break;
     }
   }
-  if (latestUserInputIdx >= 0 && splitIndex > latestUserInputIdx) {
-    splitIndex = latestUserInputIdx;
-  }
 
-  // Avoid starting `toKeep` with an orphaned `tool_result` or `format_correction`
-  while (
-    splitIndex > 0
-    && (list[splitIndex]?.meta?.kind === 'tool_result'
-      || list[splitIndex]?.meta?.kind === 'format_correction')
-  ) {
-    splitIndex -= 1;
+  const rawTailSplit = list.length - minKeep;
+  let splitIndex = rawTailSplit;
+
+  // Prefer keeping the latest user_input verbatim in `toKeep` whenever enough older turns exist before it.
+  // Otherwise (long single-turn tool chain after `latestUserInputIdx`), fall back to `rawTailSplit`
+  // so long multi-step runs can still compact repeatedly without hitting a dead zone!
+  if (latestUserInputIdx >= 0 && splitIndex > latestUserInputIdx) {
+    const candidateBeforeUser = alignBoundary(latestUserInputIdx);
+    if (candidateBeforeUser >= 2) {
+      splitIndex = candidateBeforeUser;
+    } else {
+      splitIndex = alignBoundary(rawTailSplit);
+    }
+  } else {
+    splitIndex = alignBoundary(splitIndex);
   }
 
   if (splitIndex < 2) {
@@ -243,7 +260,7 @@ export function buildDeterministicCompactionSummary({
       continue;
     }
     if (msg.role === 'user' && kind !== 'tool_result' && kind !== 'format_correction') {
-      userGoals.push(plain.replace(/\s+/g, ' ').slice(0, 180));
+      userGoals.push(plain.replace(/\s+/g, ' ').slice(0, 600));
       continue;
     }
     if (msg.role === 'assistant') {

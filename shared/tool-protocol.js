@@ -10,9 +10,10 @@ export const PROTOCOL_MARKERS = Object.freeze({
   LEGACY_CONTENT_END: '<<<LCA_END_CONTENT>>>',
 });
 
-const ARG_BEGIN_RE = /^<<<LCA_ARG:([a-zA-Z0-9_]+)>>>$/;
-const ARG_END_RE = /^<<<LCA_END_ARG:([a-zA-Z0-9_]+)>>>$/;
-const SCALAR_LINE_RE = /^([a-zA-Z0-9_]+)\s*:\s*(.*)$/;
+const ARG_BEGIN_RE = /^<<<LCA_ARG:([a-zA-Z0-9_]+)(?::([a-zA-Z0-9_-]{1,32}))?>>>$/;
+const ARG_END_RE = /^<<<LCA_END_ARG:([a-zA-Z0-9_]+)(?::([a-zA-Z0-9_-]{1,32}))?>>>$/;
+const SCALAR_LINE_RE = /^([a-zA-Z0-9_]+)\s*[:：]\s*(.*)$/;
+const CODE_FENCE_LINE_RE = /^```[a-zA-Z0-9_-]*\s*$/;
 
 export const TOOL_SCHEMAS = Object.freeze({
   [TOOL_NAMES.LIST_FILES]: {
@@ -243,9 +244,11 @@ export function parseAssistantTurn(rawText, options = {}) {
   let currentToolName = '';
   let currentArgs = {};
   let activeMultilineArg = null;
+  let activeMultilineTag = '';
   let activeMultilineLines = [];
   let activeMultilineIsLegacy = false;
   let toolIndex = 0;
+  let wrappedInFence = false;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -253,15 +256,24 @@ export function parseAssistantTurn(rawText, options = {}) {
 
     if (!inToolCall) {
       if (trimmed === PROTOCOL_MARKERS.TOOL_CALL_BEGIN) {
+        // Strip a stray opening Markdown code fence immediately preceding <<<LCA_TOOL_CALL>>>
+        if (proseLines.length > 0 && CODE_FENCE_LINE_RE.test(proseLines[proseLines.length - 1].trim())) {
+          proseLines.pop();
+          wrappedInFence = true;
+        }
         inToolCall = true;
         currentBlockLines = [line];
         currentToolName = '';
         currentArgs = {};
         activeMultilineArg = null;
+        activeMultilineTag = '';
         activeMultilineLines = [];
         activeMultilineIsLegacy = false;
       } else if (trimmed === PROTOCOL_MARKERS.TOOL_CALL_END) {
         errors.push(`第 ${i + 1} 行出现孤立的 ${PROTOCOL_MARKERS.TOOL_CALL_END}`);
+      } else if (wrappedInFence && trimmed === '```') {
+        // Consume the matching closing Markdown code fence right after a fenced tool block
+        wrappedInFence = false;
       } else {
         proseLines.push(line);
       }
@@ -273,9 +285,15 @@ export function parseAssistantTurn(rawText, options = {}) {
     if (activeMultilineArg !== null) {
       const isLegacyEnd = activeMultilineIsLegacy && trimmed === PROTOCOL_MARKERS.LEGACY_CONTENT_END;
       const endMatch = ARG_END_RE.exec(trimmed);
-      if (isLegacyEnd || (endMatch && endMatch[1] === activeMultilineArg)) {
+      const isExactArgEnd = Boolean(
+        endMatch
+        && endMatch[1] === activeMultilineArg
+        && String(endMatch[2] || '') === activeMultilineTag,
+      );
+      if (isLegacyEnd || isExactArgEnd) {
         currentArgs[activeMultilineArg] = activeMultilineLines.join('\n');
         activeMultilineArg = null;
+        activeMultilineTag = '';
         activeMultilineLines = [];
         activeMultilineIsLegacy = false;
       } else {
@@ -310,6 +328,7 @@ export function parseAssistantTurn(rawText, options = {}) {
 
     if (trimmed === PROTOCOL_MARKERS.LEGACY_CONTENT_BEGIN) {
       activeMultilineArg = 'content';
+      activeMultilineTag = '';
       activeMultilineLines = [];
       activeMultilineIsLegacy = true;
       continue;
@@ -318,6 +337,7 @@ export function parseAssistantTurn(rawText, options = {}) {
     const argBeginMatch = ARG_BEGIN_RE.exec(trimmed);
     if (argBeginMatch) {
       activeMultilineArg = argBeginMatch[1];
+      activeMultilineTag = String(argBeginMatch[2] || '');
       activeMultilineLines = [];
       activeMultilineIsLegacy = false;
       continue;
@@ -429,7 +449,7 @@ export function buildToolProtocolPrompt(allowedTools = PHASE1_DEFAULT_TOOLS, opt
     `1. 每次要调用工具时，可在同一回复中连续写 1~4 个 ${PROTOCOL_MARKERS.TOOL_CALL_BEGIN} ... ${PROTOCOL_MARKERS.TOOL_CALL_END} 块，并在最后一个工具块之后**立刻换行输出** ${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL} 停止生成，等待系统回传真实工具结果。`,
     `2. 严禁在 ${PROTOCOL_MARKERS.WAIT_TOOL_SENTINEL} 之后继续猜测或假装工具返回结果。`,
     '3. 当任务已完成、无需再调用工具时，直接用自然语言回复用户，不要输出工具块和哨兵。',
-    '4. 写文件（write_file）、改文件（edit_file）和派发子代理（spawn_subagent）的多行正文必须放在 `<<<LCA_ARG:参数名>>>` 与 `<<<LCA_END_ARG:参数名>>>` 独占行之间。',
+    '4. 写文件（write_file）、改文件（edit_file）和派发子代理（spawn_subagent）的多行正文必须放在 `<<<LCA_ARG:参数名>>>` 与 `<<<LCA_END_ARG:参数名>>>` 独占行之间；若正文内字面包含该标记，可追加自定义标签如 `<<<LCA_ARG:content:EOF1>>>` ... `<<<LCA_END_ARG:content:EOF1>>>` 防碰撞。',
     '',
     '### 当前可用工具列表',
     toolDocs,

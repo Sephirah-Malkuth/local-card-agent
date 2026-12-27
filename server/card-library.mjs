@@ -17,15 +17,31 @@ export {
 export {
   unpackCardToSrc,
   compileSrcToCard,
+  listCardQuickTargets,
 } from './card-library/src-codec.mjs';
 
 export {
   getWorkspaceDiffSummary,
   getSingleFileDiff,
+  revertSingleFileToBaseline,
 } from './card-library/diff-engine.mjs';
 
 export {
+  buildZipBufferAsync,
+  exportWorkspaceSrcZip,
+} from './card-library/zip-exporter.mjs';
+
+export {
+  SUPPORTED_EXPORT_FORMATS,
+  formatExportContentDisposition,
+  exportWorkspaceCardPng,
+  exportWorkspaceCardJson,
+  exportCardWorkspace,
+} from './card-library/card-exporter.mjs';
+
+export {
   listStCharacters,
+  clearStCharactersCache,
   readStWorldbookSummary,
   importCardFromSt,
   createBlankCardWorkspace,
@@ -35,3 +51,11 @@ export {
   getCardWorkspaceDetails,
   uploadCardWorkspaceAsset,
 } from './card-library/st-sync.mjs';
+
+export {
+  lintWorkspaceManifestLinks,
+  lintCompiledCard,
+  lintCardWorkspace,
+  simulateWorldbookTriggers,
+  simulateWorkspaceWorldbook,
+} from './card-library/card-linter.mjs';

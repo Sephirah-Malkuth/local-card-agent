@@ -566,24 +566,32 @@ export function createChatView(container, {
 
       const slot = document.createElement('div');
       slot.className = 'lca-chat-diff-summary-slot';
-      const card = createChatChangeSummaryCard({
+      const card = await createChatChangeSummaryCard({
         apiClient,
         workspaceId: ws,
         summary,
+        modalParent: container,
         signal: viewAbortCtrl.signal,
         onApplied: (res) => {
           if (destroyed) return;
+          if (res?.action === 'reverted_single_file') {
+            onWorkspaceDiffChanged?.();
+            appendChangeSummaryCardIfDirty();
+            return;
+          }
           appendSystemNotice(`已原地热回写至酒馆（${res.stAvatar || ws}），无需 F5 即刻生效。`);
           onWorkspaceDiffChanged?.();
           onSessionMutated?.();
         },
-        onRestored: () => {
+        onFixWithAgent: (promptText) => {
           if (destroyed) return;
-          appendSystemNotice('已回滚至所选检查点或原卡备份。');
-          onWorkspaceDiffChanged?.();
-          appendChangeSummaryCardIfDirty();
+          textarea.value = promptText;
+          autoResizeTextarea();
+          syncContextRing();
+          textarea.focus();
         },
       });
+      if (!card || destroyed || seq !== diffCardSeq) return;
       slot.appendChild(card);
       messagesEl.appendChild(slot);
       scrollToBottom(false);
@@ -776,6 +784,25 @@ export function createChatView(container, {
           actionBtns.push(downAutoBtn);
           btnRow.appendChild(downAutoBtn);
 
+          box.append(msgDiv, btnRow);
+          messagesEl.appendChild(box);
+          scrollToBottom(true);
+        } else if (err?.code === 'ST_MAIN_API_UNSUPPORTED') {
+          const box = document.createElement('div');
+          box.className = 'lca-callout is-danger';
+          const msgDiv = document.createElement('div');
+          msgDiv.style.marginBottom = '8px';
+          msgDiv.textContent = `执行出错：${err?.message || err}`;
+          const btnRow = document.createElement('div');
+          btnRow.className = 'lca-row';
+          const goApiBtn = document.createElement('button');
+          goApiBtn.type = 'button';
+          goApiBtn.className = 'lca-btn is-sm is-primary';
+          goApiBtn.textContent = '一键前往配置自定义 API';
+          goApiBtn.addEventListener('click', () => {
+            onOpenSettings?.('api');
+          });
+          btnRow.appendChild(goApiBtn);
           box.append(msgDiv, btnRow);
           messagesEl.appendChild(box);
           scrollToBottom(true);
@@ -1078,6 +1105,19 @@ export function createChatView(container, {
     },
     getDraftText() {
       return textarea.value || '';
+    },
+    prefillPrompt(text, { attach = null, focus = true } = {}) {
+      if (destroyed) return;
+      if (attach) {
+        attachments.push(attach);
+        renderAttachments();
+      }
+      if (typeof text === 'string' && text) {
+        textarea.value = text;
+        autoResizeTextarea();
+      }
+      syncContextRing();
+      if (focus) textarea.focus();
     },
     getActiveSessionMeta() {
       if (!activeSession) return null;

@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { WorkspaceError } from './user-workspace.mjs';
@@ -285,6 +286,133 @@ export async function readCardFromPngBuffer(buf) {
     card,
     payloads,
   };
+}
+
+/**
+ * Lightweight streaming PNG metadata reader for character list scanning.
+ * Seeks directly past non-text chunks (including multi-MB IDAT pixel data) using async `fs.open`
+ * and skips full `normalizeCardObject` deep cloning to prevent mobile RAM spikes on large libraries.
+ */
+export async function readCardMetadataFromPngFile(absPath) {
+  const fh = await fs.open(absPath, 'r');
+  try {
+    const stat = await fh.stat();
+    const fileSize = stat.size;
+    if (fileSize < 8) {
+      throw new WorkspaceError('文件内容不是有效的 PNG 图像（缺少 PNG 文件头）', 400, 'INVALID_PNG');
+    }
+
+    const sigBuf = Buffer.alloc(8);
+    const sigRead = await fh.read(sigBuf, 0, 8, 0);
+    if (sigRead.bytesRead < 8 || !sigBuf.equals(PNG_SIGNATURE)) {
+      throw new WorkspaceError('文件内容不是有效的 PNG 图像（缺少 PNG 文件头）', 400, 'INVALID_PNG');
+    }
+
+    const hdrBuf = Buffer.alloc(8);
+    const keyProbeBuf = Buffer.alloc(16);
+    const payloads = {};
+    const payloadPriority = {};
+    let offset = 8;
+    let sawIend = false;
+
+    while (offset + 12 <= fileSize) {
+      const hdrRead = await fh.read(hdrBuf, 0, 8, offset);
+      if (hdrRead.bytesRead < 8) break;
+      const length = hdrBuf.readUInt32BE(0);
+      const type = hdrBuf.subarray(4, 8).toString('ascii');
+      const dataStart = offset + 8;
+      const nextOffset = dataStart + length + 4;
+      if (nextOffset > fileSize) {
+        throw new WorkspaceError(`PNG chunk "${type}" 长度超出文件范围`, 400, 'INVALID_PNG');
+      }
+
+      if (type === 'IEND') {
+        sawIend = true;
+        break;
+      }
+
+      const nextPrio = CHUNK_PRIORITY[type] || 0;
+      if (nextPrio && length > 0) {
+        const probeLen = Math.min(length, keyProbeBuf.length);
+        const probeRead = await fh.read(keyProbeBuf, 0, probeLen, dataStart);
+        const probeSlice = keyProbeBuf.subarray(0, probeRead.bytesRead);
+        const zeroIdx = probeSlice.indexOf(0);
+        const keyword = zeroIdx > 0 ? probeSlice.subarray(0, zeroIdx).toString('latin1').toLowerCase() : null;
+
+        if (keyword && PAYLOAD_KEYWORDS.has(keyword) && (!payloads[keyword] || nextPrio > (payloadPriority[keyword] || 0))) {
+          if (length > MAX_CARD_ENCODED_TEXT_BYTES + 1024) {
+            throw new WorkspaceError(`PNG ${type} "${keyword}" 载荷超过安全上限`, 413, 'CARD_TOO_LARGE');
+          }
+          const dataBuf = Buffer.alloc(length);
+          let got = 0;
+          while (got < length) {
+            const r = await fh.read(dataBuf, got, length - got, dataStart + got);
+            if (r.bytesRead <= 0) break;
+            got += r.bytesRead;
+          }
+          const rawText = await extractTextChunkPayloadStringAsync({ type, data: dataBuf.subarray(0, got) }, keyword);
+          if (rawText !== null) {
+            const trimmed = rawText.trim();
+            let jsonText = '';
+            if (trimmed.startsWith('{')) {
+              jsonText = trimmed.replace(/^\uFEFF/, '');
+              if (Buffer.byteLength(jsonText, 'utf8') > MAX_CARD_JSON_BYTES) {
+                throw new WorkspaceError(`PNG ${keyword} 载荷超过 24MB 限制`, 413, 'CARD_TOO_LARGE');
+              }
+            } else {
+              const decoded = Buffer.from(trimmed.replace(/\s+/g, ''), 'base64');
+              if (decoded.length > MAX_CARD_JSON_BYTES) {
+                throw new WorkspaceError(`PNG ${keyword} 载荷超过 24MB 限制`, 413, 'CARD_TOO_LARGE');
+              }
+              jsonText = decoded.toString('utf8').replace(/^\uFEFF/, '');
+            }
+            let parsed;
+            try {
+              parsed = JSON.parse(jsonText);
+            } catch {
+              throw new WorkspaceError(`PNG 内的 ${keyword} 块不是合法 JSON`, 400, 'INVALID_CARD_JSON');
+            }
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              payloads[keyword] = parsed;
+              payloadPriority[keyword] = nextPrio;
+            }
+          }
+        }
+      }
+
+      offset = nextOffset;
+    }
+
+    if (!sawIend) {
+      throw new WorkspaceError('PNG 缺少 IEND 结束块', 400, 'INVALID_PNG');
+    }
+    if (!payloads.ccv3 && !payloads.chara) {
+      throw new WorkspaceError('该 PNG 不包含角色卡 chara 或 ccv3 数据块', 400, 'MISSING_CARD_PAYLOAD');
+    }
+
+    const primarySpec = payloads.ccv3 ? 'ccv3' : 'chara';
+    const rawCard = payloads[primarySpec];
+    const rawData = (rawCard.data && typeof rawCard.data === 'object' && !Array.isArray(rawCard.data))
+      ? rawCard.data
+      : rawCard;
+    const rawBookEntries = rawData.character_book?.entries;
+    const embeddedWorldEntries = Array.isArray(rawBookEntries)
+      ? rawBookEntries.length
+      : (rawBookEntries && typeof rawBookEntries === 'object' ? Object.keys(rawBookEntries).length : 0);
+
+    return {
+      primarySpec,
+      name: typeof rawData.name === 'string' && rawData.name ? rawData.name : (typeof rawCard.name === 'string' ? rawCard.name : ''),
+      creator: typeof rawData.creator === 'string' ? rawData.creator : '',
+      version: typeof rawData.character_version === 'string' ? rawData.character_version : '',
+      boundWorld: String(rawData.extensions?.world || rawCard.worldbook || '').trim(),
+      embeddedWorldEntries,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+  } finally {
+    await fh.close().catch(() => {});
+  }
 }
 
 /**

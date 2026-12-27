@@ -206,6 +206,37 @@ function buildSessionSummary(data, fallbackWorkspaceId) {
   };
 }
 
+const MAX_SESSION_SUMMARY_CACHE = 2000;
+const sessionSummaryCache = new Map(); // fullPath -> { mtimeMs, size, summary }
+
+export function invalidateSessionSummaryCache(filePath = '') {
+  if (filePath) sessionSummaryCache.delete(filePath);
+  else sessionSummaryCache.clear();
+}
+
+/**
+ * Lightweight `(mtimeMs, size)` cached session summary reader.
+ * Avoids repeatedly reading & parsing bulky 200-message session JSON files when listing workspaces/sessions.
+ */
+export async function readSessionSummaryCached(fullPath, fallbackWorkspaceId) {
+  const stat = await fs.stat(fullPath);
+  const mtimeMs = Math.round(stat.mtimeMs);
+  const size = stat.size;
+  const cached = sessionSummaryCache.get(fullPath);
+  if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+    return cached.summary;
+  }
+  const raw = await fs.readFile(fullPath, 'utf8');
+  const data = JSON.parse(raw);
+  const summary = buildSessionSummary(data, fallbackWorkspaceId);
+  if (sessionSummaryCache.size >= MAX_SESSION_SUMMARY_CACHE) {
+    const oldestKey = sessionSummaryCache.keys().next().value;
+    sessionSummaryCache.delete(oldestKey);
+  }
+  sessionSummaryCache.set(fullPath, { mtimeMs, size, summary });
+  return summary;
+}
+
 async function readSessionsFromDir(sessionsDir, workspaceId, { includeArchived = false } = {}) {
   const names = await fs.readdir(sessionsDir).catch((err) => {
     if (err?.code === 'ENOENT') return [];
@@ -217,9 +248,7 @@ async function readSessionsFromDir(sessionsDir, workspaceId, { includeArchived =
     if (!name.endsWith('.json') || name.includes('.tmp.') || name.includes('.archive.')) continue;
     const fullPath = path.join(sessionsDir, name);
     try {
-      const raw = await fs.readFile(fullPath, 'utf8');
-      const data = JSON.parse(raw);
-      const summary = buildSessionSummary(data, workspaceId);
+      const summary = await readSessionSummaryCached(fullPath, workspaceId);
       if (!includeArchived && summary.archived) continue;
       summaries.push(summary);
     } catch {
@@ -284,6 +313,7 @@ export async function createSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
     updatedAt: now,
   };
   await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+  invalidateSessionSummaryCache(filePath);
   return session;
 }
 
@@ -350,6 +380,7 @@ export async function updateSessionMeta(userCtx, workspaceId = DEFAULT_WORKSPACE
     if (changed) {
       session.updatedAt = Date.now();
       await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+      invalidateSessionSummaryCache(filePath);
     }
     return session;
   });
@@ -416,6 +447,7 @@ export async function persistSessionStep(userCtx, workspaceId = DEFAULT_WORKSPAC
 
     session.updatedAt = Date.now();
     await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+    invalidateSessionSummaryCache(filePath);
     return session;
   });
 }
@@ -425,6 +457,7 @@ export async function deleteSession(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
   return withCardLock(`${userCtx.handle}:session:${dirs.workspaceId}:${safeId}`, async () => {
     try {
       await fs.unlink(filePath);
+      invalidateSessionSummaryCache(filePath);
     } catch (error) {
       if (error?.code === 'ENOENT') {
         throw new WorkspaceError(`会话不存在：${sessionId}`, 404, 'SESSION_NOT_FOUND');
@@ -523,6 +556,7 @@ export async function archiveSessionMessages(
 
     session.updatedAt = Date.now();
     await atomicWriteFile(filePath, JSON.stringify(session, null, 2));
+    invalidateSessionSummaryCache(filePath);
 
     return {
       archiveFile,

@@ -17,6 +17,7 @@ import {
   normalizeCardObject,
   parsePngChunks,
   readCardFromPngBuffer,
+  readCardMetadataFromPngFile,
   validateCardStructure,
   writeCardToPngBuffer,
 } from '../png-card.mjs';
@@ -41,6 +42,11 @@ import {
   writeCardMeta,
 } from './src-codec.mjs';
 import { getWorkspaceDiffSummary } from './diff-engine.mjs';
+import {
+  lintCardWorkspace,
+  lintCompiledCard,
+  lintWorkspaceManifestLinks,
+} from './card-linter.mjs';
 
 function sha256(bufOrStr) {
   return crypto.createHash('sha256').update(bufOrStr).digest('hex');
@@ -82,43 +88,108 @@ function assertCharactersDirAvailable(userCtx) {
   return userCtx.charactersDir;
 }
 
-export async function listStCharacters(userCtx) {
+// Lightweight per-directory PNG character metadata cache keyed by `(mtimeMs, size)`
+// to avoid reading & parsing full multi-MB PNG buffers on every card-library open.
+const MAX_CACHED_DIRS = 16;
+const stCharactersMetaCache = new Map(); // charactersDir -> Map<avatar, { mtimeMs, size, valid, meta }>
+
+export function clearStCharactersCache(charactersDir = '') {
+  if (charactersDir) {
+    stCharactersMetaCache.delete(charactersDir);
+  } else {
+    stCharactersMetaCache.clear();
+  }
+}
+
+export async function listStCharacters(userCtx, { _onParseFile = null } = {}) {
   if (!userCtx.charactersDir) return [];
   const entries = await fs.readdir(userCtx.charactersDir, { withFileTypes: true }).catch((err) => {
     if (err?.code === 'ENOENT') return [];
     throw err;
   });
 
+  // Batch-read external worldbook names in a single readdir syscall instead of N path probes
+  const worldFileSet = new Set();
+  if (userCtx.worldsDir) {
+    const worldEntries = await fs.readdir(userCtx.worldsDir, { withFileTypes: true }).catch(() => []);
+    for (const we of worldEntries) {
+      if ((we.isFile() || we.isSymbolicLink()) && we.name.toLowerCase().endsWith('.json')) {
+        worldFileSet.add(we.name);
+      }
+    }
+  }
+
+  let dirCache = stCharactersMetaCache.get(userCtx.charactersDir);
+  if (!dirCache) {
+    if (stCharactersMetaCache.size >= MAX_CACHED_DIRS) {
+      const oldestKey = stCharactersMetaCache.keys().next().value;
+      stCharactersMetaCache.delete(oldestKey);
+    }
+    dirCache = new Map();
+    stCharactersMetaCache.set(userCtx.charactersDir, dirCache);
+  }
+
   const pngFiles = entries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith('.png'));
+  const presentAvatars = new Set(pngFiles.map((e) => e.name));
+  // Prune deleted files from cache
+  for (const cachedAvatar of dirCache.keys()) {
+    if (!presentAvatars.has(cachedAvatar)) {
+      dirCache.delete(cachedAvatar);
+    }
+  }
+
   const results = [];
 
   for (const entry of pngFiles) {
     const absPath = path.join(userCtx.charactersDir, entry.name);
     try {
-      const [stat, buf] = await Promise.all([fs.stat(absPath), fs.readFile(absPath)]);
-      const { primarySpec, card } = await readCardFromPngBuffer(buf);
-      const boundWorld = String(card.data?.extensions?.world || card.worldbook || '').trim();
-      let hasExternalWorld = false;
-      if (boundWorld && userCtx.worldsDir && isSafeFlatWorldName(boundWorld)) {
-        const safeWorld = await assertSafePath(userCtx.worldsDir, `${boundWorld}.json`, { allowMissing: true }).catch(() => null);
-        if (safeWorld) {
-          hasExternalWorld = await fileExists(safeWorld.absPath);
+      const stat = await fs.stat(absPath);
+      const mtimeMs = Math.round(stat.mtimeMs);
+      const size = stat.size;
+      const cached = dirCache.get(entry.name);
+
+      let meta;
+      if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
+        if (!cached.valid) continue;
+        meta = cached.meta;
+      } else {
+        try {
+          if (typeof _onParseFile === 'function') _onParseFile(entry.name);
+          const parsed = await readCardMetadataFromPngFile(absPath);
+          meta = {
+            name: parsed.name || entry.name.replace(/\.png$/i, ''),
+            spec: parsed.primarySpec,
+            creator: parsed.creator || '',
+            version: parsed.version || '',
+            boundWorld: parsed.boundWorld || '',
+            embeddedWorldEntries: parsed.embeddedWorldEntries || 0,
+          };
+          dirCache.set(entry.name, { mtimeMs, size, valid: true, meta });
+        } catch {
+          dirCache.set(entry.name, { mtimeMs, size, valid: false, meta: null });
+          continue;
         }
       }
+
+      const boundWorld = meta.boundWorld || '';
+      const hasExternalWorld = Boolean(
+        boundWorld && isSafeFlatWorldName(boundWorld) && worldFileSet.has(`${boundWorld}.json`),
+      );
+
       results.push({
         avatar: entry.name,
-        name: card.data?.name || entry.name.replace(/\.png$/i, ''),
-        spec: primarySpec,
-        creator: card.data?.creator || '',
-        version: card.data?.character_version || '',
+        name: meta.name,
+        spec: meta.spec,
+        creator: meta.creator,
+        version: meta.version,
         boundWorld,
         hasExternalWorld,
-        embeddedWorldEntries: Array.isArray(card.data?.character_book?.entries) ? card.data.character_book.entries.length : 0,
-        size: stat.size,
-        updatedAt: Math.round(stat.mtimeMs),
+        embeddedWorldEntries: meta.embeddedWorldEntries,
+        size,
+        updatedAt: mtimeMs,
       });
     } catch {
-      // Skip non-card PNGs cleanly
+      // Skip unreadable files cleanly
     }
   }
 
@@ -363,18 +434,10 @@ export async function createBlankCardWorkspace(userCtx, {
   });
 }
 
-// ── Card Structural Validation (Pure Node Fallback + Optional tw_card.py Hint) ──
+// ── Card Structural Validation & Zero-Token Static Pre-Check ──
 
 export async function checkCardWorkspace(userCtx, workspaceId = DEFAULT_WORKSPACE_ID) {
-  const dirs = await ensureWorkspaceDirs(userCtx, workspaceId);
-  const card = await compileSrcToCard(dirs.srcDir);
-  const validation = validateCardStructure(card);
-  return {
-    ok: validation.valid,
-    workspaceId: dirs.workspaceId,
-    ...validation,
-    pythonHint: '已使用内置纯 Node.js 轻量校验器；如在 Termux 需要运行完整 tw_card.py 工具链，可选执行 pkg install python。',
-  };
+  return lintCardWorkspace(userCtx, workspaceId);
 }
 
 // ── Conflict 3-Choice & In-Place Hot Writeback to SillyTavern ──
@@ -536,9 +599,10 @@ export async function applyCardToSt(userCtx, workspaceId = DEFAULT_WORKSPACE_ID,
       }
     }
 
-    // Compile & validate src/
+    // Compile & run zero-token static pre-check (blocks missing manifest files, syntax-broken regex, & invalid schema)
+    const manifestIssues = await lintWorkspaceManifestLinks(dirs.srcDir);
     const compiledCard = await compileSrcToCard(dirs.srcDir);
-    const validation = validateCardStructure(compiledCard);
+    const validation = lintCompiledCard(compiledCard, { extraIssues: manifestIssues });
     if (!validation.valid) {
       throw new WorkspaceError(`角色卡校验未通过，拒绝写回酒馆：${validation.errors.join('；')}`, 400, 'CARD_VALIDATION_FAILED');
     }

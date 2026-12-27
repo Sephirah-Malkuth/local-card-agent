@@ -1,34 +1,21 @@
 import {
   DEFAULT_LIMITS,
-  PERMISSION_MODES,
-  REASONING_EFFORT_OPTIONS,
   TOOL_NAMES,
 } from '../../shared/constants.js';
 import { ASSET_UPLOAD_ACCEPT_ATTR } from '../attachment-upload.js';
-import { renderContextPopoverContent } from '../context-meter.js';
+import { createSharedComposerPopovers } from '../composer-popovers.js';
 import { createIcon } from '../icons.js';
 import {
-  fetchStChannelModels,
   inspectStContextSnapshot,
-  listStChannelModels,
   readMvuVariablesSnapshot,
 } from '../st-bridge.js';
-import {
-  getActiveApiSchemeSummary,
-  getActiveCustomProfile,
-  getActiveReasoningEffort,
-  setActiveCustomProfileModel,
-  setActiveReasoningEffort,
-  setStModelOverride,
-  updateProfileFetchedModels,
-  updateSettings,
-} from '../storage.js';
 import { estimateTokens, safeJsonPreview } from './message-renderer.js';
 
 /**
- * Manages all chat composer popovers (`@` 5-item quick mentions, file/asset upload menu,
- * ST/Custom model picker with in-place search-focus preservation, thinking effort selector,
- * context usage meter, and permission mode selector).
+ * Manages all chat composer popovers:
+ * - Semantic Quick-Edit Target Picker (1-turn direct edit for greetings / worldbook / regex / core fields)
+ * - `@` 5-item quick mentions & local file / asset upload menus
+ * - Shared Model / Thinking / Context / Permission popovers via `../composer-popovers.js`
  */
 export function createChatPopoverController({
   atPopover,
@@ -51,22 +38,159 @@ export function createChatPopoverController({
   onCloseGlobalPopovers,
 }) {
   let atPopoverOpen = false;
-  let atPopoverMode = 'root'; // 'root' | 'files' | 'recent' | 'upload-asset' | 'model' | 'thinking' | 'context' | 'permission'
-  let modelSearchQuery = '';
-  let fetchingModels = false;
-  let fetchModelsError = '';
-  let stModelsCache = [];
-  let stModelsSource = '';
+  let atPopoverMode = 'root'; // 'root' | 'quick-edit' | 'files' | 'recent' | 'upload-asset' | 'model' | 'thinking' | 'context' | 'permission'
   let pendingAssetUploadMode = 'asset'; // 'cover' | 'asset'
-  let activeModelsFetchCtrl = null;
-  let modelPickerRefs = null;
 
   function close() {
     atPopoverOpen = false;
     atPopoverMode = 'root';
-    modelPickerRefs = null;
+    shared.resetRefs();
     atPopover.style.display = 'none';
     syncPopoverButtonStates();
+  }
+
+  const shared = createSharedComposerPopovers({
+    popoverEl: atPopover,
+    apiClient,
+    getSettings,
+    isDestroyed,
+    isActiveMode: (mode) => atPopoverOpen && atPopoverMode === mode,
+    close,
+    syncControls: syncComposerControls,
+    syncContextRing,
+    onOpenSettings,
+    onSettingsChanged,
+    onCompactSession: () => {
+      close();
+      textarea.value = '请基于目前已完成的工作和源码变动，输出一份精炼的阶段进展与待办摘要（列出已改动文件路径、核心设定与下一步计划），方便我开启新会话继续开发。';
+      autoResizeTextarea();
+      syncContextRing();
+      textarea.focus();
+    },
+  });
+
+  async function readFullQuickTargetFile(relPath) {
+    const chunks = [];
+    let startLine = 1;
+    let totalLines = 0;
+    let endLine = 0;
+    for (let page = 0; page < 4; page += 1) {
+      const readRes = await apiClient.executeTool(getWorkspaceId(), TOOL_NAMES.READ_FILE, {
+        scope: 'card',
+        path: relPath,
+        start_line: startLine,
+        line_count: DEFAULT_LIMITS.READ_MAX_LINES,
+      });
+      const out = readRes?.output;
+      if (!out) break;
+      totalLines = Number(out.total_lines) || totalLines;
+      endLine = Number(out.end_line) || endLine;
+      if (typeof out.content === 'string') chunks.push(out.content);
+      if (!out.has_more) break;
+      startLine = endLine + 1;
+    }
+    return {
+      content: chunks.join('\n'),
+      range: totalLines > 0 ? `L1-${endLine || totalLines}/${totalLines}` : '',
+    };
+  }
+
+  async function openQuickEditPicker() {
+    atPopoverMode = 'quick-edit';
+    atPopover.innerHTML = '<div class="lca-muted" style="padding:8px;">正在读取当前角色卡结构（开场白 / 世界书 / 正则）...</div>';
+    if (typeof apiClient?.listCardQuickTargets !== 'function') {
+      openAtFilePicker();
+      return;
+    }
+    try {
+      const resp = await apiClient.listCardQuickTargets(getWorkspaceId());
+      if (isDestroyed() || !atPopoverOpen || atPopoverMode !== 'quick-edit') return;
+      atPopover.innerHTML = '';
+
+      const backItem = document.createElement('button');
+      backItem.type = 'button';
+      backItem.className = 'lca-at-item';
+      backItem.textContent = '← 返回快捷菜单';
+      backItem.addEventListener('click', () => openRoot());
+      atPopover.appendChild(backItem);
+
+      const groups = Array.isArray(resp?.groups) ? resp.groups : [];
+      if (groups.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'lca-muted';
+        empty.style.padding = '8px';
+        empty.textContent = '当前工作区尚未拆包角色卡，可先在「卡库」入库或新建空卡。';
+        atPopover.appendChild(empty);
+        return;
+      }
+
+      const tip = document.createElement('div');
+      tip.className = 'lca-ctx-note';
+      tip.style.padding = '4px 8px 6px';
+      tip.textContent = '点选单个条目后将直接附带全文，Agent 可跳过全库扫描、1 轮直达原地修改：';
+      atPopover.appendChild(tip);
+
+      const listScroll = document.createElement('div');
+      listScroll.style.maxHeight = '230px';
+      listScroll.style.overflowY = 'auto';
+
+      for (const grp of groups) {
+        const grpHead = document.createElement('div');
+        grpHead.className = 'lca-popover-head';
+        grpHead.style.padding = '6px 8px 3px';
+        grpHead.textContent = grp.label;
+        listScroll.appendChild(grpHead);
+
+        for (const item of grp.items || []) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lca-at-item';
+          const left = document.createElement('span');
+          left.style.fontWeight = '500';
+          left.textContent = item.label;
+          const right = document.createElement('span');
+          right.className = 'lca-muted';
+          right.textContent = item.hint || item.path;
+          btn.append(left, right);
+          btn.addEventListener('click', async () => {
+            close();
+            try {
+              const { content, range } = await readFullQuickTargetFile(item.path);
+              if (isDestroyed()) return;
+              const metaSummary = item.entryMeta
+                ? `世界书条目 #${item.entryMeta.id}｜${item.entryMeta.constant ? '常驻' : `关键词: ${(item.entryMeta.keys || []).join(', ') || '无'}`}｜位置=${item.entryMeta.position}｜启用=${item.entryMeta.enabled ? '是' : '否'}（元数据位于 ${item.metaPath}）`
+                : '';
+              addAttachment({
+                kind: 'quick_edit_target',
+                path: item.path,
+                range,
+                label: `快修: ${item.label}`,
+                chipLabel: `⚡快修:${item.label.slice(0, 14)}`,
+                metaSummary,
+                content,
+                tokens: estimateTokens(content),
+              });
+              if (!textarea.value.trim()) {
+                textarea.value = `请帮我修改「${item.label}」：`;
+                autoResizeTextarea();
+              }
+              textarea.focus();
+            } catch (err) {
+              if (!isDestroyed()) appendSystemNotice(`读取快修目标失败：${err.message}`, true);
+            }
+          });
+          listScroll.appendChild(btn);
+        }
+      }
+      atPopover.appendChild(listScroll);
+    } catch (err) {
+      if (isDestroyed() || !atPopoverOpen || atPopoverMode !== 'quick-edit') return;
+      atPopover.innerHTML = '';
+      const errDiv = document.createElement('div');
+      errDiv.className = 'lca-callout is-danger';
+      errDiv.textContent = `无法读取单点快修列表：${err.message}`;
+      atPopover.appendChild(errDiv);
+    }
   }
 
   async function openAtFilePicker() {
@@ -276,470 +400,36 @@ export function createChatPopoverController({
     textarea.focus();
   }
 
-  function updateChatModelPickerInPlace() {
-    if (!modelPickerRefs || !atPopoverOpen || atPopoverMode !== 'model') {
-      return;
-    }
-    const scheme = getActiveApiSchemeSummary();
-    const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
-    const expectedKey = scheme.isCustom ? `custom:${customProf?.id || ''}` : `st:${scheme.source || ''}`;
-    if (modelPickerRefs.key !== expectedKey) {
-      openModelPicker(false);
-      return;
-    }
-    const { pullBtn, errSlot, renderList } = modelPickerRefs;
-    pullBtn.disabled = fetchingModels;
-    pullBtn.textContent = fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型');
-    errSlot.innerHTML = '';
-    if (fetchModelsError) {
-      const errDiv = document.createElement('div');
-      errDiv.className = `lca-callout ${scheme.isCustom ? 'is-danger' : 'is-warn'}`;
-      errDiv.textContent = fetchModelsError;
-      errSlot.appendChild(errDiv);
-    }
-    renderList();
-  }
-
-  async function fetchStModelsForChatPicker() {
-    if (fetchingModels) return;
-    fetchingModels = true;
-    fetchModelsError = '';
-    activeModelsFetchCtrl?.abort();
-    const ctrl = new AbortController();
-    activeModelsFetchCtrl = ctrl;
-    updateChatModelPickerInPlace();
-    try {
-      const res = await fetchStChannelModels({ signal: ctrl.signal });
-      if (isDestroyed() || activeModelsFetchCtrl !== ctrl) return;
-      stModelsSource = res.source;
-      stModelsCache = res.models || [];
-      if (res.warning) fetchModelsError = res.warning;
-    } catch (err) {
-      if (isDestroyed() || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
-      fetchModelsError = err?.message || '拉取酒馆模型列表失败';
-    } finally {
-      if (activeModelsFetchCtrl === ctrl) {
-        activeModelsFetchCtrl = null;
-        fetchingModels = false;
-        if (!isDestroyed() && atPopoverOpen && atPopoverMode === 'model') {
-          updateChatModelPickerInPlace();
-        }
-      }
-    }
-  }
-
-  async function fetchModelsForChatPicker() {
-    const prof = getActiveCustomProfile();
-    if (!prof?.baseUrl || !apiClient?.fetchCustomModels || fetchingModels) return;
-    const targetProfId = prof.id;
-    fetchingModels = true;
-    fetchModelsError = '';
-    activeModelsFetchCtrl?.abort();
-    const ctrl = new AbortController();
-    activeModelsFetchCtrl = ctrl;
-    updateChatModelPickerInPlace();
-    try {
-      const res = await apiClient.fetchCustomModels(
-        { baseUrl: prof.baseUrl, apiKey: prof.apiKey || '' },
-        ctrl.signal,
-      );
-      if (isDestroyed() || activeModelsFetchCtrl !== ctrl) return;
-      const ids = (res?.models || []).map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
-      updateProfileFetchedModels(targetProfId, ids);
-      if (ids.length === 0 && getActiveCustomProfile()?.id === targetProfId) {
-        fetchModelsError = '上游返回了空模型列表，可在设置中手动输入。';
-      }
-    } catch (err) {
-      if (isDestroyed() || activeModelsFetchCtrl !== ctrl || err?.name === 'AbortError') return;
-      if (getActiveCustomProfile()?.id === targetProfId) {
-        fetchModelsError = err?.message || '拉取模型列表失败';
-      }
-    } finally {
-      if (activeModelsFetchCtrl === ctrl) {
-        activeModelsFetchCtrl = null;
-        fetchingModels = false;
-        if (!isDestroyed() && atPopoverOpen && atPopoverMode === 'model') {
-          updateChatModelPickerInPlace();
-        }
-      }
-    }
-  }
-
   function openModelPicker(autoFetchIfEmpty = true, { resetSearch = false } = {}) {
-    if (resetSearch) {
-      modelSearchQuery = '';
-      fetchModelsError = '';
-    }
     onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'model';
-    modelPickerRefs = null;
-    atPopover.style.display = 'block';
-    atPopover.innerHTML = '';
     syncPopoverButtonStates();
-
-    const scheme = getActiveApiSchemeSummary();
-    const customProf = scheme.isCustom ? getActiveCustomProfile() : null;
-
-    const head = document.createElement('div');
-    head.className = 'lca-popover-head';
-    const title = document.createElement('span');
-    title.textContent = scheme.isCustom ? `选择模型 · ${scheme.name}` : `选择模型 · 酒馆通道 (${scheme.source || 'st'})`;
-    head.appendChild(title);
-
-    const pullBtn = document.createElement('button');
-    pullBtn.type = 'button';
-    pullBtn.className = 'lca-btn is-sm';
-    pullBtn.disabled = fetchingModels;
-    pullBtn.textContent = fetchingModels ? '拉取中...' : (scheme.isCustom ? '拉取模型' : '拉取酒馆模型');
-    pullBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (scheme.isCustom) fetchModelsForChatPicker();
-      else fetchStModelsForChatPicker();
-    });
-    head.appendChild(pullBtn);
-    atPopover.appendChild(head);
-
-    const errSlot = document.createElement('div');
-
-    if (!scheme.isCustom) {
-      const localSt = listStChannelModels();
-      if (stModelsSource !== localSt.source || stModelsCache.length === 0) {
-        stModelsSource = localSt.source;
-        stModelsCache = localSt.models;
-      }
-
-      const followBtn = document.createElement('button');
-      followBtn.type = 'button';
-      followBtn.className = 'lca-popover-item';
-      const followBox = document.createElement('div');
-      followBox.style.minWidth = '0';
-      followBox.style.flex = '1';
-      const fTitle = document.createElement('div');
-      fTitle.style.fontWeight = !scheme.isModelOverridden ? '500' : '400';
-      fTitle.textContent = `跟随酒馆当前模型 (${scheme.stFollowModel || '未检测到'})`;
-      const fSub = document.createElement('div');
-      fSub.className = 'lca-popover-item-sub';
-      fSub.textContent = '留空局部覆写，默认跟随酒馆自身模型';
-      followBox.append(fTitle, fSub);
-      followBtn.appendChild(followBox);
-      if (!scheme.isModelOverridden) {
-        const dot = document.createElement('span');
-        dot.className = 'lca-halo-dot';
-        followBtn.appendChild(dot);
-      }
-      followBtn.addEventListener('click', () => {
-        setStModelOverride('');
-        close();
-        syncComposerControls();
-        onSettingsChanged?.();
-      });
-      atPopover.appendChild(followBtn);
-
-      const listWrap = document.createElement('div');
-      listWrap.style.maxHeight = '160px';
-      listWrap.style.overflowY = 'auto';
-
-      const renderStList = () => {
-        listWrap.innerHTML = '';
-        const liveScheme = getActiveApiSchemeSummary();
-        const stIds = stModelsCache.map((m) => (typeof m === 'string' ? m : m.id)).filter(Boolean);
-        const q = modelSearchQuery.trim().toLowerCase();
-        const filtered = q ? stIds.filter((id) => id.toLowerCase().includes(q)) : stIds;
-        if (filtered.length === 0) {
-          const empty = document.createElement('div');
-          empty.className = 'lca-muted';
-          empty.style.padding = '6px 8px';
-          empty.textContent = stIds.length === 0
-            ? '未从酒馆面板读取到模型列表，可点右上「拉取酒馆模型」或在上方直接输入模型 ID 局部覆写。'
-            : '未匹配到已有模型，可点击下方选项直接使用输入值覆写。';
-          listWrap.appendChild(empty);
-        } else {
-          for (const id of filtered.slice(0, 80)) {
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'lca-popover-item';
-            const isCur = liveScheme.isModelOverridden && liveScheme.stModelOverride === id;
-            const lbl = document.createElement('span');
-            lbl.style.fontFamily = 'var(--lca-mono)';
-            lbl.style.fontSize = '12px';
-            lbl.style.fontWeight = isCur ? '500' : '400';
-            lbl.style.overflow = 'hidden';
-            lbl.style.textOverflow = 'ellipsis';
-            lbl.style.whiteSpace = 'nowrap';
-            lbl.textContent = id;
-            btn.appendChild(lbl);
-            if (isCur) {
-              const dot = document.createElement('span');
-              dot.className = 'lca-halo-dot';
-              btn.appendChild(dot);
-            }
-            btn.addEventListener('click', () => {
-              setStModelOverride(id);
-              close();
-              syncComposerControls();
-              onSettingsChanged?.();
-            });
-            listWrap.appendChild(btn);
-          }
-        }
-        const manualId = modelSearchQuery.trim();
-        if (manualId && !filtered.includes(manualId)) {
-          const manualBtn = document.createElement('button');
-          manualBtn.type = 'button';
-          manualBtn.className = 'lca-popover-item';
-          manualBtn.textContent = `使用局部覆写：${manualId}`;
-          manualBtn.addEventListener('click', () => {
-            setStModelOverride(manualId);
-            close();
-            syncComposerControls();
-            onSettingsChanged?.();
-          });
-          listWrap.appendChild(manualBtn);
-        }
-      };
-
-      const searchInp = document.createElement('input');
-      searchInp.className = 'lca-input';
-      searchInp.style.height = '32px';
-      searchInp.style.margin = '4px 0 6px';
-      searchInp.style.fontSize = '12.5px';
-      searchInp.placeholder = '筛选或输入局部覆写模型 ID（不改酒馆设置）...';
-      searchInp.value = modelSearchQuery;
-      searchInp.addEventListener('input', (e) => {
-        modelSearchQuery = e.target.value;
-        renderStList();
-      });
-
-      modelPickerRefs = { key: `st:${scheme.source || ''}`, pullBtn, errSlot, listWrap, searchInp, renderList: renderStList };
-      updateChatModelPickerInPlace();
-      atPopover.append(errSlot, searchInp, listWrap);
-
-      const sep = document.createElement('div');
-      sep.className = 'lca-popover-sep';
-      const note = document.createElement('div');
-      note.className = 'lca-ctx-note';
-      note.textContent = '局部覆写仅作用于本插件，严禁修改酒馆全局配置。';
-      const goBtn = document.createElement('button');
-      goBtn.type = 'button';
-      goBtn.className = 'lca-popover-item';
-      goBtn.textContent = '前往 API 方案管理...';
-      goBtn.addEventListener('click', () => {
-        close();
-        onOpenSettings?.('api');
-      });
-      atPopover.append(sep, note, goBtn);
-      return;
-    }
-
-    if (!customProf?.baseUrl) {
-      const warn = document.createElement('div');
-      warn.className = 'lca-callout is-warn';
-      warn.textContent = '当前自定义方案尚未填写 Base URL，请先在设置中配置。';
-      atPopover.appendChild(warn);
-      return;
-    }
-
-    const listWrap = document.createElement('div');
-    listWrap.style.maxHeight = '180px';
-    listWrap.style.overflowY = 'auto';
-
-    const renderList = () => {
-      listWrap.innerHTML = '';
-      const profNow = getActiveCustomProfile();
-      const cached = Array.isArray(profNow?.fetchedModelsCache) ? profNow.fetchedModelsCache : [];
-      if (fetchingModels && cached.length === 0) {
-        const loadingDiv = document.createElement('div');
-        loadingDiv.className = 'lca-muted';
-        loadingDiv.style.padding = '8px';
-        loadingDiv.textContent = '正在拉取上游 /models 列表...';
-        listWrap.appendChild(loadingDiv);
-        return;
-      }
-      const q = modelSearchQuery.trim().toLowerCase();
-      const filtered = q ? cached.filter((id) => id.toLowerCase().includes(q)) : cached;
-      if (filtered.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'lca-muted';
-        empty.style.padding = '8px';
-        empty.textContent = cached.length === 0 ? '暂无缓存模型，点击「拉取模型」获取最新列表。' : '未匹配到模型。';
-        listWrap.appendChild(empty);
-        return;
-      }
-      for (const id of filtered.slice(0, 80)) {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'lca-popover-item';
-        const isCur = id === (profNow?.model || '');
-        const lbl = document.createElement('span');
-        lbl.style.fontFamily = 'var(--lca-mono)';
-        lbl.style.fontSize = '12px';
-        lbl.style.fontWeight = isCur ? '500' : '400';
-        lbl.style.overflow = 'hidden';
-        lbl.style.textOverflow = 'ellipsis';
-        lbl.style.whiteSpace = 'nowrap';
-        lbl.textContent = id;
-        btn.appendChild(lbl);
-        if (isCur) {
-          const dot = document.createElement('span');
-          dot.className = 'lca-halo-dot';
-          btn.appendChild(dot);
-        }
-        btn.addEventListener('click', () => {
-          setActiveCustomProfileModel(id);
-          close();
-          syncComposerControls();
-          onSettingsChanged?.();
-        });
-        listWrap.appendChild(btn);
-      }
-    };
-
-    const searchInp = document.createElement('input');
-    searchInp.className = 'lca-input';
-    searchInp.style.height = '32px';
-    searchInp.style.margin = '4px 0 6px';
-    searchInp.style.fontSize = '12.5px';
-    searchInp.placeholder = '筛选模型名称...';
-    searchInp.value = modelSearchQuery;
-    searchInp.addEventListener('input', (e) => {
-      modelSearchQuery = e.target.value;
-      renderList();
-    });
-
-    modelPickerRefs = { key: `custom:${customProf.id}`, pullBtn, errSlot, listWrap, searchInp, renderList };
-    updateChatModelPickerInPlace();
-    atPopover.append(errSlot, searchInp, listWrap);
-
-    const cachedInitial = Array.isArray(customProf.fetchedModelsCache) ? customProf.fetchedModelsCache : [];
-    if (autoFetchIfEmpty && cachedInitial.length === 0 && !fetchingModels) {
-      fetchModelsForChatPicker();
-    }
+    shared.renderModelPicker({ autoFetchIfEmpty, resetSearch });
   }
 
   function openThinking() {
     onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'thinking';
-    modelPickerRefs = null;
-    atPopover.style.display = 'block';
-    atPopover.innerHTML = '';
     syncPopoverButtonStates();
-
-    const head = document.createElement('div');
-    head.className = 'lca-popover-head';
-    head.textContent = '思考档位（AUTO 默认不传入思考参数）';
-    atPopover.appendChild(head);
-
-    const currentEffort = getActiveReasoningEffort();
-    for (const opt of REASONING_EFFORT_OPTIONS) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'lca-popover-item';
-      const active = (currentEffort || '') === opt.value;
-      const lbl = document.createElement('span');
-      lbl.style.fontWeight = active ? '500' : '400';
-      lbl.textContent = opt.label;
-      btn.appendChild(lbl);
-      if (active) {
-        const dot = document.createElement('span');
-        dot.className = 'lca-halo-dot';
-        btn.appendChild(dot);
-      }
-      btn.addEventListener('click', () => {
-        setActiveReasoningEffort(opt.value);
-        close();
-        syncComposerControls();
-        onSettingsChanged?.();
-      });
-      atPopover.appendChild(btn);
-    }
+    shared.renderThinkingPicker();
   }
 
   function openContext() {
     onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'context';
-    modelPickerRefs = null;
-    atPopover.style.display = 'block';
     syncPopoverButtonStates();
-    const usage = syncContextRing();
-    renderContextPopoverContent(atPopover, usage, {
-      onWindowChanged: () => {
-        onSettingsChanged?.();
-        openContext();
-      },
-      onCompactSession: () => {
-        close();
-        textarea.value = '请基于目前已完成的工作和源码变动，输出一份精炼的阶段进展与待办摘要（列出已改动文件路径、核心设定与下一步计划），方便我开启新会话继续开发。';
-        autoResizeTextarea();
-        syncContextRing();
-        textarea.focus();
-      },
-    });
+    shared.renderContextPicker();
   }
 
   function openPermission() {
     onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'permission';
-    modelPickerRefs = null;
-    atPopover.style.display = 'block';
-    atPopover.innerHTML = '';
     syncPopoverButtonStates();
-
-    const head = document.createElement('div');
-    head.className = 'lca-popover-head';
-    head.textContent = '工具读写权限档位';
-    atPopover.appendChild(head);
-
-    const curPerm = getSettings()?.permissionMode || PERMISSION_MODES.WORKSPACE_AUTO;
-    const perms = [
-      {
-        value: PERMISSION_MODES.WORKSPACE_AUTO,
-        title: '工作区自动放行（推荐）',
-        desc: '源码内自动读写与校验，回写酒馆前仍需确认',
-      },
-      {
-        value: PERMISSION_MODES.STRICT,
-        title: '严格确认模式',
-        desc: '每次写文件、改文件或执行校验均弹窗批准',
-      },
-      {
-        value: PERMISSION_MODES.READ_ONLY,
-        title: '纯只读问答（完全禁写）',
-        desc: '仅可只读检索源码与上下文，屏蔽 write / edit / 校验工具',
-      },
-    ];
-    for (const pm of perms) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'lca-popover-item';
-      const active = curPerm === pm.value;
-      const box = document.createElement('div');
-      box.style.minWidth = '0';
-      box.style.flex = '1';
-      const t = document.createElement('div');
-      t.style.fontWeight = active ? '500' : '400';
-      t.textContent = pm.title;
-      const d = document.createElement('div');
-      d.className = 'lca-popover-item-sub';
-      d.textContent = pm.desc;
-      box.append(t, d);
-      btn.appendChild(box);
-      if (active) {
-        const dot = document.createElement('span');
-        dot.className = 'lca-halo-dot';
-        btn.appendChild(dot);
-      }
-      btn.addEventListener('click', () => {
-        updateSettings({ permissionMode: pm.value });
-        close();
-        syncComposerControls();
-        onSettingsChanged?.();
-      });
-      atPopover.appendChild(btn);
-    }
+    shared.renderPermissionPicker();
   }
 
   function openAssetUploadMenu() {
@@ -794,12 +484,19 @@ export function createChatPopoverController({
     onCloseGlobalPopovers?.();
     atPopoverOpen = true;
     atPopoverMode = 'root';
-    modelPickerRefs = null;
+    shared.resetRefs();
     atPopover.style.display = 'block';
     atPopover.innerHTML = '';
     syncPopoverButtonStates();
 
     const items = [
+      {
+        icon: 'spark',
+        label: '单点快修（开场白 / 世界书 / 正则）',
+        hint: '直接锁定单条目标，跳过全库扫描省 Token',
+        enabled: true,
+        onClick: () => openQuickEditPicker(),
+      },
       {
         icon: 'paperclip',
         label: '上传本地附件（文本 / 图片）',
@@ -880,10 +577,7 @@ export function createChatPopoverController({
 
   function refreshActivePopover({ schemeOnly = false } = {}) {
     if (schemeOnly) {
-      activeModelsFetchCtrl?.abort('SCHEME_CHANGED');
-      activeModelsFetchCtrl = null;
-      fetchingModels = false;
-      fetchModelsError = '';
+      shared.abortModelsFetch('SCHEME_CHANGED');
     }
     if (atPopoverOpen) {
       if (atPopoverMode === 'model') openModelPicker(false);
@@ -894,9 +588,7 @@ export function createChatPopoverController({
   }
 
   function destroy() {
-    activeModelsFetchCtrl?.abort('VIEW_UNMOUNTED');
-    activeModelsFetchCtrl = null;
-    modelPickerRefs = null;
+    shared.destroy();
   }
 
   return {
@@ -905,6 +597,7 @@ export function createChatPopoverController({
     getPendingAssetUploadMode: () => pendingAssetUploadMode,
     close,
     openRoot,
+    openQuickEditPicker,
     openModelPicker,
     openThinking,
     openContext,

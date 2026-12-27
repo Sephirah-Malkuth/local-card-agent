@@ -2202,3 +2202,98 @@
   .lca-ide-center-pane { flex: 1 1 auto; border-right: 1px solid var(--lca-border); }
   .lca-ide-chat-pane { flex: 0 0 340px; }
 }
+
+/* ── Tri-Format Card Export Dropdown (PNG / JSON / Source ZIP) ── */
+.lca-shell .lca-export-dropdown {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.lca-shell .lca-export-trigger {
+  gap: 4px;
+}
+
+.lca-shell .lca-export-trigger.is-open {
+  background: var(--lca-surface-hover);
+  border-color: var(--lca-text-subtle);
+}
+
+.lca-shell .lca-export-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 65;
+  width: min(296px, calc(100vw - 36px));
+  max-width: min(312px, calc(100vw - 28px));
+  max-height: min(320px, max(150px, calc(var(--lca-vv-height, 100dvh) - 96px)));
+  overflow-y: auto;
+  background: var(--lca-bg);
+  border: 1px solid var(--lca-border-strong);
+  border-radius: 14px;
+  box-shadow: var(--lca-shadow-pop);
+  padding: 5px;
+  display: none;
+}
+
+.lca-shell .lca-export-menu.is-open {
+  display: block;
+}
+
+.lca-shell .lca-export-menu.is-align-right {
+  left: auto;
+  right: 0;
+}
+
+.lca-shell .lca-export-menu.is-up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.lca-shell .lca-export-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--lca-text);
+  transition: background-color 120ms ease;
+}
+
+.lca-shell .lca-export-item:hover {
+  background: var(--lca-surface-hover);
+}
+
+.lca-shell .lca-export-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.lca-shell .lca-export-item-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lca-shell .lca-export-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--lca-text);
+  line-height: 1.35;
+}
+
+.lca-shell .lca-export-item-desc {
+  font-size: 11.5px;
+  color: var(--lca-text-muted);
+  line-height: 1.4;
+  white-space: normal;
+  word-break: break-word;
+}

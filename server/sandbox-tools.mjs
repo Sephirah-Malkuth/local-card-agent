@@ -17,8 +17,11 @@ import {
   fileExists,
   withCardLock,
 } from './user-workspace.mjs';
-import { validateCardStructure } from './png-card.mjs';
-import { compileSrcToCard } from './card-library.mjs';
+import {
+  compileSrcToCard,
+  lintCompiledCard,
+  lintWorkspaceManifestLinks,
+} from './card-library.mjs';
 
 export { withCardLock };
 
@@ -412,14 +415,16 @@ function validateTwCardExtraArgs(rawArgsJson) {
 
 async function runNodeCardCheckFallback(dirs, subcommand, reasonNote) {
   try {
+    const manifestIssues = await lintWorkspaceManifestLinks(dirs.srcDir);
     const candidate = await compileSrcToCard(dirs.srcDir);
-    const validation = validateCardStructure(candidate);
+    const validation = lintCompiledCard(candidate, { extraIssues: manifestIssues });
     return {
       subcommand,
       engine: 'node-fallback',
       exit_code: validation.valid ? 0 : 1,
       stdout: JSON.stringify({
         ...validation,
+        engine: 'node-fallback',
         fallbackReason: reasonNote,
         termuxHint: '手机 Termux 如需完整 Python tw_card.py 工具链，可选运行 pkg install python。',
       }, null, 2),

@@ -1,3 +1,4 @@
+import { createExportMenuController } from './export-menu.js';
 import { createIcon } from './icons.js';
 import { refreshStCachesAfterApply } from './st-bridge.js';
 
@@ -183,18 +184,117 @@ export function renderDiffHunksElement(diffData) {
   return box;
 }
 
+function buildLintFixPrompt(chk) {
+  const lines = ['请帮我修复以下零 Token 静态预检发现的问题（请先核对对应文件再精准修改，修完后重新校验）：'];
+  if (Array.isArray(chk?.errors) && chk.errors.length > 0) {
+    lines.push('', '【阻断错误（必须修复）】');
+    chk.errors.forEach((e, idx) => lines.push(`${idx + 1}. ${e}`));
+  }
+  if (Array.isArray(chk?.warnings) && chk.warnings.length > 0) {
+    lines.push('', '【高频坑提示（请酌情优化）】');
+    chk.warnings.slice(0, 12).forEach((w, idx) => lines.push(`${idx + 1}. ${w}`));
+  }
+  return lines.join('\n');
+}
+
+function renderLintResultCallout(chk, { onFixWithAgent = null } = {}) {
+  const errCount = Array.isArray(chk?.errors) ? chk.errors.length : 0;
+  const warnCount = Array.isArray(chk?.warnings) ? chk.warnings.length : 0;
+  const tone = !chk?.valid ? 'is-danger' : (warnCount > 0 ? 'is-warn' : 'is-info');
+  const box = el('div', { className: `lca-callout ${tone}` });
+
+  const head = el('div', {
+    style: { fontWeight: '600', marginBottom: (errCount + warnCount > 0) ? '4px' : '0' },
+    textContent: chk?.valid
+      ? `零 Token 静态预检通过：开场白 ${chk.stats?.greetings || 1}、世界书 ${chk.stats?.worldbookEntries || 0} 条、正则 ${chk.stats?.regexScripts || 0} 条${warnCount > 0 ? `（含 ${warnCount} 条提示）` : ''}`
+      : `静态预检发现 ${errCount} 个阻断错误${warnCount > 0 ? `、${warnCount} 条提示` : ''}`,
+  });
+  box.appendChild(head);
+
+  if (errCount > 0) {
+    for (const errText of chk.errors.slice(0, 8)) {
+      box.appendChild(el('div', { style: { fontSize: '12px', lineHeight: '1.45' }, textContent: `• [错误] ${errText}` }));
+    }
+  }
+  if (warnCount > 0) {
+    for (const warnText of chk.warnings.slice(0, 8)) {
+      box.appendChild(el('div', { style: { fontSize: '12px', lineHeight: '1.45' }, textContent: `• [提示] ${warnText}` }));
+    }
+  }
+
+  if ((errCount > 0 || warnCount > 0) && typeof onFixWithAgent === 'function') {
+    box.appendChild(el('div', { className: 'lca-row', style: { marginTop: '8px' } }, [
+      el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm is-primary',
+        textContent: '一键带问题交 Agent 修复',
+        onClick: () => onFixWithAgent(buildLintFixPrompt(chk)),
+      }),
+    ]));
+  }
+  return box;
+}
+
 /**
  * Lazy-loading collapsible Diff file item: does NOT fetch file diff until user clicks to expand!
+ * Includes a two-click per-file Revert action to discard individual file changes back to `.baseline/`.
  */
-export function createLazyDiffFileRow({ apiClient, workspaceId, file }) {
+export function createLazyDiffFileRow({ apiClient, workspaceId, file, onReverted = null }) {
   let loaded = false;
   let loading = false;
+  let confirmRevert = false;
+  let reverting = false;
 
   const statusBadge = file.status === 'added'
     ? { text: '新增', cls: 'is-ok' }
     : (file.status === 'deleted' ? { text: '删除', cls: 'is-danger' } : { text: '修改', cls: 'is-accent' });
 
   const bodySlot = el('div', { className: 'lca-diff-file-slot' });
+
+  const revertBtn = typeof apiClient?.revertCardFileDiff === 'function'
+    ? el('button', {
+        type: 'button',
+        className: 'lca-btn is-sm',
+        style: { padding: '2px 7px', fontSize: '11px', marginLeft: '4px' },
+        title: '仅撤销此单个文件的改动（恢复至上次同步基线）',
+        textContent: '撤销',
+        onClick: async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (reverting) return;
+          if (!confirmRevert) {
+            confirmRevert = true;
+            revertBtn.classList.add('is-danger');
+            revertBtn.textContent = '确认撤销';
+            setTimeout(() => {
+              if (confirmRevert && !reverting) {
+                confirmRevert = false;
+                revertBtn.classList.remove('is-danger');
+                revertBtn.textContent = '撤销';
+              }
+            }, 3500);
+            return;
+          }
+          reverting = true;
+          revertBtn.disabled = true;
+          revertBtn.textContent = '撤销中...';
+          try {
+            const res = await apiClient.revertCardFileDiff(workspaceId, file.path);
+            onReverted?.(res);
+          } catch (err) {
+            confirmRevert = false;
+            reverting = false;
+            revertBtn.disabled = false;
+            revertBtn.classList.remove('is-danger');
+            revertBtn.textContent = '撤销';
+            bodySlot.replaceChildren(el('div', {
+              className: 'lca-callout is-danger',
+              textContent: `单文件撤销失败：${err?.message || err}`,
+            }));
+          }
+        },
+      })
+    : null;
 
   const details = el('details', { className: 'lca-diff-file' }, [
     el('summary', { className: 'lca-diff-file-summary' }, [
@@ -209,6 +309,7 @@ export function createLazyDiffFileRow({ apiClient, workspaceId, file }) {
         !file.binary && file.largeFile ? el('span', { className: 'lca-pill is-warn', textContent: '±5折叠' }) : null,
         !file.binary ? el('span', { className: 'lca-diff-stat-add', textContent: `+${file.addedLines}` }) : null,
         !file.binary ? el('span', { className: 'lca-diff-stat-del', textContent: `-${file.removedLines}` }) : null,
+        revertBtn,
       ]),
     ]),
     bodySlot,
@@ -270,11 +371,13 @@ export async function executeHotApplyFlow({ apiClient, workspaceId, modalParent,
 export async function createChatChangeSummaryCard({
   apiClient,
   workspaceId,
+  summary: prefetchedSummary = null,
   modalParent,
   signal = null,
   onApplied,
+  onFixWithAgent = null,
 }) {
-  const summary = await apiClient.getCardDiffSummary(workspaceId);
+  const summary = prefetchedSummary || await apiClient.getCardDiffSummary(workspaceId);
   if (signal?.aborted || !summary?.hasChanges) return null;
 
   let applying = false;
@@ -307,10 +410,23 @@ export async function createChatChangeSummaryCard({
     listWrap.appendChild(el('div', {
       className: 'lca-muted',
       style: { marginBottom: '6px' },
-      textContent: '默认折叠，点击任意文件名才懒加载红绿 Diff（大文件自动 ±5 行折叠）。确认无误后点击下方按钮原地热回写酒馆：',
+      textContent: '默认折叠，点击任意文件名才懒加载红绿 Diff（支持单文件撤销）。确认无误后点击下方按钮原地热回写酒馆：',
     }));
     for (const file of summary.files) {
-      listWrap.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file }));
+      const row = createLazyDiffFileRow({
+        apiClient,
+        workspaceId,
+        file,
+        onReverted: () => {
+          row.remove();
+          statusEl.replaceChildren(el('div', {
+            className: 'lca-callout is-info',
+            textContent: `已撤销「${file.path}」的未应用改动（恢复至上次同步基线）。`,
+          }));
+          onApplied?.({ action: 'reverted_single_file', path: file.path });
+        },
+      });
+      listWrap.appendChild(row);
     }
   }
   details.appendChild(listWrap);
@@ -354,20 +470,14 @@ export async function createChatChangeSummaryCard({
   const checkBtn = el('button', {
     type: 'button',
     className: 'lca-btn is-sm',
-    textContent: '结构校验',
+    textContent: '0 Token 静态预检',
     onClick: async () => {
       statusEl.innerHTML = '';
       try {
         const chk = await apiClient.checkCard(workspaceId);
-        const text = chk.valid
-          ? `校验通过 (${chk.engine})：开场白 ${chk.stats?.greetings || 1}、世界书 ${chk.stats?.worldbookEntries || 0} 条、正则 ${chk.stats?.regexScripts || 0} 条${chk.warnings?.length ? `（提示：${chk.warnings.join('；')}）` : ''}。`
-          : `校验发现问题：${(chk.errors || []).join('；')}`;
-        statusEl.replaceChildren(el('div', {
-          className: `lca-callout ${chk.valid ? 'is-info' : 'is-danger'}`,
-          textContent: text,
-        }));
+        statusEl.replaceChildren(renderLintResultCallout(chk, { onFixWithAgent }));
       } catch (err) {
-        statusEl.replaceChildren(el('div', { className: 'lca-callout is-danger', textContent: `校验失败：${err.message}` }));
+        statusEl.replaceChildren(el('div', { className: 'lca-callout is-danger', textContent: `预检失败：${err.message}` }));
       }
     },
   });
@@ -391,10 +501,16 @@ export function createDiffAndCheckpointsView(container, {
   onBack = null,
   onApplied = null,
   onRestored = null,
+  onFixWithAgent = null,
+  onCloseGlobalPopovers = null,
 }) {
   let tab = initialTab;
   let diffSummary = null;
   let cpData = null;
+  let lastLintResult = null;
+  let wbSimInput = '';
+  let wbSimResult = null;
+  let wbSimBusy = false;
   let loading = true;
   let loadSeq = 0;
   let banner = '';
@@ -407,6 +523,24 @@ export function createDiffAndCheckpointsView(container, {
   container.innerHTML = '';
   const scrollEl = el('div', { className: 'lca-scroll' });
   container.appendChild(scrollEl);
+
+  const exportMenu = createExportMenuController({
+    apiClient,
+    getScrollContainer: () => scrollEl,
+    onCloseGlobalPopovers,
+    onSuccess: ({ message }) => {
+      if (destroyed) return;
+      banner = message;
+      bannerIsErr = false;
+      render();
+    },
+    onError: ({ message }) => {
+      if (destroyed) return;
+      banner = message;
+      bannerIsErr = true;
+      render();
+    },
+  });
 
   async function loadAll({ silent = false } = {}) {
     const seq = ++loadSeq;
@@ -436,6 +570,7 @@ export function createDiffAndCheckpointsView(container, {
 
   function render() {
     if (destroyed) return;
+    exportMenu.beginRender();
     const prevTop = scrollEl.scrollTop;
     const frag = document.createDocumentFragment();
 
@@ -490,40 +625,84 @@ export function createDiffAndCheckpointsView(container, {
         }));
       } else {
         if (diffSummary.hasCustomCover) {
-          card.appendChild(el('div', {
+          const coverRow = el('div', {
             className: 'lca-callout is-info',
-            textContent: '检测到已上传的自定义角色卡封面 PNG（.backups/custom-cover.png），原卡永久备份不受影响；点击下方「确认应用回酒馆」后立即生效。',
-          }));
+            style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+          }, [
+            el('span', { textContent: '检测到已上传的自定义角色卡封面 PNG（.backups/custom-cover.png），原卡永久备份不受影响。' }),
+            typeof apiClient?.revertCardFileDiff === 'function'
+              ? el('button', {
+                  type: 'button',
+                  className: 'lca-btn is-sm',
+                  textContent: '撤销封面',
+                  onClick: async () => {
+                    try {
+                      await apiClient.revertCardFileDiff(workspaceId, '.backups/custom-cover.png');
+                      if (destroyed) return;
+                      banner = '已撤销待应用的自定义封面 PNG。';
+                      bannerIsErr = false;
+                      await loadAll({ silent: true });
+                    } catch (err) {
+                      if (destroyed) return;
+                      banner = `撤销封面失败：${err.message}`;
+                      bannerIsErr = true;
+                      render();
+                    }
+                  },
+                })
+              : null,
+          ]);
+          card.appendChild(coverRow);
         }
         if (diffSummary.files.length > 0) {
           card.appendChild(el('div', {
             className: 'lca-muted',
             style: { marginBottom: '8px' },
-            textContent: `共 ${diffSummary.fileCount} 个文件变更（+${diffSummary.totalAdded} / -${diffSummary.totalRemoved}）。点击单个文件按需加载 Diff：`,
+            textContent: `共 ${diffSummary.fileCount} 个文件变更（+${diffSummary.totalAdded} / -${diffSummary.totalRemoved}）。点击单个文件按需加载 Diff，可按文件单独撤销：`,
           }));
           for (const f of diffSummary.files) {
-            card.appendChild(createLazyDiffFileRow({ apiClient, workspaceId, file: f }));
+            card.appendChild(createLazyDiffFileRow({
+              apiClient,
+              workspaceId,
+              file: f,
+              onReverted: async () => {
+                if (destroyed) return;
+                banner = `已撤销「${f.path}」的未应用改动（已恢复至基线）。`;
+                bannerIsErr = false;
+                onRestored?.({ action: 'reverted_single_file', path: f.path });
+                await loadAll({ silent: true });
+              },
+            }));
           }
         }
       }
 
-      card.appendChild(el('div', { className: 'lca-row', style: { marginTop: '12px', justifyContent: 'flex-end' } }, [
+      if (lastLintResult) {
+        card.appendChild(renderLintResultCallout(lastLintResult, {
+          onFixWithAgent: typeof onFixWithAgent === 'function'
+            ? (prompt) => onFixWithAgent({ workspaceId, prompt })
+            : null,
+        }));
+      }
+
+      card.appendChild(el('div', { className: 'lca-row', style: { marginTop: '12px', justifyContent: 'flex-end', flexWrap: 'wrap' } }, [
+        exportMenu.hasExportSupport()
+          ? exportMenu.createDropdown(workspaceId, { key: `diff:${workspaceId}`, align: 'right' })
+          : null,
         el('button', {
           type: 'button',
           className: 'lca-btn is-sm',
-          textContent: '结构校验',
+          textContent: '0 Token 静态预检',
           onClick: async () => {
             try {
               const chk = await apiClient.checkCard(workspaceId);
               if (destroyed) return;
-              banner = chk.valid
-                ? `结构校验通过（${chk.engine}）：开场白 ${chk.stats?.greetings || 1}、世界书 ${chk.stats?.worldbookEntries || 0} 条。`
-                : `校验失败：${(chk.errors || []).join('；')}`;
-              bannerIsErr = !chk.valid;
+              lastLintResult = chk;
+              banner = '';
               render();
             } catch (err) {
               if (destroyed) return;
-              banner = `校验出错：${err.message}`;
+              banner = `预检出错：${err.message}`;
               bannerIsErr = true;
               render();
             }
@@ -546,6 +725,7 @@ export function createDiffAndCheckpointsView(container, {
               });
               if (destroyed) return;
               if (!res?.cancelled) {
+                lastLintResult = null;
                 banner = res.action === 'overwrote_src_from_st'
                   ? `已以酒馆最新覆盖源码（检查点 ${res.checkpointId}）。`
                   : `已原地热回写至酒馆「${res.stAvatar}」${res.worldUpdated ? ` + 世界书「${res.boundWorldName}」` : ''}，已自动创建检查点 ${res.checkpointId}。`;
@@ -565,6 +745,79 @@ export function createDiffAndCheckpointsView(container, {
         }),
       ]));
       frag.appendChild(card);
+
+      // Compact collapsible 0-Token Worldbook Trigger Simulator
+      if (typeof apiClient?.simulateCardWorldbook === 'function') {
+        const simCard = el('div', { className: 'lca-card' });
+        const simFold = el('details', { className: 'lca-fold', open: Boolean(wbSimResult) });
+        simFold.appendChild(el('summary', { className: 'lca-fold-summary' }, [
+          el('span', { textContent: '0 Token 世界书触发词模拟' }),
+          el('span', { className: 'lca-pill', textContent: wbSimResult ? `命中 ${wbSimResult.triggeredCount} 条 (~${wbSimResult.estimatedTokens} tok)` : '零消耗' }),
+        ]));
+        const simBody = el('div', { className: 'lca-fold-body' });
+        simBody.appendChild(el('div', {
+          className: 'lca-muted',
+          style: { marginBottom: '6px' },
+          textContent: '输入一句模拟玩家台词，本地 0 Token 实测会激活哪些常驻/关键词世界书条目及 Token 占用：',
+        }));
+        const simRow = el('div', { className: 'lca-row', style: { gap: '6px', marginBottom: '8px' } }, [
+          el('input', {
+            className: 'lca-input',
+            style: { flex: '1', minWidth: '0' },
+            placeholder: '例如：我抽出黑刀，问起昨夜旧城区的线索...',
+            value: wbSimInput,
+            onInput: (e) => { wbSimInput = e.target.value; },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            disabled: wbSimBusy,
+            textContent: wbSimBusy ? '模拟中...' : '立即测试',
+            onClick: async () => {
+              wbSimBusy = true;
+              render();
+              try {
+                wbSimResult = await apiClient.simulateCardWorldbook(workspaceId, wbSimInput);
+              } catch (err) {
+                if (!destroyed) {
+                  banner = `触发模拟失败：${err.message}`;
+                  bannerIsErr = true;
+                }
+              } finally {
+                wbSimBusy = false;
+                if (!destroyed) render();
+              }
+            },
+          }),
+        ]);
+        simBody.appendChild(simRow);
+
+        if (wbSimResult) {
+          simBody.appendChild(el('div', {
+            className: 'lca-muted',
+            style: { marginBottom: '6px' },
+            textContent: `启用条目 ${wbSimResult.enabledEntries}/${wbSimResult.totalEntries} · 命中 ${wbSimResult.triggeredCount} 条（常驻 ${wbSimResult.constantCount} + 关键词 ${wbSimResult.keywordCount}）· 预计注入 ~${wbSimResult.estimatedTokens} tok`,
+          }));
+          if (wbSimResult.triggered.length === 0) {
+            simBody.appendChild(el('div', { className: 'lca-empty-inline', textContent: '当前样本文本未触发任何世界书条目。' }));
+          } else {
+            const trigList = el('div', { className: 'lca-session-list' });
+            for (const item of wbSimResult.triggered.slice(0, 30)) {
+              trigList.appendChild(el('div', { className: 'lca-session-item', style: { padding: '6px 10px' } }, [
+                el('div', { className: 'lca-session-title-row' }, [
+                  el('span', { className: 'lca-session-title', textContent: item.comment }),
+                  el('span', { className: `lca-pill ${item.reason === 'constant' ? 'is-accent' : 'is-ok'}`, textContent: item.reason === 'constant' ? '常驻' : `命中: ${(item.matchedKeys || []).slice(0, 3).join(', ')}` }),
+                ]),
+                el('div', { className: 'lca-muted', style: { fontSize: '11.5px', marginTop: '2px' }, textContent: `位置=${item.position} · 顺序=${item.order} · ~${item.tokens} tok (${item.charLength} 字)` }),
+              ]));
+            }
+            simBody.appendChild(trigList);
+          }
+        }
+        simFold.appendChild(simBody);
+        simCard.appendChild(simFold);
+        frag.appendChild(simCard);
+      }
     } else {
       // Checkpoints Time Machine
       const cpCard = el('div', { className: 'lca-card' });
@@ -698,8 +951,15 @@ export function createDiffAndCheckpointsView(container, {
       tab = nextTab;
       render();
     },
+    closePopovers() {
+      exportMenu.close();
+    },
+    handleEscape() {
+      return exportMenu.handleEscape();
+    },
     destroy() {
       destroyed = true;
+      exportMenu.destroy();
       viewAbortCtrl.abort('VIEW_UNMOUNTED');
       container.innerHTML = '';
     },

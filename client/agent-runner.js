@@ -642,7 +642,8 @@ export function createAgentRunner({
 
     let stepIndex = Number(session.stepCount) || 0;
     let formatRetries = 0;
-    let compactedThisRun = false;
+    let lastCompactedTurn = -Infinity;
+    let lastOverflowCompactedTurn = -Infinity;
     const touchedFiles = new Set(session.touchedFiles || []);
     // Ephemeral in-memory cache mapping persisted `lca-media://<id>` refs back to live dataUrls
     // during multi-step runs without ever storing raw base64 inside `.sessions/<sid>.json`
@@ -747,8 +748,18 @@ export function createAgentRunner({
       }
     };
 
-    const performLayer2Compaction = async ({ reason, liveSettings, forceDeterministic = false }) => {
-      if (compactedThisRun) return { compacted: false };
+    const performLayer2Compaction = async ({
+      reason,
+      liveSettings,
+      forceDeterministic = false,
+      turnIndex = 0,
+      isOverflowRetry = false,
+    }) => {
+      if (isOverflowRetry) {
+        if (lastOverflowCompactedTurn === turnIndex) return { compacted: false };
+      } else if (turnIndex - lastCompactedTurn < DEFAULT_LIMITS.CONTEXT_COMPACT_COOLDOWN_STEPS) {
+        return { compacted: false };
+      }
       const split = selectCompactionSplit(session.messages, {
         keepRecent: DEFAULT_LIMITS.CONTEXT_COMPACT_KEEP_RECENT,
       });
@@ -837,7 +848,10 @@ export function createAgentRunner({
         });
       }
 
-      compactedThisRun = true;
+      lastCompactedTurn = turnIndex;
+      if (isOverflowRetry) {
+        lastOverflowCompactedTurn = turnIndex;
+      }
       callbacks.onUsageUpdate?.(session.lastUsage || null, session);
       callbacks.onContextCompacted?.({
         layer: 2,
@@ -887,10 +901,18 @@ export function createAgentRunner({
           twInstalled,
         });
 
-        // Layer 2: Automatic history archival + summary compaction at >=85% context window
+        // Layer 2: Automatic history archival + summary compaction at >=85% context window (repeatable after cooldown)
         const preCtx = evalContextUsage();
-        if (!compactedThisRun && preCtx.ratio >= DEFAULT_LIMITS.CONTEXT_COMPACT_THRESHOLD) {
-          await performLayer2Compaction({ reason: 'threshold_85', liveSettings });
+        if (
+          turn - lastCompactedTurn >= DEFAULT_LIMITS.CONTEXT_COMPACT_COOLDOWN_STEPS
+          && preCtx.ratio >= DEFAULT_LIMITS.CONTEXT_COMPACT_THRESHOLD
+        ) {
+          await performLayer2Compaction({
+            reason: 'threshold_85',
+            liveSettings,
+            turnIndex: turn,
+            isOverflowRetry: false,
+          });
           await hydrateLatestUserMediaIfNeeded();
         }
 
@@ -950,13 +972,15 @@ export function createAgentRunner({
           if (
             !signal.aborted
             && llmErr?.name !== 'AbortError'
-            && !compactedThisRun
+            && lastOverflowCompactedTurn !== turn
             && isContextLengthExceededError(llmErr)
           ) {
             const recovered = await performLayer2Compaction({
               reason: 'upstream_context_overflow',
               liveSettings,
               forceDeterministic: true,
+              turnIndex: turn,
+              isOverflowRetry: true,
             });
             if (recovered.compacted) {
               await hydrateLatestUserMediaIfNeeded();

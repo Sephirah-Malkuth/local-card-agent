@@ -208,6 +208,16 @@ export function formatUserMessageWithAttachments(userText, attachments = []) {
   const textBlocks = textAtts.map((att) => {
     const label = att.label || att.path || '上下文引用';
     const kind = att.kind || 'file';
+    if (kind === 'quick_edit_target') {
+      const metaLine = att.metaSummary ? `\n元数据摘要：${att.metaSummary}` : '';
+      return [
+        `[定向单点快修目标: ${att.path}${att.range ? ` (${att.range})` : ''}]`,
+        `说明：用户已锁定此目标文件并提供完整全文，除非确需查阅关联条目，请直接调用 edit_file 或 write_file 修改该文件，避免多余的 list_files / read_file 往返。${metaLine}`,
+        '```',
+        att.content,
+        '```',
+      ].join('\n');
+    }
     const prefix = kind === 'file'
       ? `[引用文件: ${att.path}${att.range ? ` (${att.range})` : ''}]`
       : `[${label}${att.range ? ` (${att.range})` : ''}]`;

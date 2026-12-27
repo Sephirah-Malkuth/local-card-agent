@@ -1,4 +1,5 @@
 import { CHANNEL_MODES } from '../shared/constants.js';
+import { getMainApi } from './st-bridge.js';
 import { getSettings, updateSettings } from './storage.js';
 
 export const ENABLE_ENV_COMMANDS = Object.freeze([
@@ -427,11 +428,32 @@ export function renderOnboardingView(container, {
       card.appendChild(footer);
     } else {
       const settings = getSettings();
+      const mainApi = getMainApi();
+      const stChannelUnsupported = Boolean(mainApi && mainApi !== 'openai');
 
       const title = document.createElement('div');
       title.className = 'lca-card-title';
       title.innerHTML = '<span>第 3 / 3 步 · API 与预设破限指引</span><span class="lca-pill is-accent">最后一步</span>';
       card.appendChild(title);
+
+      if (stChannelUnsupported) {
+        const apiAlert = document.createElement('div');
+        apiAlert.className = 'lca-callout is-danger';
+        apiAlert.style.marginBottom = '8px';
+        const apiAlertText = document.createElement('div');
+        apiAlertText.style.marginBottom = '6px';
+        apiAlertText.textContent = `检测到当前酒馆主 API 为 "${mainApi}"（非 Chat Completion / openai）。复用酒馆同款通道仅支持 Chat Completion，建议直接切换至自定义独立 API，或先在酒馆切回 Chat Completion。`;
+        const switchCustomBtn = document.createElement('button');
+        switchCustomBtn.type = 'button';
+        switchCustomBtn.className = 'lca-btn is-sm is-primary';
+        switchCustomBtn.textContent = '一键切换自定义 API 并前往配置';
+        switchCustomBtn.addEventListener('click', () => {
+          updateSettings({ channel: CHANNEL_MODES.CUSTOM, onboardingCompleted: true });
+          onOpenSettings?.('api');
+        });
+        apiAlert.append(apiAlertText, switchCustomBtn);
+        card.appendChild(apiAlert);
+      }
 
       const warnBox = document.createElement('div');
       warnBox.className = 'lca-callout is-warn';
@@ -448,8 +470,8 @@ export function renderOnboardingView(container, {
       stOpt.innerHTML = `
         <input type="radio" name="lca_onboard_channel" value="${CHANNEL_MODES.ST}" ${settings.channel !== CHANNEL_MODES.CUSTOM ? 'checked' : ''} />
         <div class="lca-check-meta">
-          <div class="lca-check-title">复用酒馆同款 API（推荐，默认）</div>
-          <div class="lca-check-preview">直接经由浏览器同源接口复用酒馆模型、反代与已装破限插件</div>
+          <div class="lca-check-title">复用酒馆同款 API${stChannelUnsupported ? `（当前 ${mainApi} 不兼容）` : '（推荐，默认）'}</div>
+          <div class="lca-check-preview">${stChannelUnsupported ? '需先将酒馆主 API 切至 Chat Completion (openai)，否则请选择下方自定义通道' : '直接经由浏览器同源接口复用酒馆模型、反代与已装破限插件'}</div>
         </div>
       `;
 

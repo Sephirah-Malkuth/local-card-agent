@@ -1,4 +1,5 @@
 import { DEFAULT_WORKSPACE_ID } from '../shared/constants.js';
+import { createExportMenuController } from './export-menu.js';
 import { createIcon } from './icons.js';
 import { getSettings, updateSettings } from './storage.js';
 
@@ -50,12 +51,16 @@ export function createCardLibraryView(container, {
   onOpenWorkspaceDiff,
   onOpenWorkspaceIde,
   onWorkspaceChanged,
+  onCloseGlobalPopovers = null,
 }) {
   let workspaces = [];
   let stCharacters = [];
   let loading = true;
   let hasLoadedOnce = false;
   let loadSeq = 0;
+  let stCharsLoading = false;
+  let stCharsLoaded = false;
+  let stCharsSeq = 0;
   let activePanel = ['workspaces', 'import', 'blank'].includes(initialPanel) ? initialPanel : 'workspaces';
   let charSearch = '';
   let importingAvatar = '';
@@ -69,6 +74,56 @@ export function createCardLibraryView(container, {
   const scrollEl = el('div', { className: 'lca-scroll' });
   container.appendChild(scrollEl);
 
+  const exportMenu = createExportMenuController({
+    apiClient,
+    getScrollContainer: () => scrollEl,
+    onCloseGlobalPopovers,
+    onSuccess: ({ message }) => {
+      if (destroyed) return;
+      statusMsg = message;
+      isErrorMsg = false;
+      render();
+    },
+    onError: ({ message }) => {
+      if (destroyed) return;
+      statusMsg = message;
+      isErrorMsg = true;
+      render();
+    },
+  });
+
+  async function loadStCharactersLazy({ force = false, silent = false } = {}) {
+    const health = getHealth?.();
+    if (!health?.ok) {
+      stCharacters = [];
+      stCharsLoading = false;
+      stCharsLoaded = false;
+      render();
+      return;
+    }
+    if (stCharsLoaded && !force) return;
+    const seq = ++stCharsSeq;
+    if (!silent) {
+      stCharsLoading = true;
+      render();
+    }
+    try {
+      const charsResp = await apiClient.listStCharacters();
+      if (destroyed || seq !== stCharsSeq) return;
+      stCharacters = charsResp?.characters || [];
+      stCharsLoaded = true;
+    } catch (err) {
+      if (destroyed || seq !== stCharsSeq) return;
+      statusMsg = `加载酒馆角色卡列表失败：${err.message}`;
+      isErrorMsg = true;
+    } finally {
+      if (!destroyed && seq === stCharsSeq) {
+        stCharsLoading = false;
+        render();
+      }
+    }
+  }
+
   async function loadAll({ silent = false } = {}) {
     const seq = ++loadSeq;
     const health = getHealth?.();
@@ -77,6 +132,7 @@ export function createCardLibraryView(container, {
       hasLoadedOnce = true;
       workspaces = [];
       stCharacters = [];
+      stCharsLoaded = false;
       render();
       return;
     }
@@ -85,13 +141,9 @@ export function createCardLibraryView(container, {
       render();
     }
     try {
-      const [wsResp, charsResp] = await Promise.all([
-        apiClient.listWorkspaces(),
-        apiClient.listStCharacters().catch(() => ({ characters: [] })),
-      ]);
+      const wsResp = await apiClient.listWorkspaces();
       if (destroyed || seq !== loadSeq) return;
       workspaces = wsResp?.workspaces || [];
-      stCharacters = charsResp?.characters || [];
       hasLoadedOnce = true;
     } catch (err) {
       if (destroyed || seq !== loadSeq) return;
@@ -102,6 +154,10 @@ export function createCardLibraryView(container, {
         loading = false;
         render();
       }
+    }
+    // Lazy-load ST character PNG directory ONLY when the Import tab is active
+    if (activePanel === 'import') {
+      await loadStCharactersLazy({ force: !silent, silent });
     }
   }
 
@@ -188,6 +244,7 @@ export function createCardLibraryView(container, {
 
   function render() {
     if (destroyed) return;
+    exportMenu.beginRender();
     const prevScrollTop = scrollEl.scrollTop;
     const settings = getSettings();
     const activeWs = settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
@@ -228,8 +285,12 @@ export function createCardLibraryView(container, {
       el('button', {
         type: 'button',
         className: `lca-tab-btn ${activePanel === 'import' ? 'is-active' : ''}`,
-        textContent: `酒馆卡入库 (${stCharacters.length})`,
-        onClick: () => { activePanel = 'import'; render(); },
+        textContent: stCharsLoaded ? `酒馆卡入库 (${stCharacters.length})` : '酒馆卡入库',
+        onClick: () => {
+          activePanel = 'import';
+          render();
+          loadStCharactersLazy();
+        },
       }),
       el('button', {
         type: 'button',
@@ -266,6 +327,14 @@ export function createCardLibraryView(container, {
       const listHost = el('div');
       const renderCharList = () => {
         listHost.innerHTML = '';
+        if (stCharsLoading && !stCharsLoaded) {
+          listHost.appendChild(el('div', {
+            className: 'lca-muted',
+            style: { padding: '8px 0' },
+            textContent: '正在按需扫描酒馆角色卡目录（已启用轻量元数据缓存）...',
+          }));
+          return;
+        }
         const q = charSearch.trim().toLowerCase();
         const filtered = q
           ? stCharacters.filter((c) =>
@@ -406,7 +475,11 @@ export function createCardLibraryView(container, {
             type: 'button',
             className: 'lca-btn is-sm',
             textContent: '从酒馆入库',
-            onClick: () => { activePanel = 'import'; render(); },
+            onClick: () => {
+              activePanel = 'import';
+              render();
+              loadStCharactersLazy();
+            },
           }),
           el('button', {
             type: 'button',
@@ -496,6 +569,30 @@ export function createCardLibraryView(container, {
                     },
                   })
                 : null,
+              exportMenu.hasExportSupport()
+                ? exportMenu.createDropdown(ws.id, { key: ws.id, align: 'auto' })
+                : null,
+              el('button', {
+                type: 'button',
+                className: 'lca-btn is-sm',
+                title: '复制脱敏源码目录路径（不暴露云酒馆绝对路径）',
+                textContent: '复制路径',
+                onClick: async () => {
+                  const safeDisplayPath = `${storagePath}/cards/${ws.id}/src`;
+                  try {
+                    await navigator.clipboard.writeText(safeDisplayPath);
+                    if (destroyed) return;
+                    statusMsg = `已复制工作区源码路径：${safeDisplayPath}`;
+                    isErrorMsg = false;
+                    render();
+                  } catch {
+                    if (destroyed) return;
+                    statusMsg = `工作区源码路径：${safeDisplayPath}`;
+                    isErrorMsg = false;
+                    render();
+                  }
+                },
+              }),
             ]),
           ]));
         }
@@ -521,8 +618,15 @@ export function createCardLibraryView(container, {
     refresh() {
       return loadAll({ silent: true });
     },
+    closePopovers() {
+      exportMenu.close();
+    },
+    handleEscape() {
+      return exportMenu.handleEscape();
+    },
     destroy() {
       destroyed = true;
+      exportMenu.destroy();
       container.innerHTML = '';
     },
   };
