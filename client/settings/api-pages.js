@@ -41,14 +41,7 @@ export function renderApiSubPage(scroll, settings, ctx) {
   const isCustomActive = settings.channel === CHANNEL_MODES.CUSTOM;
   const isStProfileActive = settings.channel === CHANNEL_MODES.ST_PROFILE && stProfiles.length > 0;
   const isFollowStActive = !isCustomActive && !isStProfileActive;
-  const activeStProf = isStProfileActive ? getActiveStProfile() : null;
-  const effectiveActiveStId = activeStProf?.id || '';
   const effectiveActiveCustomId = isCustomActive ? (getActiveCustomProfile()?.id || '') : '';
-
-  if (activeStProf && state.stProfileParamsDraftId !== activeStProf.id) {
-    state.stProfileParamsDraftId = activeStProf.id;
-    state.stProfileParamsDraft = { ...normalizeLlmParams(activeStProf.params) };
-  }
 
   scroll.appendChild(makeSubHeader('API 与模型方案', {
     onBack: () => navigateTo('root'),
@@ -136,113 +129,148 @@ export function renderApiSubPage(scroll, settings, ctx) {
   }));
   scroll.appendChild(stCard);
 
-  // ── Mode 2: Native ST Connection Profiles (read directly from ST plug / Connection Manager) ──
+  // ── Mode 2: Native ST Connection Profiles (single dropdown reading directly from ST plug / Connection Manager) ──
+  const selectedStProf = stProfiles.length > 0
+    ? (getActiveStProfile() || getStProfileById(stProfiles[0].id) || { ...stProfiles[0], modelOverride: '', effectiveModel: stProfiles[0].model || stProfiles[0].source, params: DEFAULT_LLM_PARAMS })
+    : null;
+  if (selectedStProf && state.stProfileParamsDraftId !== selectedStProf.id) {
+    state.stProfileParamsDraftId = selectedStProf.id;
+    state.stProfileParamsDraft = { ...normalizeLlmParams(selectedStProf.params) };
+  }
+
   const stProfCard = el('div', { className: `lca-card lca-scheme-card ${isStProfileActive ? 'is-active' : ''}` });
   stProfCard.appendChild(el('div', { className: 'lca-card-title' }, [
-    el('span', { textContent: `酒馆穿透方案 · 读取酒馆已存连接配置 (${stProfiles.length})` }),
-    el('button', {
-      type: 'button',
-      className: 'lca-btn is-sm',
-      textContent: '刷新酒馆配置',
-      onClick: async () => {
-        await hydrateStProxyPresets();
-        const latest = listStConnectionProfiles();
-        notifyChange(
-          latest.disabled
-            ? '酒馆已禁用「连接配置（Connection Manager）」扩展，请先在酒馆扩展管理启用。'
-            : `已从酒馆本体「插头 → 连接配置」刷新读取到 ${latest.profiles.length} 个可用 Chat Completion 方案。`,
-        );
-      },
-    }),
+    el('span', { textContent: '酒馆穿透方案（读取酒馆插头已保存方案 · 穿透拦截插件）' }),
+    isStProfileActive
+      ? el('span', { className: 'lca-pill is-accent', textContent: '当前启用' })
+      : (selectedStProf
+        ? el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm is-primary',
+            textContent: '切换启用',
+            onClick: () => {
+              updateSettings({
+                channel: CHANNEL_MODES.ST_PROFILE,
+                activeStProfileId: selectedStProf.id,
+              });
+              state.stProfileParamsDraftId = selectedStProf.id;
+              state.stProfileParamsDraft = { ...normalizeLlmParams(selectedStProf.params) };
+              notifyChange(`已切换启用酒馆连接配置「${selectedStProf.name}」（穿透双马尾等拦截插件，不改酒馆全局设置）。`);
+            },
+          })
+        : el('span', { className: 'lca-pill', textContent: '0 个配置' })),
   ]));
 
   stProfCard.appendChild(el('div', {
     className: 'lca-muted',
     style: { marginBottom: '10px' },
-    textContent: '（直接读取酒馆本体「插头 → 连接配置」已保存方案 · 穿透双马尾等拦截插件 · 复用该方案在酒馆里存好的 Key 与地址 · 不改酒馆全局设置）如需新增或修改，请在酒馆顶栏「插头」里填写并保存方案后点击右上角「刷新酒馆配置」。',
+    textContent: '（直接从下方下拉栏选用你在酒馆顶栏「插头 → 连接配置」里保存好的方案 · 穿透双马尾等拦截插件 · 复用该方案在酒馆里存好的 Key 与地址 · 切换不改酒馆全局设置）',
   }));
 
+  const refreshStProfilesBtn = el('button', {
+    type: 'button',
+    className: 'lca-btn is-sm',
+    textContent: '刷新酒馆配置',
+    onClick: async () => {
+      await hydrateStProxyPresets();
+      const latest = listStConnectionProfiles();
+      notifyChange(
+        latest.disabled
+          ? '酒馆已禁用「连接配置（Connection Manager）」扩展，请先在酒馆扩展管理启用。'
+          : `已从酒馆本体「插头 → 连接配置」刷新读取到 ${latest.profiles.length} 个可用 Chat Completion 方案。`,
+      );
+    },
+  });
+
   if (cmInfo.disabled) {
-    stProfCard.appendChild(el('div', {
-      className: 'lca-callout is-warn',
-      textContent: '酒馆当前已禁用内置「连接配置（Connection Manager）」扩展，无法读取已保存方案。请先在酒馆扩展管理中启用，再点右上角刷新。',
-    }));
+    stProfCard.appendChild(el('div', { className: 'lca-callout is-warn' }, [
+      el('div', {
+        style: { marginBottom: '6px' },
+        textContent: '酒馆当前已禁用内置「连接配置（Connection Manager）」扩展，无法读取已保存方案。请先在酒馆扩展管理中启用后再刷新。',
+      }),
+      refreshStProfilesBtn,
+    ]));
   } else if (stProfiles.length === 0) {
-    stProfCard.appendChild(el('div', {
-      className: 'lca-empty-inline',
-      textContent: '暂未检测到酒馆本体保存的 Chat Completion 连接配置。请先在酒馆顶栏「插头（API 连接）→ 连接配置」里填写并保存方案，保存后点击右上角「刷新酒馆配置」即可直接点选启用。',
-    }));
+    stProfCard.appendChild(el('div', { className: 'lca-empty-inline' }, [
+      el('div', {
+        style: { marginBottom: '8px' },
+        textContent: '暂未检测到酒馆本体保存的 Chat Completion 连接配置。请先在酒馆顶栏「插头（API 连接）→ 连接配置」里填写并保存方案，保存后点击下方刷新即可从下拉栏选择。',
+      }),
+      refreshStProfilesBtn,
+    ]));
   } else {
-    const stListEl = el('div', { className: 'lca-session-list' });
-    for (const rawSp of stProfiles) {
-      const sp = getStProfileById(rawSp.id) || { ...rawSp, modelOverride: '', effectiveModel: rawSp.model || rawSp.source, params: DEFAULT_LLM_PARAMS };
-      const isActive = isStProfileActive && sp.id === effectiveActiveStId;
-      const paramCnt = Object.keys(pickExplicitLlmParams(sp.params)).length;
+    const profileSelect = el('select', {
+      className: 'lca-select',
+      'aria-label': '选择酒馆已保存的连接配置',
+      onChange: (e) => {
+        const nextId = String(e.target.value || '').trim();
+        if (!nextId) return;
+        const picked = getStProfileById(nextId);
+        updateSettings({
+          channel: CHANNEL_MODES.ST_PROFILE,
+          activeStProfileId: nextId,
+        });
+        state.stProfileParamsDraftId = nextId;
+        state.stProfileParamsDraft = { ...normalizeLlmParams(picked?.params) };
+        notifyChange(`已切换启用酒馆连接配置「${picked?.name || nextId}」（穿透双马尾等拦截插件，不改酒馆全局设置）。`);
+      },
+    }, stProfiles.map((sp) => el('option', {
+      value: sp.id,
+      textContent: `${sp.name} (${sp.source} · ${sp.model || '沿用酒馆模型'})`,
+    })));
+    profileSelect.value = selectedStProf?.id || stProfiles[0].id;
 
-      stListEl.appendChild(el('div', { className: `lca-session-item ${isActive ? 'is-selected' : ''}` }, [
-        el('div', { className: 'lca-session-title-row' }, [
-          el('span', { className: 'lca-session-title', textContent: sp.name }),
-          el('div', { className: 'lca-row', style: { gap: '4px' } }, [
-            isActive ? el('span', { className: 'lca-pill is-accent', textContent: '当前启用' }) : null,
-            el('span', { className: 'lca-pill is-accent', textContent: '穿透拦截' }),
-          ]),
-        ]),
-        el('div', { className: 'lca-row', style: { margin: '4px 0 8px 0', gap: '6px' } }, [
-          el('span', { className: 'lca-pill', textContent: `来源: ${sp.source}` }),
-          el('span', { className: 'lca-pill', textContent: sp.model || '沿用酒馆模型' }),
-          sp.modelOverride ? el('span', { className: 'lca-pill is-ok', textContent: `本插件覆写: ${sp.modelOverride}` }) : null,
-          sp.proxyName ? el('span', { className: 'lca-pill', textContent: `代理: ${sp.proxyName}` }) : null,
-          paramCnt > 0 ? el('span', { className: 'lca-pill is-accent', textContent: `参数 ${paramCnt} 项` }) : el('span', { className: 'lca-pill', textContent: '参数全默认' }),
-          sp.apiUrl ? el('span', { className: 'lca-muted', textContent: maskOrigin(sp.apiUrl) }) : null,
-        ]),
-        el('div', { className: 'lca-row' }, [
-          !isActive
-            ? el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm is-primary',
-                textContent: '启用',
-                onClick: () => {
-                  updateSettings({
-                    channel: CHANNEL_MODES.ST_PROFILE,
-                    activeStProfileId: sp.id,
-                  });
-                  state.stProfileParamsDraftId = sp.id;
-                  state.stProfileParamsDraft = { ...normalizeLlmParams(sp.params) };
-                  notifyChange(`已切换启用酒馆连接配置「${sp.name}」（穿透双马尾等拦截插件，不改酒馆全局设置）。`);
-                },
-              })
-            : null,
-          sp.modelOverride
-            ? el('button', {
-                type: 'button',
-                className: 'lca-btn is-sm',
-                textContent: '恢复方案模型',
-                onClick: () => {
-                  setStProfileModelOverride(sp.id, '');
-                  notifyChange(`已清除「${sp.name}」的局部模型覆写，恢复跟随酒馆连接配置模型。`);
-                },
-              })
-            : null,
-        ]),
+    stProfCard.appendChild(el('div', { className: 'lca-field', style: { marginBottom: '8px' } }, [
+      el('div', { className: 'lca-row', style: { justifyContent: 'space-between', marginBottom: '4px' } }, [
+        el('label', { style: { marginBottom: '0' }, textContent: `选择酒馆已保存的 API 方案（共 ${stProfiles.length} 个）` }),
+        refreshStProfilesBtn,
+      ]),
+      profileSelect,
+    ]));
+
+    if (selectedStProf) {
+      const paramCnt = Object.keys(pickExplicitLlmParams(selectedStProf.params)).length;
+      stProfCard.appendChild(el('div', { className: 'lca-row', style: { margin: '2px 0 8px 0', gap: '6px', flexWrap: 'wrap' } }, [
+        el('span', { className: 'lca-pill is-accent', textContent: '穿透拦截' }),
+        el('span', { className: 'lca-pill', textContent: `来源: ${selectedStProf.source}` }),
+        el('span', { className: 'lca-pill', textContent: selectedStProf.model || '沿用酒馆模型' }),
+        selectedStProf.proxyName ? el('span', { className: 'lca-pill', textContent: `代理: ${selectedStProf.proxyName}` }) : null,
+        paramCnt > 0 ? el('span', { className: 'lca-pill is-accent', textContent: `参数 ${paramCnt} 项` }) : el('span', { className: 'lca-pill', textContent: '参数全默认' }),
+        selectedStProf.apiUrl ? el('span', { className: 'lca-muted', textContent: maskOrigin(selectedStProf.apiUrl) }) : null,
       ]));
-    }
-    stProfCard.appendChild(stListEl);
 
-    if (activeStProf) {
+      if (selectedStProf.modelOverride) {
+        stProfCard.appendChild(el('div', {
+          className: 'lca-callout is-info',
+          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+        }, [
+          el('span', { textContent: `本插件局部模型覆写：${selectedStProf.modelOverride}（仅作用于本插件，未修改酒馆连接配置）` }),
+          el('button', {
+            type: 'button',
+            className: 'lca-btn is-sm',
+            textContent: '恢复方案模型',
+            onClick: () => {
+              setStProfileModelOverride(selectedStProf.id, '');
+              notifyChange(`已清除「${selectedStProf.name}」的局部模型覆写，恢复跟随酒馆连接配置模型。`);
+            },
+          }),
+        ]));
+      }
+
       stProfCard.appendChild(buildParamsFoldSection({
         foldId: 'st-profile-params',
         openFolds: state.openFolds,
-        title: `当前方案「${activeStProf.name}」· 高级生成参数（仅作用于本插件，默认全留空）`,
+        title: `所选方案「${selectedStProf.name}」· 高级生成参数（仅作用于本插件，默认全留空）`,
         draftParams: state.stProfileParamsDraft,
         onSaveInline: (normalized) => {
           state.stProfileParamsDraft = { ...normalized };
-          setStProfileParams(activeStProf.id, normalized);
-          notifyChange(`已保存酒馆连接配置「${activeStProf.name}」在本插件的可选生成参数（留空项绝不发送）。`);
+          setStProfileParams(selectedStProf.id, normalized);
+          notifyChange(`已保存酒馆连接配置「${selectedStProf.name}」在本插件的可选生成参数（留空项绝不发送）。`);
         },
         onClearAll: () => {
           state.stProfileParamsDraft = { ...DEFAULT_LLM_PARAMS };
-          setStProfileParams(activeStProf.id, { ...DEFAULT_LLM_PARAMS });
-          notifyChange(`已清空「${activeStProf.name}」的可选生成参数，恢复全默认不覆盖。`);
+          setStProfileParams(selectedStProf.id, { ...DEFAULT_LLM_PARAMS });
+          notifyChange(`已清空「${selectedStProf.name}」的可选生成参数，恢复全默认不覆盖。`);
         },
       }));
     }

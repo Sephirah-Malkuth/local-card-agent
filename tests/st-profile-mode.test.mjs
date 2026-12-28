@@ -775,7 +775,7 @@ test('UI verification: Settings API page pulls native ST Connection Profiles (NO
   const { doc, stExtSettings } = setupMockEnv(t);
   const cmSnap = JSON.stringify(stExtSettings.connectionManager);
 
-  // 1. Settings API page lists native ST plug profiles directly + has 刷新酒馆配置 + NO manual '+ 新建酒馆方案'
+  // 1. Settings API page renders a SINGLE <select> dropdown for native ST plug profiles + 刷新酒馆配置 + NO manual '+ 新建酒馆方案'
   const settingsHost = doc.createElement('div');
   const panel = renderSettingsPanel(settingsHost, {
     initialSubpage: 'api',
@@ -785,7 +785,8 @@ test('UI verification: Settings API page pulls native ST Connection Profiles (NO
 
   const apiText = settingsHost.textContent;
   assert.ok(apiText.includes('跟随酒馆当前 API'));
-  assert.ok(apiText.includes('酒馆穿透方案 · 读取酒馆已存连接配置 (4)'));
+  assert.ok(apiText.includes('酒馆穿透方案（读取酒馆插头已保存方案'));
+  assert.ok(apiText.includes('选择酒馆已保存的 API 方案（共 4 个）'));
   assert.ok(apiText.includes('自定义独立 API 方案'));
   assert.ok(apiText.includes('穿透双马尾等拦截插件'));
   assert.ok(apiText.includes('不穿透双马尾等拦截插件'));
@@ -798,16 +799,22 @@ test('UI verification: Settings API page pulls native ST Connection Profiles (NO
     'Settings API page MUST NOT ask users to manually create ST passthrough profiles — they come from ST plug!',
   );
 
+  // Verify there is a single <select> dropdown containing all 4 supported ST Connection Profiles
+  const stSelects = settingsHost.querySelectorAll('select').filter((s) => (s.getAttribute('aria-label') || '').includes('选择酒馆已保存的连接配置'));
+  assert.equal(stSelects.length, 1, 'ST passthrough mode MUST render a single dropdown selector');
+  assert.equal(stSelects[0].querySelectorAll('option').length, 4);
+
   // Click '刷新酒馆配置' button
   const refreshStBtn = settingsHost.querySelectorAll('button').find((b) => b.textContent === '刷新酒馆配置');
   assert.ok(refreshStBtn);
   await refreshStBtn.click();
   assert.ok(settingsHost.textContent.includes('刷新读取到 4 个可用'));
 
-  // Click first '启用' button inside ST Connection Profiles list -> activates cm_claude_1
-  const enableButtons = settingsHost.querySelectorAll('button').filter((b) => b.textContent === '启用');
-  assert.ok(enableButtons.length >= 1);
-  await enableButtons[0].click();
+  // Select cm_claude_1 directly from the dropdown -> activates ST_PROFILE mode immediately
+  const stSelectAfterRefresh = settingsHost.querySelectorAll('select').find((s) => (s.getAttribute('aria-label') || '').includes('选择酒馆已保存的连接配置'));
+  assert.ok(stSelectAfterRefresh);
+  stSelectAfterRefresh.value = 'cm_claude_1';
+  await stSelectAfterRefresh.dispatchEvent('change');
   assert.equal(getSettings().channel, CHANNEL_MODES.ST_PROFILE);
   assert.equal(getSettings().activeStProfileId, 'cm_claude_1');
   panel.destroy();
