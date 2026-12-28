@@ -1,6 +1,6 @@
 export const PLUGIN_ID = 'local-card-agent';
 export const PLUGIN_DISPLAY_NAME = '本地Agent写卡器';
-export const PLUGIN_VERSION = '0.4.0';
+export const PLUGIN_VERSION = '0.4.1';
 export const API_BASE = `/api/plugins/${PLUGIN_ID}`;
 
 export const TW_OFFICIAL = Object.freeze({

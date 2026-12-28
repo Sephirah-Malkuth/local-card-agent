@@ -1,14 +1,14 @@
 # NEXT · 本地Agent写卡器（`local-card-agent`）项目交接与全功能验收手册
 
 > 本文件为「本地Agent写卡器（`local-card-agent`）」的唯一权威进度与真机验收交接手册。
-> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收、手机真机首轮实测反馈专项修复（含全控件深浅主题隔离、缩小浮窗、实时流式思考/工具流动/粘滞跟底、子代理开关、项目安全删除与 UI 文案去内部术语），以及「三模式 API 方案（跟随酒馆当前 API / 酒馆穿透方案 / 自定义独立 API）」均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **124 / 124（22 套测试套件）全部通过**（当前 `manifest.json` 版本维持 `0.4.0`）。
+> **核心结论**：**Phase 1 → Phase 1.5 → Phase 2 → Phase 3 → Phase 4 全部代码端模块、真机实测前总检排雷、Antigravity 极简浅色/深色双主题 UI 视觉重塑、第 5 节全部 P0 / P1 / P2-7 代码项、全链路运行态交互/DOM/接口契约/异步竞态专项排雷、Batch 1 ～ Batch 5 修正优化、Batch 6 审计加固与轻量化迭代包、「导出 ▾（PNG / JSON / 源码 ZIP）」三合一导出优化、SillyTavern `v1.20.1` 定向兼容性修复与 TW `v3.3.2` / 无 Python 本地全链路模拟验收、手机真机首轮实测反馈专项修复（含全控件深浅主题隔离、缩小浮窗、实时流式思考/工具流动/粘滞跟底、子代理开关、项目安全删除与 UI 文案去内部术语）、「三模式 API 方案（跟随酒馆当前 API / 酒馆穿透方案 / 自定义独立 API）」，以及「一键重试上一轮与历史节点回退重发」均已落盘收口**，全仓库语法零报错、`node --test tests/*.test.mjs` **124 / 124（22 套测试套件）全部通过**（当前版本 `v0.4.1`）。
 
 ---
 
 ## 1. 仓库与当前状态快照
 
 - **项目名称 / 插件 ID**：本地Agent写卡器 / `local-card-agent`
-- **当前版本**：`0.4.0`（`manifest.json` 与 `shared/constants.js` 一致）
+- **当前版本**：`0.4.1`（`manifest.json` 与 `shared/constants.js` 一致）
 - **作者**：`AnomTokyo`
 - **本地工作区根目录**：`/root/workspace/基于TW的酒馆内Agent写卡插件/`
 - **GitHub 公开仓库**：`https://github.com/Sephirah-Malkuth/local-card-agent`（`origin` 已绑定，`main` 分支）
@@ -92,7 +92,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.0` + 生命周期钩子）、单例入口、Antigravity 极简浅色/深色隔离样式（`.lca-shell` 作用域、零模糊） |
+| `manifest.json` / `index.js` / `style.css` | ST 1.19+ 扩展清单（`v0.4.1` + 生命周期钩子）、单例入口、Antigravity 极简浅色/深色隔离样式（`.lca-shell` 作用域、零模糊） |
 | `client/icons.js` / `client/attachment-upload.js` / `client/context-meter.js` | 统一 `1.5px` 单色细线内联 SVG 图标集、本地文本附件读取估算器与底栏环状上下文/总 Token 查看器 |
 | `shared/constants.js` | 全局配额（检查点 10、大文件 Diff 50KB/1500 行 ±5 折叠、子代理深度 1、搜索 8000 字截断）、三模式渠道常量 `CHANNEL_MODES`（`st`/`st_profile`/`custom`）、工具开关解析 `resolveEnabledTools`、空默认推理参数工具 |
 | `shared/tool-protocol.js` | 防碰撞纯文本工具协议、跨 chunk `createSentinelScanner`、支持 `spawn_subagent`（含模型池提示）与按需暴露的 `web_search` |
