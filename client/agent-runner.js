@@ -46,6 +46,52 @@ import {
 
 const MUTATING_TOOLS = new Set(MUTATING_TOOL_NAMES);
 
+export function isRealUserMessage(msg) {
+  if (!msg || msg.role !== 'user') return false;
+  const kind = msg?.meta?.kind;
+  return !kind || kind === 'user_input';
+}
+
+export function findLastRealUserMessageIndex(messages) {
+  if (!Array.isArray(messages)) return -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (isRealUserMessage(messages[i])) return i;
+  }
+  return -1;
+}
+
+export function extractEditableUserText(content) {
+  if (Array.isArray(content)) {
+    const textParts = [];
+    let hasImages = false;
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        textParts.push(part.text);
+      } else if (part.type === 'image_url') {
+        hasImages = true;
+      }
+    }
+    return { text: textParts.join('\n\n').trim(), hasImages };
+  }
+  return {
+    text: typeof content === 'string' ? content.trim() : '',
+    hasImages: false,
+  };
+}
+
+function computeStepCountFromMessages(messages) {
+  if (!Array.isArray(messages)) return 0;
+  let maxStep = 0;
+  for (const msg of messages) {
+    const s = Number(msg?.meta?.stepIndex);
+    if (Number.isFinite(s) && s > maxStep) {
+      maxStep = Math.floor(s);
+    }
+  }
+  return maxStep;
+}
+
 /**
  * Resolves the target LLM dispatch config for a sub-agent according to the 3-mode policy:
  * 1. `follow_main` (default) -> same channel/profile as main agent
@@ -1376,6 +1422,65 @@ export function createAgentRunner({
     return runLoop(session, callbacks, { pendingTitle });
   }
 
+  async function rewindSession(session, targetIndex, { includeTarget = true } = {}) {
+    if (running) {
+      throw new Error('已有正在运行的 Agent 任务，请先停止后再回退会话。');
+    }
+    if (!session || !Array.isArray(session.messages)) {
+      throw new Error('当前会话不可用，无法回退。');
+    }
+    const idx = Number(targetIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= session.messages.length) {
+      throw new Error('回退目标消息索引无效。');
+    }
+
+    const cutEnd = includeTarget ? idx + 1 : idx;
+    const targetMessage = session.messages[idx];
+    const removedCount = Math.max(0, session.messages.length - cutEnd);
+    const nextMessages = session.messages.slice(0, cutEnd);
+    const nextStepCount = computeStepCountFromMessages(nextMessages);
+    const settings = getSettings();
+    const workspaceId = session.workspaceId || settings.activeWorkspaceId || DEFAULT_WORKSPACE_ID;
+
+    session.messages = nextMessages;
+    session.stepCount = nextStepCount;
+    session.status = 'idle';
+    session.lastUsage = null;
+    session.resumeState = null;
+
+    if (typeof apiClient?.persistSessionStep === 'function') {
+      const resp = await apiClient.persistSessionStep(workspaceId, session.id, {
+        status: 'idle',
+        stepCount: nextStepCount,
+        messages: nextMessages,
+        lastUsage: null,
+        resumeState: null,
+      });
+      if (resp?.session) {
+        Object.assign(session, resp.session);
+      }
+    }
+
+    return {
+      session,
+      targetMessage,
+      removedCount,
+      keptCount: session.messages.length,
+    };
+  }
+
+  async function retryLastTurn(session, callbacks = {}) {
+    if (running) {
+      throw new Error('已有正在运行的 Agent 任务，请先停止或等待完成。');
+    }
+    const lastUserIdx = findLastRealUserMessageIndex(session?.messages);
+    if (lastUserIdx < 0) {
+      throw new Error('当前会话没有可重试的用户指令。');
+    }
+    await rewindSession(session, lastUserIdx, { includeTarget: true });
+    return runLoop(session, callbacks);
+  }
+
   async function resumeSession(session, callbacks = {}) {
     return runLoop(session, callbacks);
   }
@@ -1383,6 +1488,8 @@ export function createAgentRunner({
   return {
     sendUserMessage,
     resumeSession,
+    rewindSession,
+    retryLastTurn,
     stop,
     isRunning,
   };

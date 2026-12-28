@@ -285,6 +285,10 @@ export function renderSessionMessageList(messagesEl, msgs, {
   shouldStickToBottom = null,
   isNearBottom,
   scrollToBottom,
+  isRunning = false,
+  onRetryLastTurn = null,
+  onRewindAndRerun = null,
+  onRewindToEdit = null,
 } = {}) {
   const wasAtBottom = typeof shouldStickToBottom === 'boolean'
     ? shouldStickToBottom
@@ -302,6 +306,8 @@ export function renderSessionMessageList(messagesEl, msgs, {
     }
   }
 
+  messagesEl._lcaClearArmedConfirm?.();
+  messagesEl._lcaClearArmedConfirm = null;
   messagesEl.innerHTML = '';
   const list = Array.isArray(msgs) ? msgs : [];
 
@@ -322,6 +328,80 @@ export function renderSessionMessageList(messagesEl, msgs, {
   }
 
   const frag = document.createDocumentFragment();
+
+  let lastRealUserIdx = -1;
+  let lastVisibleAssistantIdx = -1;
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const m = list[idx];
+    const k = m?.meta?.kind;
+    if (m?.role === 'user' && (!k || k === 'user_input')) {
+      lastRealUserIdx = idx;
+    } else if (m?.role === 'assistant') {
+      lastVisibleAssistantIdx = idx;
+    }
+  }
+
+  let armedConfirm = null;
+  const clearArmedConfirm = () => {
+    if (!armedConfirm) return;
+    if (armedConfirm.timer !== null) clearTimeout(armedConfirm.timer);
+    armedConfirm.btn.classList.remove('is-danger');
+    armedConfirm.labelEl.textContent = armedConfirm.defaultText;
+    armedConfirm = null;
+  };
+  messagesEl._lcaClearArmedConfirm = clearArmedConfirm;
+  if (!messagesEl._lcaArmedOutsideBound) {
+    messagesEl._lcaArmedOutsideBound = true;
+    messagesEl.addEventListener('click', () => {
+      messagesEl._lcaClearArmedConfirm?.();
+    });
+  }
+
+  const makeActionBtn = ({
+    action,
+    msgIndex,
+    iconName,
+    label,
+    confirmLabel = '',
+    title = '',
+    needsConfirm = false,
+    onInvoke,
+  }) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'lca-msg-action-btn';
+    btn.setAttribute('data-action', action);
+    if (typeof msgIndex === 'number') {
+      btn.setAttribute('data-msg-index', String(msgIndex));
+    }
+    if (title) btn.title = title;
+    btn.disabled = Boolean(isRunning);
+    const labelEl = document.createElement('span');
+    labelEl.textContent = label;
+    btn.append(createIcon(iconName), labelEl);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (btn.disabled) return;
+      if (needsConfirm) {
+        if (armedConfirm && armedConfirm.btn === btn) {
+          clearArmedConfirm();
+          return onInvoke?.();
+        }
+        clearArmedConfirm();
+        btn.classList.add('is-danger');
+        labelEl.textContent = confirmLabel || `确认${label}`;
+        const timer = setTimeout(() => {
+          if (armedConfirm && armedConfirm.btn === btn) clearArmedConfirm();
+        }, 4500);
+        armedConfirm = { btn, labelEl, defaultText: label, timer };
+        return;
+      }
+      clearArmedConfirm();
+      return onInvoke?.();
+    });
+    return btn;
+  };
+
   for (let i = 0; i < list.length; i += 1) {
     const msg = list[i];
     const kind = msg?.meta?.kind;
@@ -362,6 +442,42 @@ export function renderSessionMessageList(messagesEl, msgs, {
       bubble.className = 'lca-bubble';
       bubble.textContent = extractPlainTextFromMessageContent(msg.content);
       wrap.appendChild(bubble);
+
+      if (typeof onRewindAndRerun === 'function' || typeof onRewindToEdit === 'function') {
+        const isOlderTurn = i < lastRealUserIdx;
+        const actions = document.createElement('div');
+        actions.className = 'lca-msg-actions';
+        if (typeof onRewindAndRerun === 'function') {
+          actions.appendChild(makeActionBtn({
+            action: 'rewind-rerun',
+            msgIndex: i,
+            iconName: 'refresh',
+            label: '从此重跑',
+            confirmLabel: '确认回退并重跑',
+            title: isOlderTurn
+              ? '丢弃此条之后的所有轮次并重新执行（不改动工作区源码，需二次点击确认）'
+              : '丢弃当前轮残缺回复并从这条指令重新执行（保留原附件与工作区源码）',
+            needsConfirm: isOlderTurn,
+            onInvoke: () => onRewindAndRerun(i),
+          }));
+        }
+        if (typeof onRewindToEdit === 'function') {
+          actions.appendChild(makeActionBtn({
+            action: 'rewind-edit',
+            msgIndex: i,
+            iconName: 'edit',
+            label: '编辑重发',
+            confirmLabel: '确认回退并编辑',
+            title: isOlderTurn
+              ? '回退此条及之后所有轮次并填回输入框修改（不改动工作区源码，需二次点击确认）'
+              : '撤回此条对话并填回输入框修改后重发（不改动工作区源码）',
+            needsConfirm: isOlderTurn,
+            onInvoke: () => onRewindToEdit(i),
+          }));
+        }
+        wrap.appendChild(actions);
+      }
+
       frag.appendChild(wrap);
       continue;
     }
@@ -429,6 +545,21 @@ export function renderSessionMessageList(messagesEl, msgs, {
         bubble.className = 'lca-bubble';
         updateBubbleContentIncremental(bubble, msg.content);
         wrap.appendChild(bubble);
+      }
+
+      if (i === lastVisibleAssistantIdx && lastRealUserIdx >= 0 && typeof onRetryLastTurn === 'function') {
+        const actions = document.createElement('div');
+        actions.className = 'lca-msg-actions';
+        actions.appendChild(makeActionBtn({
+          action: 'retry-last',
+          msgIndex: lastRealUserIdx,
+          iconName: 'refresh',
+          label: '重试上一轮',
+          title: '丢弃上一轮残缺或截断回复，从最后一条用户指令原地重新执行（不改动工作区源码）',
+          needsConfirm: false,
+          onInvoke: () => onRetryLastTurn(),
+        }));
+        wrap.appendChild(actions);
       }
 
       frag.appendChild(wrap);

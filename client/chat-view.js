@@ -6,6 +6,10 @@ import {
 } from '../shared/constants.js';
 import { extractStreamingPreview, extractThinkingTags } from '../shared/tool-protocol.js';
 import {
+  extractEditableUserText,
+  findLastRealUserMessageIndex,
+} from './agent-runner.js';
+import {
   ASSET_UPLOAD_ACCEPT_ATTR,
   UPLOAD_ACCEPT_ATTR,
   readLocalFileAsAttachment,
@@ -150,11 +154,19 @@ export function createChatView(container, {
   resumeBanner.className = 'lca-resume-banner';
   resumeBanner.style.display = 'none';
   const resumeText = document.createElement('span');
+  const resumeActions = document.createElement('div');
+  resumeActions.className = 'lca-resume-actions';
   const resumeBtn = document.createElement('button');
   resumeBtn.type = 'button';
   resumeBtn.className = 'lca-btn is-sm is-primary';
   resumeBtn.textContent = '继续执行';
-  resumeBanner.append(resumeText, resumeBtn);
+  const retryBannerBtn = document.createElement('button');
+  retryBannerBtn.type = 'button';
+  retryBannerBtn.className = 'lca-btn is-sm';
+  retryBannerBtn.textContent = '重试上一轮';
+  retryBannerBtn.title = '丢弃上一轮残缺或出错回复，从最后一条用户指令重新执行（不动工作区源码）';
+  resumeActions.append(resumeBtn, retryBannerBtn);
+  resumeBanner.append(resumeText, resumeActions);
 
   const messagesEl = document.createElement('div');
   messagesEl.className = 'lca-messages';
@@ -448,6 +460,16 @@ export function createChatView(container, {
     syncComposerControls();
   }
 
+  function syncMessageActionButtons() {
+    const locked = agentRunner.isRunning() || sendingLock;
+    const btns = messagesEl.querySelectorAll('.lca-msg-action-btn');
+    for (let i = 0; i < btns.length; i += 1) {
+      btns[i].disabled = locked;
+    }
+    resumeBtn.disabled = locked;
+    retryBannerBtn.disabled = locked;
+  }
+
   function updateSendButtonState() {
     const running = agentRunner.isRunning();
     sendBtn.classList.toggle('is-stop', running);
@@ -458,6 +480,7 @@ export function createChatView(container, {
     backHomeBtn.disabled = running;
     if (ideToggleBtn) ideToggleBtn.disabled = running;
     syncToolbarMeta();
+    syncMessageActionButtons();
   }
 
   function updateResumeBanner() {
@@ -466,6 +489,8 @@ export function createChatView(container, {
     if (canResume) {
       const stepIdx = activeSession.resumeState.stepIndex || activeSession.stepCount || 0;
       resumeText.textContent = `上次任务在第 ${stepIdx} 步中断或暂停，进度已落盘保存。`;
+      const hasUserTurn = findLastRealUserMessageIndex(activeSession?.messages) >= 0;
+      retryBannerBtn.style.display = hasUserTurn ? '' : 'none';
     }
   }
 
@@ -580,6 +605,10 @@ export function createChatView(container, {
       shouldStickToBottom: stick,
       isNearBottom,
       scrollToBottom,
+      isRunning: agentRunner.isRunning() || sendingLock,
+      onRetryLastTurn: () => handleRetryLastTurn(),
+      onRewindAndRerun: (idx) => handleRewindAndRerun(idx),
+      onRewindToEdit: (idx) => handleRewindToEdit(idx),
     });
   }
 
@@ -1192,6 +1221,86 @@ export function createChatView(container, {
     }
   }
 
+  async function executeRewindAndRerun(targetUserIndex) {
+    if (agentRunner.isRunning() || sendingLock || !activeSession) return;
+    if (typeof agentRunner.rewindSession !== 'function') return;
+    const health = getHealth?.();
+    if (!health?.ok) {
+      appendSystemNotice('Server Plugin 尚未连通，请先在引导或设置中启用后端插件。', true);
+      onOpenSettings?.('storage');
+      return;
+    }
+
+    sendingLock = true;
+    popovers.close();
+    syncMessageActionButtons();
+    try {
+      await agentRunner.rewindSession(activeSession, targetUserIndex, { includeTarget: true });
+      if (destroyed) return;
+      renderSessionMessages({ preserveScroll: false });
+      updateResumeBanner();
+      syncToolbarMeta();
+      onSessionMutated?.();
+      scrollToBottom(true);
+
+      try {
+        await agentRunner.resumeSession(activeSession, buildRunnerCallbacks());
+      } catch {
+        // handled in onError callback
+      }
+    } catch (err) {
+      if (!destroyed) appendSystemNotice(`重试失败：${err?.message || err}`, true);
+    } finally {
+      sendingLock = false;
+      if (!destroyed) updateSendButtonState();
+    }
+  }
+
+  async function handleRetryLastTurn() {
+    if (!activeSession) return;
+    const lastUserIdx = findLastRealUserMessageIndex(activeSession.messages);
+    if (lastUserIdx < 0) {
+      appendSystemNotice('当前会话没有可重试的用户指令。', true);
+      return;
+    }
+    return executeRewindAndRerun(lastUserIdx);
+  }
+
+  async function handleRewindAndRerun(msgIndex) {
+    return executeRewindAndRerun(msgIndex);
+  }
+
+  async function handleRewindToEdit(msgIndex) {
+    if (agentRunner.isRunning() || sendingLock || !activeSession) return;
+    if (typeof agentRunner.rewindSession !== 'function') return;
+
+    sendingLock = true;
+    popovers.close();
+    syncMessageActionButtons();
+    try {
+      const res = await agentRunner.rewindSession(activeSession, msgIndex, { includeTarget: false });
+      if (destroyed) return;
+      const extracted = extractEditableUserText(res?.targetMessage?.content);
+      textarea.value = extracted.text;
+      autoResizeTextarea();
+      renderSessionMessages({ preserveScroll: false });
+      updateResumeBanner();
+      syncToolbarMeta();
+      onSessionMutated?.();
+      appendSystemNotice(
+        extracted.hasImages
+          ? '已回退到该条消息并回填正文（原消息附带的图片未自动重附，如需图片请点 + 重新上传；工作区源码文件未受影响）。'
+          : '已回退到该条消息并回填至输入框，修改后点击发送即可重发（工作区源码文件未受影响）。',
+      );
+      textarea.focus();
+    } catch (err) {
+      if (!destroyed) appendSystemNotice(`回退失败：${err?.message || err}`, true);
+    } finally {
+      sendingLock = false;
+      if (!destroyed) updateSendButtonState();
+    }
+  }
+
   // Event bindings
   atBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -1248,7 +1357,7 @@ export function createChatView(container, {
   sendBtn.addEventListener('click', () => handleSendOrStop());
 
   resumeBtn.addEventListener('click', async () => {
-    if (!activeSession || agentRunner.isRunning()) return;
+    if (!activeSession || agentRunner.isRunning() || sendingLock) return;
     scrollToBottom(true);
     try {
       await agentRunner.resumeSession(activeSession, buildRunnerCallbacks());
@@ -1256,6 +1365,8 @@ export function createChatView(container, {
       // handled in onError
     }
   });
+
+  retryBannerBtn.addEventListener('click', () => handleRetryLastTurn());
 
   backHomeBtn.addEventListener('click', () => {
     if (agentRunner.isRunning()) return;
